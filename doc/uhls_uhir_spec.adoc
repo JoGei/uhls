@@ -61,6 +61,38 @@ One auxiliary µhIR stage is also defined for collateral exchange:
 
 * `exg`   — executability graph collateral used by allocation
 
+=== Implemented modular profile and legacy artifacts
+
+New source synthesis uses the *modular profile*: procedure definitions
+remain shared across their call sites, each procedure owns its local schedule
+and storage, and calls synchronize through request/response transfers. The
+`interface=req_resp` source-node marker selects this profile; scheduled output
+declares `schedule kind=modular`.
+
+The executable profile supports scalar procedures with nested and sequential
+branches and loops, scalar merges, and acyclic direct calls with capacity one.
+Control regions remain recursively owned within their procedure. Functions require
+canonical structured control and one final return. Loops require a single entry,
+latch, and header-controlled exit; iterations do not overlap. Early/multiple
+returns, loop-body exits, and other noncanonical control are rejected.
+Whole-array memref parameters and addressed loads/stores use dynamic
+request/response events. Aliased arguments and transitive callee effects retain
+source order; loads capture data on response transfer and stores complete on
+acknowledgement. Same-edge request/response completion is supported. Local
+arrays remain unsupported, with no flattening fallback. Explicit source
+inlining and unrolling remain separate transformations.
+Explicit callable-library bindings introduce opaque procedure declarations;
+their source bodies are not required or rescheduled. Generated callable-v1
+packages use the same invocation, service-sharing, and memory-ordering contracts.
+
+Existing artifacts without the callable-interface marker retain the historical
+`control_steps`, `hierarchical`, and `pipeline` formats and their existing
+lowering behavior. The legacy timing and recursive-controller descriptions
+below apply to those artifacts. They are compatibility contracts, not the
+default for newly sequenced source functions. The broader target and outstanding
+milestones are specified in xref:uhls_modular_synth_spec.adoc[the modular synthesis
+revision specification].
+
 == Design goals
 
 µhIR is designed to be:
@@ -363,7 +395,8 @@ Notes:
 * `store` usually has no result type
 * `nop` is reserved for SGU source and sink nodes
 * `call` references exactly one child SGU that is executed once
-* `loop` references exactly one child SGU that is executed zero to many times
+* a retained modular `loop` owns separate header and body SGUs; the header runs before every condition decision and the body runs only when that decision continues the loop
+* legacy `loop` nodes reference one child SGU containing the iteration structure
 * `branch` references exactly two child SGUs, of which exactly one is executed once
 * hierarchical nodes are pseudo vertices in the parent SGU; child SGUs conceptually return to that same vertex, and parent-level execution continues after it
 * the datapath belonging to a callee, a looped code region, or a branch arm lives in the child SGU, not in the parent pseudo vertex
@@ -466,7 +499,7 @@ Additional structural rules for `seq`:
 
 * every SGU region is acyclic
 * `call` nodes reference exactly one child SGU
-* `loop` nodes reference exactly one child SGU
+* retained modular `loop` nodes reference header and body SGUs; legacy `loop` nodes reference one child SGU
 * `branch` nodes reference exactly two child SGUs
 * child SGUs of a hierarchical node return to that same parent-level pseudo vertex
 * child SGUs contain the datapath of the hierarchical construct itself; later parent-level operations remain sequenced after the pseudo vertex
@@ -480,13 +513,106 @@ Optional attributes:
 * width/type information via `: <type>`
 * implementation-specific annotations
 
-The canonical `seq` emission carries only structural sequencing attributes such as `role`, `child`, `true_child`, and `false_child`.
+The canonical `seq` emission carries structural sequencing attributes such as
+`role`, `child`, `true_child`, and `false_child`, plus the procedure signature
+described below. It does not assign execution times or physical resources.
 A later µhIR graph-optimization step such as `uhls gopt -p infer_static` may annotate trivially statically bounded `loop` hierarchy nodes with `static_trip_count=<int>`.
 For branch-oriented graph rewrites, `seq` may also carry:
 
 * `incoming=[<pred0>, <pred1>, ...]` on `phi` nodes, preserving predecessor labels in operand order
 * `pred=<predicate>` on nodes introduced by `uhls gopt -p predicate`
 * branch provenance such as `header_label`, `true_label`, `false_label`, `true_input_label`, and `false_input_label`
+
+=== Modular procedure signatures and call ordering
+
+Every newly sequenced source procedure declares its signature on its source
+`nop`, including empty parameter lists:
+
+[source,text]
+----
+node v0 = nop role=source symbol=inc return_type=i32 entry=false interface=req_resp params=[x] param_types=[i32]
+node v4 = nop role=source symbol=top return_type=i32 entry=true interface=req_resp params=[] param_types=[]
+----
+
+`symbol` is the source function name. Exactly one reachable procedure is marked
+`entry=true`; `seq --top` selects it. `params` and `param_types` are parallel,
+ordered lists and must have equal lengths. The modular scheduler accepts
+integer scalar and whole-array memref parameters, and scalar or `void` return
+types; canonical source µIR currently
+requires scalar function returns, so void signatures are available only in
+handwritten or generated hardware artifacts. A nonempty `local_arrays` list
+preserves local-memory presence for an explicit unsupported-profile diagnostic.
+
+Memory elements must be integer multiples of eight bits. Memory operations
+retain `memory_type=<element-type>`, use `class=CTRL timing=memory`, and occupy
+individual event phases with symbolic completion timing. They are not bound to
+fixed-latency memory FUs. A load has dedicated held result storage; a store has
+no scalar result. Indices are integers no wider than 32 bits and become unsigned
+element indices at the physical interface. Stored values must exactly match
+the element type, using an explicit conversion where necessary.
+
+Every region in a memory-effectful procedure retains `effect_order=[...]` on
+its source node, listing its local load/store/call/branch/loop events in semantic
+order. Validation requires a complete, unique trace and restores dependencies
+between actually effectful events, including transitive callee and owned-region
+effects. Formal names and `effects=pure` hints do not prove memory independence.
+
+A call's leading operand names the callee symbol; `child` identifies the
+corresponding procedure definition. Multiple call nodes, including calls from
+different procedures, may reference that same definition. Call argument count,
+argument scalar types, and return type must match its signature; whole-array
+arguments must match the element type and any fixed formal extent. Unsized
+memref formals accept fixed extents of the same element type. Width or
+signedness changes require explicit conversions before the call. An unresolved callee or recursive
+call graph is rejected in this increment.
+
+Sequencing conservatively records call-order dependencies. Dependency scheduling
+can admit independent proven effect-free calls concurrently; memory-effectful
+calls retain source ordering through their accepted responses even when result
+dependencies alone would not order them. Source-value mappings
+and parameter types are resolved in their containing procedure; repeated local
+names in other procedures do not refer to the same value or storage.
+
+=== Opaque imported callable declarations
+
+`seq --resources <library> --bind-call symbol=component` resolves explicit
+implementations before requiring callee bodies. A binding overrides an available
+source definition after checking positional parameter and return types. Without
+a binding, ordinary reachable-source synthesis applies. A bodyless µIR call
+obtains its signature from the selected component.
+
+An imported procedure remains a root `kind=procedure` region. It contains only
+source and sink `nop` nodes joined by one data edge, and references its imported
+external services through ordinary region references. The source retains
+`symbol`, `params`, `param_types`, `return_type`, `interface=req_resp`, and
+`entry=false`, plus:
+
+* `import_component=<component-key>` identifies the selected implementation.
+* `import_contract="<JSON>"` snapshots its validated `callable` metadata using
+  canonical JSON: sorted keys, compact separators, and normal text escaping.
+* `effect_order=[]` records that the opaque declaration contains no local event
+  implementation; its effect summary comes from the callable contract and
+  transitive service contracts.
+
+Imported declarations have no local arrays, source-value mappings, result
+storage, functional-unit allocation, muxes, or generated controllers. Their
+two marker nodes do not represent a zero-latency implementation. Calls to an
+import still use symbolic handshake timing and complete on response transfer.
+No internal schedule or finite latency is inferred from callable-v1 metadata.
+
+Saved artifacts validate the full service closure, signatures, memory argument
+bindings, effects, and acyclic call graph. An imported service must resolve to
+the component named by its parent contract. `glue` and callable re-export also
+compare each saved contract with the selected library, rejecting stale metadata
+instead of silently substituting an incompatible implementation. The composition
+owns one instance per reachable symbol, including services shared by independently
+exported callers. See xref:uhls_modular_synth_spec.adoc[the modular synthesis
+specification] for the package schema and CLI workflow.
+
+=== Predication representation
+
+The broader sequencing dialect also supports predication. These merge nodes
+are outside the implemented modular scalar scheduling profile.
 
 After predication, a join-like dataflow merge may be expressed with:
 
@@ -621,7 +747,7 @@ region R2 kind=else parent=R0 {
 }
 ----
 
-=== Example: loop SGU with explicit empty alternative
+=== Legacy example: loop SGU with explicit empty alternative
 
 [source,text]
 ----
@@ -859,8 +985,11 @@ They should be emitted with:
 
 They do not represent user arithmetic and do not consume a normal functional
 unit.
-Scheduling and binding should preserve their data dependencies while treating
-them like zero-cost structural wiring.
+Allocation treats these adapters as zero-delay structural wiring. The modular
+scalar schedule additionally captures each adapter result in a dedicated
+register, gives it an effective scheduling delay of one, and schedules consumers
+after that capture. The adapter still consumes no functional-unit resource.
+Legacy schedules retain their existing zero-delay adapter treatment.
 
 Adapter selection is determined by source and destination scalar integer types:
 
@@ -964,7 +1093,7 @@ Syntax:
 
 [source,text]
 ----
-schedule kind=<control_steps|hierarchical|pipeline>
+schedule kind=<control_steps|hierarchical|pipeline|modular>
 ----
 
 Examples:
@@ -973,14 +1102,181 @@ Examples:
 ----
 schedule kind=control_steps
 schedule kind=hierarchical
+schedule kind=modular
 ----
+
+=== Modular phase-local schedules
+
+For `schedule kind=modular`, every node has a nonnegative integer `phase`.
+Each procedure and owned control region has its own set of phases. A phase contains
+either a static scalar segment or exactly one call, branch, or loop event.
+New schedules mark each region's source with
+`control_model=dependency`: phases identify independent timelines, not a serial
+execution order. Static segments group operations with the same prerequisite
+calls, branches, and loops; semantic data and explicit control/effect dependencies
+determine when work can start. Sequencing records `effects=pure` only for
+transitively proven effect-free scalar functions, including supported branches
+and loops. This summary proves neither termination nor a latency bound; unknown calls
+and effects keep conservative barriers. Nodes retain concrete integer `start`
+and `end` coordinates local to their phase, without a shared caller/callee
+timeline. Shared procedure definitions are neither cloned nor shifted into a
+caller's timing domain.
+
+The selected flat scheduler, including ASAP or ALAP, schedules each static
+segment through the existing SGU interface. A region-specific ALAP bound applies
+to each static segment of that region; it is not a bound on elapsed call, branch,
+or loop completion time. Each segment advances without stalls once its external
+dependencies complete. A call may start as soon as its actual producer results
+are captured, without waiting for unrelated work in the same static segment.
+Fixed primitive delays use the inclusive convention below. Every nonconstant
+static scalar producer also carries `capture_step=end`. Its result is captured on that
+edge and becomes available to a consumer in the following step; consumers must
+start at or after `producer.start + producer.delay`. Stored zero-delay
+operations, including adapters, receive an effective delay of one.
+
+A retained call uses the following contract (representative node line):
+
+[source,text]
+----
+node v10 = call inc, x : i32 child=proc_inc class=CTRL phase=1 start=0 end=0 timing=handshake handshake=req_resp capacity=1 delay=symb_delay_v10 ii=symb_ii_v10 completion=resp_fire_v10 ready=req_ready_v10
+----
+
+The call's `start=end=0` is a local graph coordinate, not a completion deadline
+or a claim of zero-cycle execution. `delay` and `ii` remain symbolic summaries.
+Progress depends only on accepted request and response transfers. The concrete
+controller endpoint names are `v10_req_valid`, `v10_req_ready`,
+`v10_resp_valid`, and `v10_resp_ready`; `resp_fire_v10` denotes the conjunction
+of its response valid and ready signals. No call `capture_step` is invented.
+
+Regions containing calls, branches, or loops omit `steps` and carry symbolic `latency`
+and `ii` summaries. A region containing one static segment may retain concrete
+local `steps` and `latency`; those do not include arbitrary external response
+backpressure and do not promise a pipelined invocation interval.
+
+==== Owned branch regions and scalar merges
+
+Each procedure is a root region with no parent. A branch has one scalar integer
+condition (zero selects false; nonzero selects true) and no scalar result;
+its `true_child` and `false_child` name distinct
+`basicblock` or `empty` regions whose `parent` is the containing region.
+Ownership is recursive and exclusive: an arm cannot be shared by two branches.
+Only call edges share procedure definitions. A region's source records
+`live_ins` and `live_outs`; the procedure source also records procedure-wide
+`value_types`. Semantic dependencies and value availability are checked from
+actual operations, not accepted solely from this descriptive metadata.
+
+A scheduled branch has `timing=branch`, symbolic `delay` and `ii`,
+`capacity=1`, `start=end=0`, and `completion=completed_<node-id>`.
+These are local event coordinates, not a fixed delay. Branch activation waits
+for its condition and required arm live-ins. Only the selected arm activates;
+its completion, including nested branches and calls, completes the branch.
+An empty arm has no operation to await.
+
+A scalar `phi` remains in the enclosing region and names its controlling
+branch through `merge_branch`. `true_operand` and `false_operand` agree with
+the corresponding labels in `incoming` and the branch's `true_input_label`
+and `false_input_label`. Only the input available on that selected path is
+used. Source joins with more than two incoming edges are normalized into
+nested two-way merges; a consumer waits for its controlling branch to finish.
+The phi result is stored using the usual static capture convention. The
+branch choice is retained independently of subsequent condition-register reuse.
+
+==== Retained loops and iteration storage
+
+A `loop` event has no scalar operands or result. Its `header_child` and
+`body_child` name exclusively owned `basicblock` regions whose `parent` is the
+event's containing region. Their source nodes have `control_role=loop_header`
+and `control_role=loop_body`. The `condition` attribute names a value available
+in the header, or a scalar literal; `continue_on_true` determines which condition
+polarity enters the body.
+`header_label`, `latch_label`, and `exit_label` retain source CFG identity.
+Scheduled loops use `timing=loop`, `capacity=1`, symbolic `delay`/`ii`,
+`start=end=0`, and `completion=completed_<node-id>`; completion is an event,
+not a cycle deadline. Nested loops and branches retain the same ownership rules.
+
+A carried header `phi` uses `loop_owner=<loop-id>`, `initial_operand`, and
+`backedge_operand`; its operands and `incoming` labels are ordered initial then
+latch. It owns a dedicated result register. These phis use
+`timing=loop_carry phase=0 start=0 end=0 delay=0 ii=0`, with no static
+`capture_step`. They are excluded from ordinary phase schedules and local
+combinational dependency graphs. Loop entry initializes them together;
+body completion commits their backedge values together. Header operations read
+the installed current-iteration values, never a partially updated recurrence.
+
+Body execution follows complete header execution, so current header values are
+available throughout the body. Backedge operands must be available at body
+completion: branch-specific values require their local phi and nested loop values
+require their exit exports. Initial values must be available before loop entry.
+Ordinary users outside the loop read explicit parent `mov` nodes marked
+`loop_result=<loop-id>`. These export held final header values after loop
+completion, including initialized carries when the body executes zero times.
+They cannot export a body-only value that may never have been computed.
+
+==== Bottom-up timing contracts
+
+Bottom-up inference adds `contract_*` attributes to procedure source nodes and
+calls. `contract_version=scalar_dependency_v1` identifies this representation.
+For source facts, `contract_start_event=req_fire`,
+`contract_end_event=resp_valid`, and `contract_edge_convention=post_edge` mean
+that visibility is measured after clock edges relative to the accepted request
+edge. A result visible after edge `N` can first retire at edge `N+1`.
+
+* `contract_response_kind=exact` and `contract_response_cycles=N` describe a
+  fixed leaf, including its controller overhead. A leaf with unequal branch
+  paths uses `contract_response_kind=bounded` and
+  `contract_response_lower/upper`. A standalone callable requiring
+  external services instead has `contract_response_kind=unknown`.
+* `contract_composed_response_kind=exact|bounded` and
+  `contract_composed_response_lower/upper` describe the closed generated instance
+  graph. `contract_composed_assumptions` records fixed primitives, dedicated
+  storage, capacity one, registered round-robin routing, eager internal response
+  capture, and no reset. These bounds are not portable promises about an opaque
+  external service.
+* Retained loops currently have no proved trip-count bounds. Such procedures
+  and their transitive callers use `contract_response_kind=unknown`,
+  `contract_composed_response_kind=unknown`,
+  `contract_composed_no_stall_ii_kind=unknown`, and
+  `contract_uncontended_estimate_kind=unknown`. Numeric response, interval,
+  and estimate fields are omitted. `contract_unknown_reason=unproved_loop_trip_count`
+  explains the missing guarantee; even a constant source bound or numeric
+  annotation does not bypass this proof requirement. Calls into unknown-timing
+  children use `contract_service_kind=unknown` without service bounds and
+  retain handshake completion. Fixed header/body arithmetic timing remains valid.
+* `contract_uncontended_estimate_kind=estimate` and
+  `contract_uncontended_estimate` report an idealized calculation that ignores
+  contention. The numerical lower bound can be unattainable when calls share
+  hardware; neither fact is an exact completion deadline.
+* `contract_retirement_kind=unknown` retains arbitrary external backpressure.
+  `contract_composed_no_stall_ii_lower/upper` add two edges to response visibility:
+  one to retire, one to accept the next invocation. `contract_ii_assumptions`
+  additionally require continuous request validity and response readiness.
+* Calls record the child's intrinsic response fact, the number of routed caller
+  endpoints, and offer-to-response-transfer service bounds. A child with response
+  bounds `L..U` and `M` caller endpoints has routed service bounds
+  `L+3 .. M*(U+3)` under the recorded assumptions. This includes two edges for
+  request routing and one edge for response acceptance. Calls still use
+  `contract_completion=handshake`; no numeric fact replaces `resp_fire`.
+
+Inference visits shared definitions once and composes phase/dependency paths.
+For an external-dependency completion time `B`, a static node finishes at
+`B + end + 2`; the extra edges launch the phase and capture its final step.
+For a branch whose prerequisites finish at `B`, completion is
+`B + 2 + A`, where `A` is the selected arm's local completion time. Lower and
+upper bounds use the minimum and maximum arm times respectively, including
+zero for an empty arm. The extra edges select/start the arm and observe its
+completion. The procedure asserts its response one edge after its root work
+finishes; unselected arms are excluded from that completion condition.
+`glue` recomputes these contracts, validates the canonical controller, dedicated
+storage/FU ownership, and selected library `d`/`ii`, and diagnoses stale inputs.
+Saved serial-phase modular artifacts without the dependency marker retain their
+earlier interpretation; removing only the marker from a new artifact is invalid.
 
 === Required node attributes in `sched`
 
 Each scheduled node should include:
 
 * `class=<resource-class>`
-* `delay=<int>`
+* `delay=<int|timing-expr>`
 * `start=<int|timing-expr>`
 * `end=<int|timing-expr>`
 
@@ -1016,6 +1312,10 @@ Optional attributes:
 * `stage=<int>` for pipelined forms
 * `static_trip_count=<int>` on statically bounded loop hierarchy, typically inferred by `gopt infer_static`
 * `iter_latency=<int|timing-expr>`, `iter_initiation_interval=<int|timing-expr>`, and `iter_ramp_down=<int|timing-expr>` on scheduled `loop` nodes when the loop is summarized hierarchically
+
+The following hierarchical loop/branch summaries describe legacy schedules.
+Retained modular loops and branches instead use the event-driven completion
+and local static phases described above.
 
 For hierarchical loop schedules, the outer `loop` node carries the global loop summary.
 Its child `kind=loop`, `kind=body`, and `kind=empty` regions remain one-iteration templates with local `start`/`end` times; they are not globally expanded once per trip.
@@ -1163,7 +1463,30 @@ The `bind` stage is the canonical input to `fsm` lowering.
 
 === Binding modes
 
-Two binding styles are currently expected:
+For `schedule kind=modular`, both built-in binders select the same conservative
+procedure-local policy in this increment:
+
+* each primitive operation gets a dedicated FU instance owned by its procedure
+* every nonconstant scalar-producing node, including adapters and calls, gets
+  a dedicated register named by `result_register=<reg-id>` on the node
+* constants remain combinational; calls consume the callee interface rather
+  than a primitive FU binding
+* the binder visits each procedure definition once and does not recurse through
+  call sites or share caller/callee storage
+
+Registers survive arbitrary call and response stalls. No finite global live
+interval is assigned to these values, so modular binding does not emit
+`value ... live=...` lines for them. `capture_step` is preserved on primitive
+producers; a call result is captured only when its response is accepted. Resource
+identifiers remain unique across the artifact, and procedure ownership follows
+the node that references each resource. Physical reuse of one callee across
+callers is composed downstream; it does not merge their local registers.
+
+`bind --flatten` rejects modular schedules. Removing a procedure or loop
+boundary requires an explicit source transformation. Existing timing-based
+binding analysis views do not provide a global timeline for modular phases.
+
+For legacy schedules, two binding styles remain supported:
 
 * full operation+register binding
   * concrete scheduled timing
@@ -1216,7 +1539,8 @@ A valid `bind` file must contain:
 * `design`
 * `stage bind`
 * a schedule declaration
-* a `resources` block
+* resource declarations for every referenced resource; an artifact that needs
+  no resources may omit the block
 * at least one `region`
 * resource-backed nodes with `bind=<resource-id>`
 
@@ -1297,7 +1621,9 @@ Structural nodes such as `CTRL` nodes and allocation-materialized `ADAPT`
 adapter nodes may remain unbound when they do not consume a concrete
 functional-unit resource.
 
-The same inclusive timing convention as `sched` applies:
+The same inclusive timing convention as `sched` applies to fixed operations
+within their timing domain. Modular call nodes retain the event-based exception
+described above:
 
 * `start` is the first occupied control step
 * `end` is the last occupied control step, inclusive
@@ -1411,7 +1737,7 @@ structure that states:
 * the controller encoding
 * the external request/response handshake
 * the ordered-completion contract
-* that overlap is allowed but owned by the datapath
+* the supported invocation capacity and overlap policy
 
 Semantically, this stage is intended to capture:
 
@@ -1432,7 +1758,7 @@ A valid `fsm` file must contain:
 * `design`
 * `stage fsm`
 * a schedule declaration
-* a `resources` block
+* resource declarations for every referenced resource, if any
 * at least one `controller` block
 * at least one `region`
 
@@ -1445,14 +1771,14 @@ Syntax:
 
 [source,text]
 ----
-controller <name> encoding=<binary|one_hot> protocol=req_resp completion_order=in_order overlap=true {
+controller <name> encoding=<binary|one_hot> protocol=req_resp completion_order=in_order overlap=<true|false> [capacity=1] {
   input  req_valid : i1
   input  resp_ready : i1
   output req_ready : i1
   output resp_valid : i1
   state <state-name> code=<int>
   transition <src> -> <dst> [when=<expr>]
-  emit <state-name> [req_ready=true] [resp_valid=true] [issue=[<fu><-<node>, ...>]] [latch=[<reg>, ...]] [select=[<mux><-<sel-signal>, ...>]]
+  emit <state-name> [req_ready=true] [resp_valid=true] [issue=[<fu><-<node>, ...>]] [capture=[<reg><-<node>, ...>]] [latch=[<reg>, ...]] [select=[<mux><-<sel-signal>, ...>]] [when=<expr>]
   link <child-controller-name> via=<node-id> [act=[<parent-signal>, <child-signal>]] [ready=[<sched-attr>, <child-signal>]] [done=[<sched-attr>, <child-signal>]] [done_ready=[<parent-signal>, <child-signal>]]
 }
 ----
@@ -1466,7 +1792,10 @@ Current meaning:
 * `completion_order=in_order`
   * completions must retire in the same order as accepted inputs
 * `overlap=true`
-  * overlapping in-flight executions are allowed, but tracked inside the datapath rather than by explicit FSM tags
+  * legacy controller declaration permitting overlap owned by the datapath
+* `capacity=1 overlap=false`
+  * modular scalar controller admits one invocation and retains it until its
+    response is accepted
 * `state`
   * one named controller state with one concrete code
 * `transition`
@@ -1478,10 +1807,74 @@ Current meaning:
 * `link`
   * one explicit parent/child controller handshake mapping
 
+=== Modular capacity-one procedure controllers
+
+Modular FSM lowering emits one `C_<region-id>` controller per procedure,
+with `protocol=req_resp completion_order=in_order capacity=1 overlap=false`,
+`region=<region-id>`, and `function=<source-symbol>`. Binary and one-hot state
+encodings have the same transaction behavior.
+
+* `IDLE` asserts `req_ready`; `req_valid && req_ready` accepts one invocation
+  and captures its parameters.
+* `RUN` advances independently started local phase counters, branches, loops, and call handshakes.
+  A phase counter is zero before launch, `step+1` during that local step, and
+  `last_end+2` after completion. FU issue occurs at `start`;
+  `capture=[<reg><-<node>]` captures the selected output at `capture_step`, with
+  a corresponding `latch` list. Fixed multicycle work continues while calls stall.
+* Each call has separate issued/completed bits. Its request and arguments remain
+  stable until `<call-id>_req_valid && <call-id>_req_ready`. Its response-ready
+  remains asserted while outstanding; capture and completion occur exactly on
+  `<call-id>_resp_valid && <call-id>_resp_ready`. Independent calls may overlap;
+  the join waits for every required phase and call on the selected control path.
+* Each branch has started, selected-arm, and completed state. Launch captures
+  the condition once. Child-region phases and calls can start only while their
+  owning arm is active. Branch completion waits only for that selected arm;
+  nested branches follow the same rule. Phi muxes use the captured choice.
+* Each loop tracks pending, header, decision, body, and completed progress.
+  Entry initializes carried values. Once all header work completes, it captures
+  the condition and chooses body execution or exit. Body completion commits all
+  carried values on the same edge, resets the entire owned header/body control
+  subtree, and returns to the header. This reset includes nested-loop progress,
+  branch selections, phase counters, and call issued/completed bits. It has
+  priority over ordinary subtree progress updates. No next iteration starts
+  while the preceding iteration has outstanding work.
+* `DONE` holds response valid and the result stable until
+  `resp_valid && resp_ready`, then returns to `IDLE`. No new invocation is
+  accepted while the current response is pending.
+
+Dependency controllers carry `control_model=dependency` and a typed
+`registers=[<name>:<type>,...]` list for progress state. Guarded emits use
+`update=[<name><-<expression>,...]` and `when=...`; these updates, FU issues,
+captures, and channel outputs all honor the guard. Reset and each new accepted
+invocation clear progress state. Unmarked older artifacts retain the serial
+`P<phase>_T<step>`, `SEND_<call-id>`, and `WAIT_<call-id>` controller realization.
+
+Owned branch regions contribute to their procedure's controller rather than
+creating independent callable controllers. Phase counters are keyed by both
+region and phase. The controller's `branch_selectors=[<branch-id>:<reg>,...]`
+maps each branch to its captured choice register; a guarded
+`capture=[<reg><-<branch-id>]` stores its condition at launch. These registers
+are cleared with other progress state on reset and new request acceptance.
+
+Guarded `transfer=[<reg><-<value>,...]` actions implement loop carry initialization
+and commit. They read held SSA results, captured parameters, or constants and
+update all targeted carry registers simultaneously. This differs from
+`capture=[<reg><-<node>]`, which samples the producer's output at its scheduled
+capture event. Transfer targets must be owned carry result registers and sources
+must have matching scalar types. Canonical controller validation checks the
+exact initial/backedge choices and guards in saved artifacts.
+
+An unsatisfied transition guard holds the current state. Each call site has its
+own request/response endpoints; a shared callee still has one procedure
+controller. Physical routing and arbitration belong to module composition,
+not recursive private child-controller duplication. The channel ABI leaves room
+for later pipelined invocation, but these emitted controllers have capacity one.
+
 === Recursive internal controllers
 
-The current syntax describes both the top-level request/response controllers and
-the internal recursive child controllers.
+Legacy artifacts also support top-level request/response controllers and
+internal recursive child controllers. The following `act_done` descriptions do
+not replace the modular call interface above.
 
 Top-level controllers use:
 
@@ -1507,9 +1900,9 @@ Their intended meaning is:
 Parent/child wiring is made explicit through `link ... via=<node-id> ...`
 declarations on the parent controller.
 
-=== First Implemented Static Controller Model
+=== Legacy Static Controller Model
 
-The first implemented `fsm` lowering currently synthesizes:
+For legacy schedules with a global concrete timeline, `fsm` lowering synthesizes:
 
 * one `IDLE` state
 * one state `Tn` per global concrete control step
@@ -1522,10 +1915,10 @@ The first implemented `fsm` lowering currently synthesizes:
   * register latch at the first live step of each bound value binding
   * mux-select control at the latch step of an explicitly declared bound mux
 
-=== First Implemented Dynamic Recursive Hierarchy Model
+=== Legacy Dynamic Recursive Hierarchy Model
 
-For symbolic top-level designs with supported dynamic hierarchy nodes, the current `fsm`
-lowering now synthesizes:
+For legacy symbolic top-level designs with supported dynamic hierarchy nodes,
+`fsm` lowering synthesizes:
 
 * one top-level coarse controller over the root region
 * one child `protocol=act_done` controller per supported dynamic loop-header,
@@ -1679,16 +2072,27 @@ A `sched` file is well-formed only if:
 * each scheduled node has `start` and `end`
 * `end >= start`
 * any region summary such as `steps` or `latency` is consistent with contained nodes
+* modular nodes have a nonnegative integer `phase`, with each call, branch, or loop
+  isolated in its event phase and fixed arithmetic timing local to static phases
+* modular primitive captures precede all consumers of their stored results;
+  a symbolic call summary never substitutes for response acceptance, and a
+  branch or loop's symbolic summary never substitutes for actual control completion
+* modular control-region ownership is exclusive and acyclic, and scalar uses
+  and phi inputs are available on their corresponding control paths
+* loop carries use atomic entry/commit transfers, and loop exits export only
+  final header values; reset and each iteration restore the entire owned control subtree
 
 === Stage-specific rules for `bind`
 
 A `bind` file is well-formed only if:
 
 * a `schedule` declaration exists
-* a `resources` block exists
+* all referenced resources are declared; a resource-free artifact may omit the block
 * every bound node has a valid `bind=<resource-id>`
 * each referenced bound resource exists in `resources`
 * register bindings reference declared registers
+* each modular `result_register` names a declared register of the producer's
+  result type, owned by that procedure
 * optional mux declarations reference valid sources and outputs
 
 == Provenance and identity preservation

@@ -84,7 +84,26 @@ behavioral logic.
 
 == Current Memory Assumption
 
-For the first µglIR version, each top-level addressed memory object is lowered
+New modular designs expose one addressed request/response channel for each
+top-level memory object. For `A`, the ports are `mem_A_req_valid/req_ready`,
+`mem_A_resp_valid/resp_ready`, `mem_A_addr:u32`, `mem_A_write:i1`,
+`mem_A_wdata:T`, `mem_A_be:u<bytes-per-element>`, and `mem_A_rdata:T`.
+The composition contains explicit grant, ownership, and response-routing state;
+generated function definitions carry captured object selectors through calls.
+Physical ports permit same-edge request/response completion and one outstanding
+transaction. Addresses count elements, not bytes. Structured interface metadata
+retains the logical name, element type, and known extent:
+
+[source,text]
+----
+port mem_A : handshaked_memory<word_t=i32,word_len=4> A
+----
+
+This resource describes an interface, not an instantiated library primitive.
+OBI/Wishbone slave wrapping adapts it to wrapper-owned inferred RAM for 32-bit
+elements, with held responses and exclusive accelerator ownership while busy.
+
+For legacy artifacts, each top-level addressed memory object is lowered
 as one visible memory-interface bundle, not as storage instantiated inside the
 bare core.
 
@@ -373,7 +392,8 @@ This keeps:
 This split avoids making front-end and allocation logic depend directly on
 Verilog-specific parameter names.
 
-Current assumption:
+Legacy fixed-latency memory assumption (modular channels instead use the
+explicit routing and transaction state described above):
 
 * one visible memory-interface bundle per top-level memory name
 * multiple scheduled/bound accesses may share that bundle when they are
@@ -644,6 +664,44 @@ Syntax:
 stage uglir
 ----
 
+=== Generated Module Definitions
+
+A design may include a flat catalog of generated definitions. Each definition
+has its own ports, constants, resources, assignments, attachments, muxes, and
+sequential blocks using the same syntax as the root design body:
+
+[source,text]
+----
+design composed
+stage uglir
+input x : i32
+output result : i32
+resources {
+  inst helper_inst : helper
+}
+helper_inst.x(x)
+helper_inst.result(result)
+module helper {
+  input x : i32
+  output result : i32
+  assign result = x + 1:i32
+}
+----
+
+`module` defines hardware; `inst` allocates an instance of a definition.
+Definitions may instantiate other definitions from the same catalog. Catalogs
+cannot nest, and names must be unique, including the root design name.
+Signal names are local to a definition. All generated instance ports require
+named connections with matching types and directions; missing or extra ports,
+multiple output drivers, and cycles in generated instantiation are rejected.
+Names not in the catalog resolve through the existing foreign-component path.
+
+The initial modular synthesis profile emits a composition root and one shared
+instance per reachable scalar procedure. The root owns call arbitration and
+response routing. Definition-local controllers and storage remain inside their
+function modules. Outer bus wrapping preserves this catalog. See
+`uhls_modular_synth_spec.adoc` for the invocation contract and remaining scope.
+
 === Port Declarations
 
 Ports describe the hardware module interface.
@@ -726,7 +784,7 @@ Semantics:
 * `net`
   * combinational signal
 * `inst`
-  * external datapath or controller component instance
+  * generated module or external datapath/controller component instance
 * `port`
   * external protocol or memory-facing interface resource
   * may carry structural parameters such as `word_t` and `word_len`
@@ -1066,7 +1124,7 @@ The following areas are intentionally left open for later refinement:
 * whether top-level output driving should always use `assign`
 * reset polarity/style conventions
 * multi-clock designs
-* hierarchy flattening versus nested module-style µglIR
+* separate generated-module package import/export
 
 These should be resolved only when the first `fsm -> uglir` lowering is
 implemented.

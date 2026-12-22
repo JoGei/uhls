@@ -46,12 +46,22 @@ A µC program consists of one or more function definitions.
 In the base µC subset:
 
 * one function is typically treated as the synthesis entry function
-* kernel functions are call-free
+* kernel functions may call statically named functions in an acyclic call graph
+* hierarchical synthesis retains those calls by default; inlining and loop
+  unrolling are explicit optimization transforms
 * integrated testbench translation units may additionally contain `main` calling kernel functions directly
 * recursion is not allowed
 * dynamic dispatch is not allowed
 
-This keeps frontend lowering and HLS behavior simple.
+The modular implementation supports scalar straight-line bodies, nested and
+sequential branches with scalar merges, structured pre-test loops, and capacity-one
+calls. Loops may nest and contain branches and calls; one iteration is active
+at a time. Hardware functions must have one final return; each loop must have
+one entry, one latch, and one header-controlled exit. Irreducible control,
+additional loop latches/exits, and early/multiple returns are rejected as
+noncanonical synthesis inputs. Memory interfaces and generated component
+export/import remain implementation increments described in
+xref:uhls_modular_synth_spec.adoc[the modular synthesis specification].
 
 == Types
 
@@ -208,6 +218,7 @@ Restrictions:
 * no variadic functions
 * no recursion
 * no multiple return values
+* synthesized kernels require one final return after their structured regions
 * no user-defined calls inside kernel functions
 
 Example:
@@ -248,6 +259,7 @@ Restrictions for the frontend:
 * step is affine and explicit
 * loop condition is a simple comparison
 * no `break` or `continue`
+* no return from inside the loop body
 * no hidden side effects in the header
 
 This ensures loops lower cleanly into explicit control-flow graphs and are suitable for dependence and scheduling analyses.

@@ -169,7 +169,77 @@ The fastest way to explore the tool is to run the repository-local CLI:
 ./uhls --help
 ```
 
-A minimal frontend flow from C to RTL (via C->µIR->µhIR->µglIR->.v):
+A minimal C-to-RTL flow now preserves callable function units. The
+[modular_calls example](examples/modular_calls/README.adoc) has two different
+callers sharing one `helper` instance. Run this from the repository root:
+
+```bash
+export UHLS_ROOT="$PWD"
+mkdir -p modular_calls_build
+./uhls parse examples/modular_calls/modular_calls.c -o modular_calls_build/input.uir
+./uhls run modular_calls_build/input.uir --function modular_calls --arg x_0=3
+./uhls seq modular_calls_build/input.uir --top modular_calls -o modular_calls_build/seq.uhir
+./uhls alloc modular_calls_build/seq.uhir -exg src/uhls/backend/hls/impl/generic/gen.uhlslib.json -o modular_calls_build/alloc.uhir
+./uhls sched modular_calls_build/alloc.uhir --algo asap -o modular_calls_build/sched.uhir
+./uhls bind modular_calls_build/sched.uhir -o modular_calls_build/bind.uhir
+./uhls fsm modular_calls_build/bind.uhir -o modular_calls_build/fsm.uhir
+./uhls glue modular_calls_build/fsm.uhir -o modular_calls_build/design.uglir
+./uhls rtl modular_calls_build/design.uglir --hdl verilog -o modular_calls_build/design.v
+```
+
+The interpreter returns `26` for `x=3`; the frontend names that parameter `x_0`
+in µIR. The RTL contains four callable function
+definitions and a composition module; each function accepts one invocation at
+a time through `req_valid/req_ready` and `resp_valid/resp_ready`. The generic
+component library supplies the arithmetic HDL dependencies.
+
+The current executable increment supports scalar procedures with nested and
+sequential branches and loops, scalar merges, and acyclic direct calls. Each branch runs
+only its selected arm, including calls to shared helpers. See the runnable
+[modular branches example](examples/modular_branches/README.adoc).
+The [modular loops example](examples/modular_loops/README.adoc) adds retained
+loops with atomic carried-value updates and one active iteration at a time.
+Canonical control is required: loops exit through their header condition and
+functions have one final return. Early returns and other noncanonical control
+are rejected. The [modular memory example](examples/modular_memory/README.adoc)
+adds addressed loads/stores, aliased array arguments, and shared helpers with
+separate memory request/response handshakes, including same-cycle completion.
+The [modular library example](examples/modular_library/README.adoc) exports a
+loop-and-memory helper, compiles callers without its body, and links independently
+exported callers to one shared helper. Run its build and software/RTL checks with
+`./examples/modular_library/run.sh`. Local arrays and pipelined invocation
+remain subsequent increments. Scheduling diagnoses unsupported constructs. Inlining and unrolling
+are explicit source transformations, and `bind --flatten` is reserved for old
+static artifacts. See the [modular synthesis specification](doc/uhls_modular_synth_spec.adoc)
+for the broader requirements and acceptance goals.
+
+Optional outer bus adapters use the existing commands:
+
+```bash
+./uhls glue modular_calls_build/fsm.uhir --wrap=slave --protocol=obi -o modular_calls_build/obi.uglir
+./uhls rtl modular_calls_build/obi.uglir --hdl verilog -o modular_calls_build/obi.v
+./uhls drv modular_calls_build/obi.uglir --lang=c -o modular_calls_build/obi.h
+```
+
+Calls between function units use their handshake directly; the bus adapter
+surrounds the composition. Source and graph inspection remain available through
+`uhls view`:
+
+```bash
+./uhls view modular_calls_build/input.uir --what cdfg --dot -o modular_calls_build/source.dot
+dot -Tsvg modular_calls_build/source.dot > modular_calls_build/source.svg
+```
+
+<details>
+<summary>Historical flat dot4 pipeline and ASIC flow</summary>
+
+The commands below document the former flattened memory/loop workflow. They
+are retained as historical guidance for compatible saved artifacts and earlier
+revisions; they are **not a working source-to-RTL quick start on this branch**.
+Fresh `seq` output selects the modular profile and its handshaked memory
+contract. The existing example Makefile still describes
+this historical pipeline. The frontend and µIR interpreter remain usable for
+these source examples.
 
 **frontend**
 
@@ -202,7 +272,8 @@ mkdir -p build/asic
 # for yosys openroad see examples/Makefile
 ```
 
-To run the frontend->middleend->backend pipeline above on the example `dot4_relu` through the example Makefile and emit generated artifacts under `./build/` in the directory you invoked `make` from:
+The historical example Makefile ran this pipeline and emitted artifacts under
+`./build/` in the directory where `make` was invoked:
 
 ```bash
 make -C examples [STEM=dot4_relu]
@@ -239,6 +310,8 @@ To run artifacts directly from the CLI with the interpreter. `--uhir/--uglir` ho
 ./uhls run build/dot4_relu.uir --uhir dot4_relu.seq.uhir
 ./uhls run dot4_relu.opt.uir --backend=verilator --uglir dot4_relu.obi_slave.uglir
 ```
+
+</details>
 
 ## quick start with Docker:
 

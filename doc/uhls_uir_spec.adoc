@@ -7,7 +7,7 @@
 .tldr:
 [quote]
 ____
-µIR is the single canonical IR of µhLS: typed, block-based, scalar-SSA, with explicit control flow and explicit memory via `load` / `store`. Frontends lower directly to `.uir`; the HLS flow uses a call-free kernel subset, while the extended frontend/testbench subset also permits direct calls, function-local arrays, and `print`.
+µIR is the single canonical IR of µhLS: typed, block-based, scalar-SSA, with explicit control flow and explicit memory via `load` / `store`. Frontends lower directly to `.uir`; modular HLS retains supported direct calls, while the frontend/testbench subset additionally permits function-local arrays and `print`.
 ____
 
 == Overview
@@ -67,8 +67,8 @@ The IR has the following properties:
 * allow *no implicit fallthrough*
 * model memory explicitly via `load` and `store`
 
-The core HLS flow uses the call-free subset.
-An extended form supports direct calls plus testbench-oriented `local` and `print`.
+The modular HLS flow admits statically resolved direct calls.
+The software/testbench subset also supports `local` and `print`.
 
 == µIR Specification
 
@@ -327,15 +327,24 @@ A µIR function is well-formed iff:
 
 For HLS scheduling, binding, and FSM generation:
 
-* all user-visible computation is single-procedure
-* non-inlined calls are not allowed
-* extended-call µIR must be transformed before HLS proper
-* calls must be:
-** inlined, or
-** rejected, or
-** replaced by modeled intrinsics
+* direct calls form an acyclic call graph and retain function boundaries by default
+* each reachable call requires a definition or a supported explicit hardware contract
+* repeated calls share one function instance under the selected allocation policy
+* inlining and loop unrolling require explicit input optimization transforms
+* unsupported recursion, missing implementations, and control/storage shapes
+  receive diagnostics; synthesis must not silently erase their boundaries
 
-This keeps the HLS backend simple and algorithm-focused.
+The executable modular profile accepts scalar straight-line bodies, nested and
+sequential branches with scalar merges, structured pre-test loops, and capacity-one
+calls. Each loop has a single entry, latch, and header-controlled exit, and may
+contain nested loops, branches, and calls. Iterations do not overlap. Functions
+require one final return. Early/multiple returns, loop-body exits, additional
+latches, and irreducible loops violate the canonical synthesis contract and
+are rejected. Memory accesses require a later implementation increment. Legacy intermediate
+artifacts remain readable through
+their existing stage contracts. See
+xref:uhls_modular_synth_spec.adoc[the modular synthesis revision] for the complete
+target and later implementation gates.
 
 === Software backend subset
 

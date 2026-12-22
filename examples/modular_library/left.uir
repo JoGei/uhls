@@ -1,0 +1,6 @@
+func left(x_0:i32, A:i32[8], B:i32[8]) -> i32
+
+block entry:
+    t0_0:i32 = call helper(A, A, 2:i32, x_0)
+    t1_0:i32 = add t0_0, 1:i32
+    ret t1_0

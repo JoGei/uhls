@@ -171,6 +171,22 @@ class CallableContractTests(unittest.TestCase):
                 export_callable_library(self.fsm, rejected_output, library, Path.cwd())
             self.assertFalse(rejected_output.exists())
 
+    def test_export_rejects_stale_imported_contract_before_writing(self):
+        library = {**deepcopy(self.library), **deepcopy(self.package["components"])}
+        _, graph = _library_and_graph()
+        seq = lower_module_to_seq(
+            lower_source_to_uir(_SOURCE), top="package_top",
+            call_bindings={"leaf": "callable_leaf"}, component_library=library,
+        )
+        fsm = lower_bind_to_fsm(lower_sched_to_bind(lower_alloc_to_sched(
+            lower_seq_to_alloc(seq, executability_graph=graph),
+        )))
+        library["callable_leaf"]["callable"]["provenance"]["regions"].append("different_implementation")
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "stale.uhlslib.json"
+            with self.assertRaisesRegex(ValueError, "stale callable contract"):
+                export_callable_library(fsm, output, library, self.package_path.parent)
+            self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":

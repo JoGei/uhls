@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+import json
 
 from uhls.backend.hls.uhir.model import (
     AttributeValue,
@@ -94,21 +95,35 @@ class SGDesign:
 def build_sequencing_graph(
     module: Module,
     top: str | None = None,
+    *,
+    call_bindings: dict[str, str] | None = None,
+    component_library: dict | None = None,
 ) -> SGDesign:
     """Lower one canonical µIR module to an internal sequencing graph."""
     root = _select_top_function(module, top)
-    reachable = _reachable_functions(module, root)
-    external_callees = _reachable_external_callees(module, reachable)
-    lowerer = _SeqLowerer(module=module, reachable=reachable, external_callees=external_callees, top=root)
+    imports = _resolve_callable_imports(module, root, call_bindings or {}, component_library or {})
+    reachable = _reachable_functions(module, root, stop_at=frozenset(imports))
+    external_callees = [name for name in _reachable_external_callees(module, reachable) if name not in imports]
+    lowerer = _SeqLowerer(module=module, reachable=reachable, external_callees=external_callees, top=root,
+                         imported_callables=imports)
     return lowerer.lower()
 
 
 def lower_module_to_seq(
     module: Module,
     top: str | None = None,
+    *,
+    call_bindings: dict[str, str] | None = None,
+    component_library: dict | None = None,
 ) -> UHIRDesign:
     """Lower one canonical µIR module to hierarchical `seq` µhIR."""
-    return _sequencing_graph_to_uhir(build_sequencing_graph(module, top))
+    design = _sequencing_graph_to_uhir(build_sequencing_graph(
+        module, top, call_bindings=call_bindings, component_library=component_library,
+    ))
+    from .callable_imports import validate_imported_procedures
+
+    validate_imported_procedures(design)
+    return design
 
 
 def _sequencing_graph_to_uhir(graph: SGDesign) -> UHIRDesign:
@@ -185,7 +200,7 @@ def _select_top_function(module: Module, requested: str | None) -> Function:
     raise ValueError("module contains multiple functions; pass --top")
 
 
-def _reachable_functions(module: Module, root: Function) -> list[Function]:
+def _reachable_functions(module: Module, root: Function, *, stop_at: frozenset[str] = frozenset()) -> list[Function]:
     discovered: dict[str, Function] = {}
     worklist = [root]
     while worklist:
@@ -197,9 +212,88 @@ def _reachable_functions(module: Module, root: Function) -> list[Function]:
             for instruction in block.instructions:
                 if isinstance(instruction, CallOp):
                     callee = module.get_function(instruction.callee)
-                    if callee is not None:
+                    if callee is not None and callee.name not in stop_at:
                         worklist.append(callee)
     return [discovered[root.name], *sorted((f for name, f in discovered.items() if name != root.name), key=lambda item: item.name)]
+
+
+def _resolve_callable_imports(module, root, bindings, components):
+    """Resolve explicit implementations before traversing any selected body."""
+    if not isinstance(bindings, dict) or any(not isinstance(key, str) or not isinstance(value, str) for key, value in bindings.items()):
+        raise ValueError("call_bindings requires a symbol-to-component mapping")
+    if root.name in bindings:
+        raise ValueError("the selected entry must have a source implementation; bind its callees instead")
+    if not bindings:
+        return {}
+    from .lib.callable import validate_callable_component
+
+    imports, visiting, traversed = {}, set(), set()
+
+    def imported(symbol, component):
+        if symbol == root.name:
+            raise ValueError("an imported service cannot replace the selected source entry")
+        if symbol in visiting:
+            raise ValueError(f"imported callable graph does not support recursive services at '{symbol}'")
+        if symbol in imports:
+            if imports[symbol][0] != component:
+                raise ValueError(f"callable '{symbol}' has conflicting component bindings")
+            return
+        if symbol in bindings and bindings[symbol] != component:
+            raise ValueError(f"callable '{symbol}' has conflicting explicit and service component bindings")
+        payload = components.get(component)
+        if payload is None:
+            raise ValueError(f"callable binding '{symbol}' references missing component '{component}'")
+        contract = validate_callable_component(component, payload, components=components)
+        if contract["symbol"] != symbol:
+            raise ValueError(f"callable binding '{symbol}' has a mismatched component symbol")
+        function = module.get_function(symbol)
+        if function is not None:
+            actual = tuple(_parameter_type_name(parameter.type) for parameter in function.params)
+            expected = tuple(parameter["type"] for parameter in contract["signature"]["params"])
+            if (tuple(value.replace(" ", "") for value in actual) != tuple(value.replace(" ", "") for value in expected)
+                    or (type_name(function.return_type) or "void") != contract["signature"]["return_type"]):
+                raise ValueError(f"callable binding '{symbol}' has an incompatible source signature")
+        visiting.add(symbol)
+        imports[symbol] = (component, contract)
+        for service in contract["services"]:
+            imported(service["symbol"], service["component"])
+        visiting.remove(symbol)
+
+    def source(function):
+        if function.name in traversed:
+            return
+        traversed.add(function.name)
+        for block in function.blocks:
+            for instruction in block.instructions:
+                if not isinstance(instruction, CallOp):
+                    continue
+                if instruction.callee in bindings:
+                    imported(instruction.callee, bindings[instruction.callee])
+                elif instruction.callee in imports:
+                    continue
+                elif (callee := module.get_function(instruction.callee)) is not None:
+                    source(callee)
+
+    for symbol, component in bindings.items():
+        imported(symbol, component)
+    source(root)
+    # A service selected while traversing another package may also be called
+    # directly from source; the final reachability walk stops at every import.
+    used = set()
+
+    def retain(symbol):
+        if symbol in used:
+            return
+        used.add(symbol)
+        for service in imports[symbol][1]["services"]:
+            retain(service["symbol"])
+
+    for function in _reachable_functions(module, root, stop_at=frozenset(imports)):
+        for block in function.blocks:
+            for instruction in block.instructions:
+                if isinstance(instruction, CallOp) and instruction.callee in imports:
+                    retain(instruction.callee)
+    return {symbol: imports[symbol] for symbol in sorted(used)}
 
 
 def _reachable_external_callees(module: Module, reachable: list[Function]) -> list[str]:
@@ -213,18 +307,19 @@ def _reachable_external_callees(module: Module, reachable: list[Function]) -> li
     return sorted(externals)
 
 
-def _pure_scalar_functions(module: Module) -> frozenset[str]:
+def _pure_scalar_functions(module: Module, *, opaque_pure: dict[str, bool] | None = None) -> frozenset[str]:
     """Prove the narrow effect-free call summary used to remove source barriers.
 
     Unknown/external calls, memory, output, local arrays and unsupported control
     stay conservative. The fixed point deliberately does not bless recursion.
     """
-    pure: set[str] = set()
+    opaque_pure = opaque_pure or {}
+    pure: set[str] = {symbol for symbol, is_pure in opaque_pure.items() if is_pure}
     changed = True
     while changed:
         changed = False
         for function in module.functions:
-            if function.name in pure or function.local_arrays or not is_structured_control(function):
+            if function.name in opaque_pure or function.name in pure or function.local_arrays or not is_structured_control(function):
                 continue
             if any(isinstance(parameter.type, ArrayType) for parameter in function.params):
                 continue
@@ -258,9 +353,13 @@ class _SeqLowerer:
     top: Function
     value_counter: int = 0
     pure_functions: frozenset[str] = field(default_factory=frozenset)
+    imported_callables: dict = field(default_factory=dict)
 
     def lower(self) -> SGDesign:
-        self.pure_functions = _pure_scalar_functions(self.module)
+        self.pure_functions = _pure_scalar_functions(self.module, opaque_pure={
+            symbol: contract["effects"]["memory"] == "none" and contract["effects"]["state"] == "invocation"
+            for symbol, (_, contract) in self.imported_callables.items()
+        })
         design = SGDesign(name=self.module.name or self.top.name)
         design.inputs.extend(self._top_inputs())
         if type_name(self.top.return_type) is not None:
@@ -280,6 +379,21 @@ class _SeqLowerer:
             )
         for callee in self.external_callees:
             units.append(self._external_stub_unit(callee))
+        for symbol, (component, contract) in sorted(self.imported_callables.items()):
+            unit = self._external_stub_unit(symbol)
+            source, sink = unit.nodes
+            signature = contract["signature"]
+            source.attributes.update(
+                symbol=symbol, interface="req_resp", entry=False,
+                params=tuple(parameter["name"] for parameter in signature["params"]),
+                param_types=tuple(parameter["type"] for parameter in signature["params"]),
+                return_type=signature["return_type"], effect_order=(),
+                import_component=component,
+                import_contract=json.dumps(contract, sort_keys=True, separators=(",", ":")),
+            )
+            unit.edges.append(SGEdge("data", source.id, sink.id))
+            unit.region_refs = sorted({_function_region_id(service["symbol"]) for service in contract["services"]})
+            units.append(unit)
         for unit in units:
             self._close_dangling_vertices(unit)
             self._prune_redundant_boundary_edges(unit)

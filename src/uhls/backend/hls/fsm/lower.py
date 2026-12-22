@@ -55,12 +55,14 @@ def lower_bind_to_fsm(design: UHIRDesign, *, encoding: str = "binary") -> UHIRDe
     lowered.schedule = None if design.schedule is None else UHIRSchedule(design.schedule.kind)
     lowered.resources = [UHIRResource(resource.kind, resource.id, resource.value, resource.target) for resource in design.resources]
     if modular:
+        from uhls.backend.hls.callable_imports import imported_contract
         from uhls.backend.hls.sched.regions import procedure_regions
 
         reserved_names = modular_controller_reserved_names(design)
         lowered.controllers = [
             _build_modular_controller(owned[0], normalized_encoding, reserved_names=reserved_names, regions=owned)
             for owned in procedure_regions(design).values()
+            if imported_contract(owned[0]) is None
         ]
     elif symbolic:
         lowered.controllers = [_build_dynamic_controller(design, normalized_encoding)]

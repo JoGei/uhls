@@ -43,6 +43,10 @@ def emit_uglir_to_verilog(
 ) -> str:
     """Render the root and every generated module definition exactly once."""
     catalog = generated_module_catalog(design)
+    if reset is not None and (reset.kind != "sync" or reset.polarity != "active_hi"):
+        if any(resource.kind == "port" and resource.value.startswith("callable_import<")
+               for module in catalog.values() for resource in module.resources):
+            raise ValueError("imported callable profile req_resp_v1 requires sync+active_hi reset; opaque HDL cannot be retargeted")
     instantiated_modules = {
         parse_component_spec(resource.value)[0]
         for module in catalog.values() for resource in module.resources if resource.kind == "inst"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from uhls.backend.hls.uhir.model import UHIRDesign, UHIRResource
+from uhls.backend.hls.callable_imports import validate_imported_procedures
 from uhls.backend.hls.memory import is_memory_operation
 
 from .interfaces import OperationBinderBase, OperationBindingResult
@@ -21,6 +22,7 @@ def bind_modular_operations(design: UHIRDesign, *, flatten: bool = False) -> Ope
     helper = OperationBinderBase()
     helper.validate_sched_stage(design)
     procedure_regions(design)
+    validate_imported_procedures(design)
     if flatten:
         raise ValueError("modular binding preserves procedures; use explicit source inline/unroll transforms instead of --flatten")
     resources: list[UHIRResource] = []

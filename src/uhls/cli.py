@@ -665,10 +665,14 @@ def view_cmd(
 @cli.command("seq")
 @click.argument("input_path", metavar="input", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--top", "top_name", help="Entry function to synthesize with its reachable procedures retained as callable units.")
+@click.option("--resources", "resources_path", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Callable library used by explicit --bind-call selections.")
+@click.option("--bind-call", "call_binding_specs", multiple=True, help="Select symbol=component from --resources, overriding a matching source body. Repeat for multiple symbols.")
 @click.option("-o", "--output", type=click.Path(dir_okay=False, path_type=Path))
 def seq_cmd(
     input_path: Path,
     top_name: str | None,
+    resources_path: Path | None,
+    call_binding_specs: tuple[str, ...],
     output: Path | None,
 ) -> None:
     """Lower canonical µIR to modular seq-stage µhIR.
@@ -681,7 +685,21 @@ def seq_cmd(
     module = _load_ir_file(input_path)
     if not hasattr(module, "functions"):
         raise CLIError(f"'seq' expects canonical µIR input, got {type(module).__name__}")
-    design = lower_module_to_seq(module, top=top_name)
+    bindings = {}
+    for spec in call_binding_specs:
+        symbol, separator, component = spec.partition("=")
+        if not separator or not symbol.strip() or not component.strip():
+            raise CLIError("'seq --bind-call' expects <symbol>=<component>")
+        symbol, component = symbol.strip(), component.strip()
+        if symbol in bindings:
+            raise CLIError(f"duplicate callable binding for '{symbol}'")
+        bindings[symbol] = component
+    if bindings and resources_path is None:
+        raise CLIError("'seq --bind-call' requires --resources <package.uhlslib>")
+    library = None if resources_path is None else _load_component_library(resources_path)
+    design = lower_module_to_seq(module, top=top_name, call_bindings=bindings, component_library=library)
+    if resources_path is not None:
+        design.component_libraries = _record_component_library_provenance([str(resources_path)], output)
     _write_or_print_text(format_uhir(design), output)
 
 
@@ -1367,6 +1385,7 @@ def sched_cmd(input_path: Path, algo: str | None, sgu_latency_max: str | None, o
         raise CLIError(f"'sched' expects alloc-stage µhIR input, got stage '{design.stage}'")
     scheduler_kwargs = _parse_scheduler_cli_kwargs(sgu_latency_max=sgu_latency_max)
     scheduled = lower_alloc_to_sched(design, scheduler=_lookup_flat_sgu_scheduler(algo, scheduler_kwargs=scheduler_kwargs))
+    scheduled.component_libraries = _record_component_library_provenance(design.component_libraries, output, artifact_path=input_path)
     _write_or_print_text(format_uhir(scheduled), output)
 
 
@@ -1430,6 +1449,7 @@ def bind_cmd(
     if design.stage != "sched":
         raise CLIError(f"'bind' expects sched-stage µhIR input, got stage '{design.stage}'")
     bound = lower_sched_to_bind(design, binder=_lookup_operation_binder(algo, binder_kwargs={"flatten": flatten}))
+    bound.component_libraries = _record_component_library_provenance(design.component_libraries, output, artifact_path=input_path)
     rendered = format_uhir(bound)
     _write_or_print_text(rendered, output)
 
@@ -1466,6 +1486,7 @@ def fsm_cmd(input_path: Path, encoding: str, output: Path | None) -> None:
     if design.stage != "bind":
         raise CLIError(f"'fsm' expects bind-stage µhIR input, got stage '{design.stage}'")
     lowered = lower_bind_to_fsm(design, encoding=encoding)
+    lowered.component_libraries = _record_component_library_provenance(design.component_libraries, output, artifact_path=input_path)
     _write_or_print_text(format_uhir(lowered), output)
 
 
@@ -1523,6 +1544,7 @@ def fsm_cmd(input_path: Path, encoding: str, output: Path | None) -> None:
     is_flag=True,
     help="Run synth-only ASIC area estimation on the wrapped µglIR. If -o is omitted, only the area report is printed.",
 )
+@click.option("--link-report", type=click.Path(dir_okay=False, path_type=Path), help="Write callable implementation and physical-instance selection as JSON (fsm input).")
 @click.option("-o", "--output", type=click.Path(dir_okay=False, path_type=Path))
 def glue_cmd(
     input_path: Path,
@@ -1531,6 +1553,7 @@ def glue_cmd(
     protocol: str | None,
     target_name: str | None,
     estimate_area: bool,
+    link_report: Path | None,
     output: Path | None,
 ) -> None:
     """Lower fsm-stage µhIR to µglIR and optionally apply wrapper composition."""
@@ -1546,6 +1569,12 @@ def glue_cmd(
         lowered = design
     else:
         raise CLIError(f"'glue' expects fsm-stage µhIR or µglIR input, got stage '{design.stage}'")
+    report = None
+    if link_report is not None:
+        if design.stage != "fsm" or design.schedule is None or design.schedule.kind != "modular":
+            raise CLIError("'glue --link-report' requires modular fsm-stage µhIR input")
+        from uhls.backend.hls.uglir.composition import callable_link_report
+        report = callable_link_report(design, component_library)
     try:
         lowered = wrap_uglir_design(
             lowered,
@@ -1555,8 +1584,20 @@ def glue_cmd(
         )
     except (NotImplementedError, ValueError) as exc:
         raise CLIError(str(exc)) from exc
+    from uhls.backend.hls.uglir.model import generated_module_catalog
+    if any(resource.kind == "port" and resource.value.startswith("callable_import<")
+           for module in generated_module_catalog(lowered).values() for resource in module.resources):
+        # Fail at linking when a selected package has lost its HDL dependencies.
+        from uhls.backend.hls.rtl.verilator import _collect_verilog_support_assets
+        _collect_verilog_support_assets(lowered, component_library, _library_root)
+    lowered.component_libraries = _record_component_library_provenance(
+        [str(resources_path)] if resources_path is not None else design.component_libraries,
+        output, artifact_path=None if resources_path is not None else input_path,
+    )
     if not estimate_area or output is not None:
         _write_or_print_text(_format_hls_exchange_design(lowered), output)
+    if report is not None:
+        _write_or_print_text(json.dumps(report, indent=2), link_report)
     if estimate_area:
         if target_name is None:
             raise CLIError("'glue --estimate-area' requires --target")

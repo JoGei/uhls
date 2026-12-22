@@ -43,6 +43,22 @@ def _validate_module_for_rtl(design: UGLIRDesign, catalog: dict[str, UGLIRDesign
         }
     )
     instance_ids = {resource.id for resource in design.resources if resource.kind == "inst"}
+    import_targets: set[str] = set()
+    for metadata in design.resources:
+        if metadata.kind != "port" or not metadata.value.startswith("callable_import<"):
+            continue
+        _kind, profile = parse_component_spec(metadata.value)
+        if (set(profile) != {"component", "profile", "contract"}
+                or profile["profile"] != "req_resp_v1"
+                or re.fullmatch(r"[A-Za-z_][\w$]*", profile["component"]) is None
+                or re.fullmatch(r"[0-9a-f]{64}", profile["contract"]) is None):
+            raise ValueError(f"callable import '{metadata.id}' has invalid contract metadata")
+        if metadata.target not in instance_ids or metadata.target in import_targets:
+            raise ValueError(f"callable import '{metadata.id}' requires one unique instance target")
+        imported = resources[metadata.target]
+        if imported.target != profile["component"] or parse_component_spec(imported.value)[0] in catalog:
+            raise ValueError(f"callable import '{metadata.id}' has an inconsistent opaque implementation target")
+        import_targets.add(metadata.target)
     mux_resource_types = {resource.id: resource.value for resource in design.resources if resource.kind == "mux"}
     assign_targets = Counter(assign.target for assign in design.assigns)
     ctrl_labels = _ctrl_labels_by_signal(design)

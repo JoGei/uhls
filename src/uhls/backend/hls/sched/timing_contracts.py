@@ -12,6 +12,7 @@ from collections import Counter
 from dataclasses import dataclass
 
 from uhls.backend.hls.lib import resolve_component_definition
+from uhls.backend.hls.callable_imports import imported_contract, validate_imported_procedures
 from uhls.backend.hls.memory import is_memory_operation
 from uhls.backend.hls.uhir.model import UHIRDesign, UHIRNode, UHIRRegion
 from .regions import ensure_modular_value_dependencies, procedure_regions
@@ -57,11 +58,14 @@ def infer_modular_timing(design: UHIRDesign, *, validate: bool = False) -> dict[
 
     groups = procedure_regions(design)
     ensure_modular_value_dependencies(design, groups)
+    imports = validate_imported_procedures(design)
+    symbol_regions = {_source(members[0]).attributes["symbol"]: name for name, members in groups.items()}
     regions = {region.id: region for region in design.regions}
     counts = Counter(
         node.attributes["child"]
         for region in design.regions for node in region.nodes if node.opcode == "call"
     )
+    counts.update(symbol_regions[service["symbol"]] for contract in imports.values() for service in contract["services"])
     contracts: dict[str, ResponseTiming] = {}
     visiting: set[str] = set()
 
@@ -75,6 +79,20 @@ def infer_modular_timing(design: UHIRDesign, *, validate: bool = False) -> dict[
         region = members[0]
         if _source(region).attributes.get("control_model") != "dependency":
             raise ValueError(f"modular timing for '{region_id}' requires dependency scheduling; rerun sched")
+        if region_id in imports:
+            contract = imports[region_id]
+            for service in contract["services"]:
+                visit(symbol_regions[service["symbol"]])
+            timing = ResponseTiming(None, None, bool(contract["services"]))
+            _store_or_validate(_source(region), {
+                "version": _VERSION, "start_event": "req_fire", "end_event": "resp_valid",
+                "edge_convention": "post_edge", "response_kind": "unknown", "retirement_kind": "unknown",
+                "composed_response_kind": "unknown", "composed_no_stall_ii_kind": "unknown",
+                "unknown_reason": "opaque_callable_service", "uncontended_estimate_kind": "unknown",
+            }, validate=validate, context=region_id)
+            contracts[region_id] = timing
+            visiting.remove(region_id)
+            return timing
         calls = {node.id: node for member in members for node in member.nodes if node.opcode == "call"}
         children = {node_id: visit(node.attributes["child"]) for node_id, node in calls.items()}
 
@@ -261,15 +279,16 @@ def validate_modular_composition_timing(design: UHIRDesign, component_library=No
     _validate_modular_bind_timing(design)
     infer_modular_timing(design, validate=True)
     groups = procedure_regions(design)
+    implemented_groups = {name: members for name, members in groups.items() if imported_contract(members[0]) is None}
     controllers = {controller.attributes.get("region"): controller for controller in design.controllers}
-    if set(controllers) != set(groups) or len(controllers) != len(design.controllers):
-        raise ValueError("modular composition requires one controller per procedure")
+    if set(controllers) != set(implemented_groups) or len(controllers) != len(design.controllers):
+        raise ValueError("modular composition requires one controller per source procedure and none for imported callables")
     resources = {resource.id: resource for resource in design.resources}
     if len(resources) != len(design.resources):
         raise ValueError("modular composition contains duplicate physical resources")
     used_resources: set[str] = set()
     reserved_names = modular_controller_reserved_names(design)
-    for members in groups.values():
+    for members in implemented_groups.values():
         region = members[0]
         capacity = _source(region).attributes.get("capacity")
         if type(capacity) is not int or capacity != 1:

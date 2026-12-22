@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
+import json
 from math import ceil, log2
+
+from uhls.backend.hls.callable_imports import imported_contract
 
 from uhls.backend.hls.memory import MEM_CONTEXT_TYPE, memory_element_type
 from uhls.backend.hls.sched.hierarchy import validate_modular_profile
 from uhls.backend.hls.sched.regions import procedure_regions
 from uhls.backend.hls.sched.timing_contracts import validate_modular_composition_timing
-from uhls.backend.hls.uhir.model import UHIRDesign, UHIRPort, UHIRSchedule
+from uhls.backend.hls.uhir.model import UHIRDesign, UHIRNode, UHIRPort, UHIRRegion, UHIRSchedule
 from .model import (
     UGLIRAssign, UGLIRAttach, UGLIRDesign, UGLIRPort, UGLIRResource,
     UGLIRSeqBlock, UGLIRSeqUpdate,
@@ -34,6 +38,8 @@ def lower_function_definitions(design: UHIRDesign, component_library=None) -> di
     signatures = {name: _signature(region) for name, region in procedures.items()}
     definitions = {}
     for region_id, region in procedures.items():
+        if imported_contract(region) is not None:
+            continue
         signature = signatures[region_id]
         local = UHIRDesign(
             name=f"uhls_fn_{signature['symbol']}", stage="fsm",
@@ -75,8 +81,78 @@ def lower_function_definitions(design: UHIRDesign, component_library=None) -> di
     return definitions
 
 
+def _imported_interface(region, component_library):
+    """Validate the frozen import against its selected HDL component."""
+    from uhls.backend.hls.lib.callable import validate_callable_component
+
+    contract = imported_contract(region)
+    component_name = _signature(region)["import_component"]
+    if component_library is None or component_name not in component_library:
+        raise ValueError(f"imported procedure '{region.id}' requires component '{component_name}'")
+    component = component_library[component_name]
+    current = validate_callable_component(component_name, component, component_library)
+    if current != contract:
+        raise ValueError(f"imported procedure '{region.id}' has a stale callable contract; rerun seq with the selected library")
+    interface = UGLIRDesign(name=component["hdl"]["module"])
+    for name, payload in component["ports"].items():
+        direction = payload["dir"]
+        port_type = "i1" if payload["type"] == "reset" else payload["type"]
+        (interface.inputs if direction == "input" else interface.outputs).append(UGLIRPort(direction, name, port_type))
+    return interface
+
+
+def _routing_regions(owned_regions, signatures):
+    """Describe opaque service endpoints for routing, never as scheduled bodies.
+
+    These ephemeral descriptors reuse the routing helpers' node interface. They
+    contain no datapath instructions, and are not added to the saved µhIR.
+    """
+    by_symbol = {signature["symbol"]: proc for proc, signature in signatures.items()}
+    routing = dict(owned_regions)
+    for proc, members in owned_regions.items():
+        contract = imported_contract(members[0])
+        if contract is None:
+            continue
+        endpoints = UHIRRegion(id=proc, kind="procedure")
+        for service in contract["services"]:
+            child = by_symbol[service["symbol"]]
+            endpoints.nodes.append(UHIRNode(
+                service["id"], "call",
+                (service["symbol"], *(argument if argument is not None else "0" for argument in service["arguments"])),
+                signatures[child]["return_type"], {"child": child},
+            ))
+        for memory in contract["memory"]:
+            endpoints.nodes.append(UHIRNode(
+                memory["id"], memory["operation"], (memory["parameter"],),
+                attributes={"memory_type": memory["type"]},
+            ))
+        routing[proc] = (endpoints,)
+    return routing
+
+
+def callable_link_report(design: UHIRDesign, component_library=None) -> dict:
+    """Report implementation selection and composition-owned physical instances."""
+    groups = procedure_regions(design)
+    units = []
+    for proc, members in groups.items():
+        signature = _signature(members[0])
+        contract = imported_contract(members[0])
+        if contract is not None:
+            module_name = _imported_interface(members[0], component_library).name
+        else:
+            module_name = f"uhls_fn_{signature['symbol']}"
+        units.append({
+            "symbol": signature["symbol"], "procedure": proc,
+            "implementation": "imported" if contract is not None else "source",
+            "component": signature.get("import_component"), "module": module_name,
+            "instance": f"u_{proc}", "owner": design.name,
+            "regions": contract["provenance"]["regions"] if contract is not None else [region.id for region in members],
+        })
+    return {"version": 1, "design": design.name, "units": units}
+
+
 def lower_modular_fsm(design: UHIRDesign, component_library=None) -> UGLIRDesign:
-    """Compose source function definitions with one shared instance per symbol."""
+    """Link source and opaque callable implementations with one instance per symbol."""
     from .lower import _apply_signal_naming_convention
 
     definitions = lower_function_definitions(design, component_library)
@@ -87,10 +163,13 @@ def lower_modular_fsm(design: UHIRDesign, component_library=None) -> UGLIRDesign
         raise ValueError("modular composition requires exactly one entry procedure")
     root_id = roots[0]
     interfaces = dict(definitions)
+    for proc, members in owned_regions.items():
+        if imported_contract(members[0]) is not None:
+            interfaces[proc] = _imported_interface(members[0], component_library)
     module_names = [design.name, *(interface.name for interface in interfaces.values())]
     if len(set(module_names)) != len(module_names):
         raise ValueError("callable linking requires distinct HDL module names for selected implementations")
-    routing_regions = owned_regions
+    routing_regions = _routing_regions(owned_regions, signatures)
     callers = {name: [] for name in signatures}
     for proc, members in routing_regions.items():
         for node in (node for region in members for node in region.nodes if node.opcode == "call"):
@@ -108,7 +187,16 @@ def lower_modular_fsm(design: UHIRDesign, component_library=None) -> UGLIRDesign
     signals = {}
     for region_id, definition in interfaces.items():
         instance = f"u_{region_id}"
-        composition.resources.append(UGLIRResource("inst", instance, definition.name, region_id))
+        target = signatures[region_id].get("import_component", region_id)
+        composition.resources.append(UGLIRResource("inst", instance, definition.name, target))
+        if "import_component" in signatures[region_id]:
+            component = signatures[region_id]["import_component"]
+            contract = imported_contract(owned_regions[region_id][0])
+            contract_id = hashlib.sha256(json.dumps(contract, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            composition.resources.append(UGLIRResource(
+                "port", f"import_{region_id}",
+                f"callable_import<component={component}, profile=req_resp_v1, contract={contract_id}>", instance,
+            ))
         for port in [*definition.inputs, *definition.outputs]:
             if port.name in {"clk", "rst"} or (region_id == root_id and port.name in public):
                 signal = port.name

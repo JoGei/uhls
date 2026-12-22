@@ -6,6 +6,7 @@ from collections.abc import Callable
 import re
 
 from uhls.backend.hls.alloc import _operand_type
+from uhls.backend.hls.callable_imports import imported_contract, validate_imported_procedures
 from uhls.backend.hls.memory import is_memory_operation, memory_byte_count, memory_element_type, memory_endpoint
 from uhls.backend.hls.uhir.model import UHIRDesign, UHIREdge, UHIRNode, UHIRRegion
 from uhls.backend.hls.uhir.timing import TimingVar
@@ -43,6 +44,14 @@ def schedule_modular_regions(
     """
     validate_modular_profile(design)
     for region in design.regions:
+        if imported_contract(region) is not None:
+            # Declaration coordinates satisfy the stage format; no opaque
+            # operations or external service endpoints are scheduled here.
+            for node in region.nodes:
+                node.attributes.update(phase=0, start=0, end=0)
+            source = next(node for node in region.nodes if node.attributes.get("role") == "source")
+            source.attributes.update(capacity=1, control_model="dependency")
+            continue
         _schedule_procedure(region, scheduler, apply_schedule_result)
 
 
@@ -50,6 +59,7 @@ def validate_modular_profile(design: UHIRDesign) -> None:
     """Check callable shape and signatures at source and saved-artifact entries."""
     helper = SGUSchedulerBase()
     groups = procedure_regions(design)
+    imports = validate_imported_procedures(design)
     sources: dict[str, UHIRNode] = {}
     symbols: set[str] = set()
     for members in groups.values():
@@ -80,7 +90,7 @@ def validate_modular_profile(design: UHIRDesign) -> None:
         if source.attributes.get("local_arrays"):
             raise ValueError(f"modular scalar scheduling does not yet support local memory in '{region.id}'")
         returns = [node for member in members for node in member.nodes if node.opcode == "ret"]
-        if len(returns) != 1 or len(returns[0].operands) != (0 if result_type == "void" else 1):
+        if region.id not in imports and (len(returns) != 1 or len(returns[0].operands) != (0 if result_type == "void" else 1)):
             raise ValueError(f"modular scalar procedure '{region.id}' requires one matching return")
         if returns and returns[0] not in region.nodes:
             raise ValueError(f"modular procedure '{region.id}' rejects noncanonical early returns inside control regions")
@@ -116,6 +126,9 @@ def validate_modular_profile(design: UHIRDesign) -> None:
         raise ValueError("modular scheduling requires exactly one entry procedure")
 
     children: dict[str, list[str]] = {name: [] for name in groups}
+    symbol_regions = {source.attributes["symbol"]: name for name, source in sources.items()}
+    for name, contract in imports.items():
+        children[name].extend(symbol_regions[service["symbol"]] for service in contract["services"])
     for region_id, members in groups.items():
         region = members[0]
         value_types = _procedure_value_types(design, members, sources[region_id])

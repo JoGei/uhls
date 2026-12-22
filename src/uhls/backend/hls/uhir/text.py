@@ -722,6 +722,12 @@ def _split_range(text: str, line_number: int) -> tuple[str, str]:
 def _validate_design(design: UHIRDesign) -> None:
     if not design.regions:
         raise UHIRParseError("µhIR design must contain at least one region")
+    from uhls.backend.hls.callable_imports import validate_imported_procedures
+
+    try:
+        imported_procedures = validate_imported_procedures(design)
+    except ValueError as exc:
+        raise UHIRParseError(str(exc)) from exc
     modular = design.schedule is not None and design.schedule.kind == "modular"
     if design.stage == "seq":
         if design.schedule is not None:
@@ -783,7 +789,7 @@ def _validate_design(design: UHIRDesign) -> None:
             _validate_modular_transfers(design, controller, procedure_groups.get(controller.attributes.get("region"), ()))
     if modular and design.stage == "fsm":
         controlled_regions = [controller.attributes.get("region") for controller in design.controllers]
-        expected_regions = set(procedure_groups)
+        expected_regions = set(procedure_groups) - imported_procedures.keys()
         if len(controlled_regions) != len(set(controlled_regions)) or set(controlled_regions) != expected_regions:
             raise UHIRParseError("modular fsm µhIR must declare exactly one controller per procedure")
 

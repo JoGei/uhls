@@ -214,6 +214,9 @@ def lower_seq_to_alloc(
     memory_vendor_components: Mapping[str, Mapping[str, object]] | None = None,
 ) -> UHIRDesign:
     """Annotate one seq-stage design with chosen resource types and delays."""
+    from .callable_imports import validate_imported_procedures
+
+    validate_imported_procedures(design)
     if design.stage != "seq":
         raise ValueError(f"alloc lowering expects seq-stage µhIR input, got stage '{design.stage}'")
 

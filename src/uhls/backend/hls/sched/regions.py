@@ -7,6 +7,7 @@ Only call edges may share a procedure definition; branch arms have one owner.
 from __future__ import annotations
 
 from uhls.backend.hls.alloc import _looks_like_literal_operand
+from uhls.backend.hls.callable_imports import imported_contract, validate_imported_procedures
 from uhls.backend.hls.memory import is_memory_operation
 from uhls.backend.hls.uhir.model import UHIREdge, UHIRDesign, UHIRNode, UHIRRegion
 
@@ -86,6 +87,7 @@ def ensure_modular_effect_dependencies(
     represents its recursively contained effects; calls represent callee effects.
     """
     groups = procedure_regions(design) if groups is None else groups
+    imports = validate_imported_procedures(design)
     regions = {region.id: region for members in groups.values() for region in members}
     effectful: dict[str, bool] = {}
     visiting: set[str] = set()
@@ -100,6 +102,9 @@ def ensure_modular_effect_dependencies(
         visiting.add(region_id)
         # Evaluate every child, rather than short-circuiting past malformed calls.
         effects = [node_has_effects(node) for node in regions[region_id].nodes]
+        if region_id in imports:
+            contract = imports[region_id]
+            effects.append(contract["effects"]["memory"] != "none" or contract["effects"]["state"] != "invocation")
         visiting.remove(region_id)
         effectful[region_id] = any(effects)
         return effectful[region_id]
@@ -115,6 +120,8 @@ def ensure_modular_effect_dependencies(
         if not region_has_effects(procedure):
             continue
         for region in members:
+            if region.id in imports:
+                continue
             source = next(node for node in region.nodes if node.attributes.get("role") == "source")
             candidates = {node.id: node for node in region.nodes
                           if node.opcode in {"load", "store", "call", "branch", "loop"}}

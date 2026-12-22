@@ -697,11 +697,18 @@ def _collect_verilog_support_assets(
     include_dirs: list[Path] = []
     defines: list[str] = []
     seen_sources: set[Path] = set()
+    seen_source_contents: set[bytes] = set()
     seen_include_dirs: set[Path] = set()
     seen_defines: set[str] = set()
     catalog = generated_module_catalog(design)
-    resources = (resource for module in catalog.values() for resource in module.resources)
-    for resource in resources:
+    imports = {
+        (module.name, resource.target): parse_component_spec(resource.value)[1]
+        for module in catalog.values() for resource in module.resources
+        if resource.kind == "port" and resource.value.startswith("callable_import<")
+    }
+    selected_modules: set[str] = set()
+    resources = ((module, resource) for module in catalog.values() for resource in module.resources)
+    for module, resource in resources:
         if resource.kind != "inst":
             continue
         module_name, _params = parse_component_spec(resource.value)
@@ -711,7 +718,26 @@ def _collect_verilog_support_assets(
             raise ValueError(
                 f"Verilator run backend requires --resources for instance '{resource.id}: {resource.value}'"
             )
-        base_name, component = _resolve_instance_component(component_library, resource.value)
+        selection = imports.get((module.name, resource.id))
+        if selection is not None:
+            import hashlib
+            import json
+            from uhls.backend.hls.lib.callable import validate_callable_component
+            selected = selection.get("component")
+            if selected not in component_library:
+                raise ValueError(f"imported instance '{resource.id}' requires component '{selected}'")
+            base_name, component = selected, component_library[selected]
+            contract = validate_callable_component(base_name, component, component_library)
+            contract_id = hashlib.sha256(json.dumps(contract, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            if selection.get("profile") != "req_resp_v1" or selection.get("contract") != contract_id:
+                raise ValueError(f"imported instance '{resource.id}' has a stale callable contract; rerun seq/glue")
+            if component["hdl"]["module"] != module_name:
+                raise ValueError(f"imported instance '{resource.id}' has a stale HDL module selection")
+            selected_modules.add(module_name)
+        else:
+            base_name, component = _resolve_instance_component(component_library, resource.value)
+            if "callable" in component:
+                raise ValueError(f"imported callable instance '{resource.id}' requires callable_import contract metadata; rerun glue")
         hdl = component.get("hdl")
         if not isinstance(hdl, dict):
             raise ValueError(
@@ -737,7 +763,13 @@ def _collect_verilog_support_assets(
                 )
             if source_path not in seen_sources:
                 seen_sources.add(source_path)
-                sources.append(source_path)
+                # Portable packages copy shared primitive HDL. Compile an
+                # identical file only once even when source and package roots
+                # differ, otherwise the HDL tool sees duplicate modules.
+                contents = source_path.read_bytes()
+                if contents not in seen_source_contents:
+                    seen_source_contents.add(contents)
+                    sources.append(source_path)
         for include_dir_text in _collect_hdl_include_dirs(hdl):
             include_dir = Path(include_dir_text)
             if not include_dir.is_absolute():
@@ -753,6 +785,26 @@ def _collect_verilog_support_assets(
             if define not in seen_defines:
                 seen_defines.add(define)
                 defines.append(define)
+    if imports:
+        # A package and its caller may bring different versions of the same
+        # primitive HDL. File-content deduplication handles identical copies;
+        # conflicting definitions must never depend on compiler file order.
+        from uhls.backend.hls.lib.importer import _iter_verilog_modules, _strip_verilog_comments
+        module_sources: dict[str, Path] = {}
+        for source in sources:
+            for name, _body in _iter_verilog_modules(_strip_verilog_comments(source.read_text(encoding="utf-8"))):
+                if name in module_sources or name in catalog:
+                    raise ValueError(f"callable link has conflicting HDL module '{name}' in '{source}'")
+                module_sources[name] = source
+        missing = selected_modules - module_sources.keys()
+        if missing:
+            raise ValueError(f"callable HDL sources do not define selected module(s): {', '.join(sorted(missing))}")
+        macros: dict[str, str] = {}
+        for define in defines:
+            name = define.partition("=")[0]
+            if name in macros and macros[name] != define:
+                raise ValueError(f"callable link has conflicting HDL define '{name}'")
+            macros[name] = define
     return _VerilogSupportAssets(tuple(sources), tuple(include_dirs), tuple(defines))
 
 
@@ -792,6 +844,7 @@ def _resolve_instance_component(
         return base_name, component
     except ValueError:
         module_name, _params = parse_component_spec(instance_spec)
+        matches = []
         for component_name, component in component_library.items():
             if not isinstance(component, dict):
                 continue
@@ -799,7 +852,13 @@ def _resolve_instance_component(
             if not isinstance(hdl, dict):
                 continue
             if str(hdl.get("module", "")) == module_name:
-                return str(component_name), component
+                matches.append((str(component_name), component))
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1 and any("callable" in component for _, component in matches):
+            raise ValueError(f"HDL module '{module_name}' has ambiguous component linkage: {', '.join(name for name, _ in matches)}")
+        if matches:
+            return matches[0]
         raise
 
 

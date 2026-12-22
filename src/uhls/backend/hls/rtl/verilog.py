@@ -7,7 +7,7 @@ import re
 from typing import TYPE_CHECKING
 
 from uhls.backend.hls.lib import parse_component_spec
-from uhls.backend.hls.uglir.model import UGLIRDesign, UGLIRMux, UGLIRPort, UGLIRResource, UGLIRSeqBlock, UGLIRSeqUpdate
+from uhls.backend.hls.uglir.model import UGLIRDesign, UGLIRMux, UGLIRPort, UGLIRResource, UGLIRSeqBlock, UGLIRSeqUpdate, generated_module_catalog
 
 if TYPE_CHECKING:
     from .lower import ResetSpec
@@ -41,7 +41,25 @@ def emit_uglir_to_verilog(
     module_parameters: list[str] | None = None,
     reset: "ResetSpec | None" = None,
 ) -> str:
-    """Render one uglir design as Verilog."""
+    """Render the root and every generated module definition exactly once."""
+    catalog = generated_module_catalog(design)
+    instantiated_modules = {
+        parse_component_spec(resource.value)[0]
+        for module in catalog.values() for resource in module.resources if resource.kind == "inst"
+    }
+    if module_name is not None and module_name != design.name and module_name in (catalog.keys() | instantiated_modules):
+        raise ValueError(f"root module override '{module_name}' collides with a generated definition or linked instance module")
+    rendered = [_emit_module_to_verilog(design, module_name, module_parameters, reset)]
+    rendered.extend(_emit_module_to_verilog(module, reset=reset) for module in design.modules)
+    return "\n\n".join(rendered)
+
+
+def _emit_module_to_verilog(
+    design: UGLIRDesign,
+    module_name: str | None = None,
+    module_parameters: list[str] | None = None,
+    reset: "ResetSpec | None" = None,
+) -> str:
     if design.stage != "uglir":
         raise ValueError(f"verilog emission expects uglir input, got stage '{design.stage}'")
     if reset is None:

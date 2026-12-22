@@ -16,6 +16,7 @@ from .model import (
     UGLIRResource,
     UGLIRSeqBlock,
     UGLIRSeqUpdate,
+    generated_module_catalog,
 )
 
 
@@ -24,7 +25,19 @@ def format_uglir(design: UGLIRDesign) -> str:
     if design.stage != "uglir":
         raise ValueError(f"µglIR formatter expects stage 'uglir', got stage '{design.stage}'")
 
-    lines = [f"design {design.name}", "stage uglir"]
+    generated_module_catalog(design)
+    lines = [f"design {design.name}", "stage uglir", *_format_module_body(design)]
+    for module in design.modules:
+        if module.stage != "uglir":
+            raise ValueError(f"µglIR formatter expects stage 'uglir', got stage '{module.stage}'")
+        lines.extend(["", f"module {module.name} {{"])
+        lines.extend(_indent_lines(_format_module_body(module), "  "))
+        lines.append("}")
+    return "\n".join(lines)
+
+
+def _format_module_body(design: UGLIRDesign) -> list[str]:
+    lines: list[str] = []
     for component_library in design.component_libraries:
         lines.append(f"component_library {_format_string_literal(component_library)}")
     for port in design.inputs:
@@ -53,7 +66,7 @@ def format_uglir(design: UGLIRDesign) -> str:
     for seq_block in design.seq_blocks:
         lines.append("")
         lines.extend(format_seq_block(seq_block))
-    return "\n".join(lines)
+    return lines
 
 
 def format_constant(const_decl: UGLIRConstant) -> list[str]:

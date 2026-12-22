@@ -12,6 +12,7 @@ from typing import Mapping, Sequence
 
 from uhls.backend.hls.lib import parse_component_spec, resolve_component_definition
 from uhls.backend.hls.uglir import UGLIRAddressMap, UGLIRAddressMapEntry, UGLIRAssign, UGLIRDesign, UGLIRPort
+from uhls.backend.hls.uglir.model import generated_module_catalog
 from uhls.interpreter import CallHookResult
 
 from .lower import lower_uglir_to_rtl
@@ -682,8 +683,13 @@ def _collect_verilog_support_assets(
     seen_sources: set[Path] = set()
     seen_include_dirs: set[Path] = set()
     seen_defines: set[str] = set()
-    for resource in design.resources:
+    catalog = generated_module_catalog(design)
+    resources = (resource for module in catalog.values() for resource in module.resources)
+    for resource in resources:
         if resource.kind != "inst":
+            continue
+        module_name, _params = parse_component_spec(resource.value)
+        if module_name in catalog:
             continue
         if component_library is None:
             raise ValueError(

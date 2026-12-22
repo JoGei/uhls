@@ -10,6 +10,8 @@ from typing import Iterable, Mapping
 
 from uhls.backend.hls.lib import resolve_component_definition, resolve_component_ppa_estimate
 
+from .hierarchy import collect_physical_uglir_contents
+
 
 _REG_BIT_AREA_UM2 = 1.0
 _LOCAL_MEM_BIT_AREA_UM2 = 1.2
@@ -58,27 +60,31 @@ def estimate_analytical_area(
 
     items: list[AnalyticalAreaItem] = []
     warnings: list[str] = []
+    resources = getattr(design, "resources", ())
+    muxes = getattr(design, "muxes", ())
+    if stage == "uglir":
+        resources, muxes = collect_physical_uglir_contents(design)
     component_items, component_warnings = _estimate_component_resources(
-        getattr(design, "resources", ()),
+        resources,
         component_library=component_library,
         library_root=library_root,
     )
     items.extend(component_items)
     warnings.extend(component_warnings)
 
-    reg_item = _estimate_register_resources(getattr(design, "resources", ()))
+    reg_item = _estimate_register_resources(resources)
     if reg_item is not None:
         items.append(reg_item)
-    mem_item = _estimate_local_mem_resources(getattr(design, "resources", ()))
+    mem_item = _estimate_local_mem_resources(resources)
     if mem_item is not None:
         items.append(mem_item)
 
     if stage in {"bind", "fsm"}:
-        mux_item = _estimate_uhir_muxes(getattr(design, "regions", ()), getattr(design, "resources", ()))
+        mux_item = _estimate_uhir_muxes(getattr(design, "regions", ()), resources)
         if mux_item is not None:
             items.append(mux_item)
     else:
-        mux_item = _estimate_uglir_muxes(getattr(design, "muxes", ()))
+        mux_item = _estimate_uglir_muxes(muxes)
         if mux_item is not None:
             items.append(mux_item)
 

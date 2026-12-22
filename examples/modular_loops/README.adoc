@@ -1,0 +1,92 @@
+= Retained scalar loops
+
+`modular_loops.c` keeps an outer runtime loop and an inner runtime loop in the
+synthesized hierarchy. The inner loop sits inside a branch and itself contains
+branches calling a shared `helper`. Four static callsites reuse one physical
+helper across arms and iterations. Each loop has one active iteration at a time.
+
+The outer loop swaps two loop-carried scalars and accumulates helper results.
+The inner loop resets its index and subtotal on every entry. Only selected arms
+issue requests, and an iteration waits for its outstanding calls before
+advancing its carried values. The function has one final return and performs no
+memory accesses. With `x <= 0`, the outer loop takes zero iterations and makes
+no helper requests; with `x = 1`, it takes one iteration and calls the helper
+once. The `x = 6` vector exercises nested reentry and 24 helper invocations.
+
+The software `main` compares 16 fixed vectors, including zero, one, and multiple
+iterations, both inner branch arms, and repeated inputs. Its arrays remain
+outside the synthesized design when `seq --top modular_loops` selects the entry.
+
+From the repository root, build the existing stages with the generic library:
+
+[source,bash]
+----
+export UHLS_ROOT="$PWD"
+mkdir -p modular_loops_build
+./uhls parse examples/modular_loops/modular_loops.c -o modular_loops_build/input.uir
+./uhls run modular_loops_build/input.uir --function main
+./uhls seq modular_loops_build/input.uir --top modular_loops -o modular_loops_build/seq.uhir
+./uhls alloc modular_loops_build/seq.uhir -exg src/uhls/backend/hls/impl/generic/gen.uhlslib.json -o modular_loops_build/alloc.uhir
+./uhls sched modular_loops_build/alloc.uhir --algo asap -o modular_loops_build/sched.uhir
+./uhls bind modular_loops_build/sched.uhir -o modular_loops_build/bind.uhir
+./uhls fsm modular_loops_build/bind.uhir -o modular_loops_build/fsm.uhir
+./uhls glue modular_loops_build/fsm.uhir -o modular_loops_build/design.uglir
+./uhls rtl modular_loops_build/design.uglir --hdl verilog -o modular_loops_build/design.v
+----
+
+The emitted RTL contains a composition and two function definitions, with one
+instance of `helper`. Loop headers, bodies, and branch arms remain owned regions
+of `modular_loops`; they do not require a separate hardware module per region.
+Arithmetic is scheduled locally, while calls complete on response handshakes.
+Runtime trip counts can prevent a finite overall latency bound even when every
+local arithmetic operation has fixed latency.
+
+Each function uses `req_valid/req_ready` and `resp_valid/resp_ready`, with one
+accepted invocation at a time. Arguments are captured on acceptance. A blocked
+response retains its result and caller ownership. Loop-carried values are
+updated together at the iteration boundary; an inner-loop activation starts
+again from its entry values.
+
+To run the same testbench against the generated RTL, add the existing OBI slave
+adapter and use the Verilator backend. This requires Verilator and a C++
+compiler:
+
+[source,bash]
+----
+./uhls glue modular_loops_build/fsm.uhir --wrap=slave --protocol=obi -o modular_loops_build/obi.uglir
+./uhls run modular_loops_build/input.uir --function main --backend=verilator --uglir modular_loops_build/obi.uglir
+----
+
+Both runs should print `modular_loops: all 16 cases passed` and return value `0`.
+The RTL run also reports 16 top-level hardware invocations. `main` executes in
+the interpreter; each call to `modular_loops` runs the generated hierarchy in
+RTL. The runner resolves arithmetic HDL dependencies automatically and requires
+the wrapped `obi.uglir` artifact.
+
+ALAP uses the same pipeline with an explicit local latency budget. The option
+below permits two additional steps beyond each phase's ASAP schedule:
+
+[source,bash]
+----
+./uhls sched modular_loops_build/alloc.uhir --algo alap --sgu_latency_max asap+2 -o modular_loops_build/alap_sched.uhir
+./uhls bind modular_loops_build/alap_sched.uhir -o modular_loops_build/alap_bind.uhir
+./uhls fsm modular_loops_build/alap_bind.uhir -o modular_loops_build/alap_fsm.uhir
+./uhls glue modular_loops_build/alap_fsm.uhir --wrap=slave --protocol=obi -o modular_loops_build/alap_obi.uglir
+./uhls run modular_loops_build/input.uir --function main --backend=verilator --uglir modular_loops_build/alap_obi.uglir
+----
+
+The CLI prints the testbench return value without using it as its process exit
+status. Inspect the printed value as well as mismatch messages. The runner
+resets hardware for each top-level invocation. Continuous transactions,
+randomized callee stalls, blocked outputs, parallel carried updates, and reset
+during an inner iteration are tested separately in
+`test/backend/test_modular_loops.py`, with both controller encodings.
+
+This profile requires canonical scalar loops with one entry, one latch, and
+one header-controlled exit, plus one final return per function. Nested loops,
+branches, and direct calls are supported, with one active iteration per loop.
+Loop-body exits, early/multiple returns, and irreducible control are rejected as
+noncanonical inputs. See xref:../modular_memory/README.adoc[modular memory] for
+addressed loads/stores and xref:../modular_library/README.adoc[modular library]
+for separately compiled callables. Pipelined iterations or function invocations
+remain unsupported.

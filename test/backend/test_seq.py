@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 
+from test.backend.legacy_uhir import lower_legacy_seq_fixture
 from uhls.backend.hls.uhir import build_sequencing_graph, format_uhir, lower_module_to_seq, parse_uhir, to_dot
 from uhls.frontend import lower_source_to_uir
 from uhls.middleend.passes.opt import CanonicalizeLoopsPass, ConstPropPass, CopyPropPass, DCEPass, UnrollLoopsPass
@@ -145,7 +146,7 @@ class SequencingGraphLoweringTests(unittest.TestCase):
         branch = next(node for node in proc.nodes if node.opcode == "branch")
         self.assertEqual(branch.attributes.get("control_kind"), "branch")
 
-    def test_lower_frontend_for_loop_keeps_branch_based_shape_before_gopt_loop_dialect(self) -> None:
+    def test_legacy_for_loop_fixture_keeps_branch_shape_before_gopt_loop_dialect(self) -> None:
         module = lower_source_to_uir(
             """
             int32_t sum4(int32_t A[4]) {
@@ -159,7 +160,9 @@ class SequencingGraphLoweringTests(unittest.TestCase):
             """
         )
 
-        design = lower_module_to_seq(module, top="sum4")
+        # This assertion describes the historical gopt input dialect. Fresh
+        # modular source uses retained loop/header/body regions instead.
+        design = lower_legacy_seq_fixture(module, top="sum4")
         proc = design.get_region("proc_sum4")
         self.assertIsNotNone(proc)
         assert proc is not None
@@ -226,8 +229,8 @@ class SequencingGraphLoweringTests(unittest.TestCase):
         proc = design.get_region("proc_sumN")
         self.assertIsNotNone(proc)
         assert proc is not None
-        proc_branch = next(node for node in proc.nodes if node.opcode == "branch")
-        self.assertNotIn("static_trip_count", proc_branch.attributes)
+        loop = next(node for node in proc.nodes if node.opcode == "loop")
+        self.assertNotIn("static_trip_count", loop.attributes)
 
     def test_lower_module_to_seq_accepts_canonicalized_unrolled_loop_without_dangling_block_regions(self) -> None:
         source = """
@@ -312,8 +315,8 @@ class SequencingGraphLoweringTests(unittest.TestCase):
         proc = design.get_region("proc_dot4")
         self.assertIsNotNone(proc)
         assert proc is not None
-        proc_branch = next(node for node in proc.nodes if node.opcode == "branch")
-        self.assertNotIn("static_trip_count", proc_branch.attributes)
+        loop = next(node for node in proc.nodes if node.opcode == "loop")
+        self.assertNotIn("static_trip_count", loop.attributes)
 
     def test_lower_parsed_uir_post_loop_compare_depends_on_loop_helper(self) -> None:
         module = parse_module(
@@ -360,14 +363,17 @@ class SequencingGraphLoweringTests(unittest.TestCase):
         self.assertIsNotNone(proc)
         assert proc is not None
 
-        compare_node = next(node for node in proc.nodes if node.opcode == "lt" and node.operands == ("sum_1", "0:i32"))
-        loop_branch_node = next(node for node in proc.nodes if node.opcode == "branch" and node.operands == ("t0_0",))
+        loop_node = next(node for node in proc.nodes if node.opcode == "loop")
+        export_node = next(node for node in proc.nodes if node.attributes.get("loop_result") == loop_node.id)
+        export_alias = next(mapping.source_id for mapping in proc.mappings if mapping.node_id == export_node.id)
+        compare_node = next(node for node in proc.nodes if node.opcode == "lt" and node.operands == (export_alias, "0:i32"))
         branch_node = next(node for node in proc.nodes if node.opcode == "branch" and node.operands == ("t5_0",))
-        phi_node = next(node for node in proc.nodes if node.opcode == "phi" and node.operands == ("sum_1", "0:i32"))
+        phi_node = next(node for node in proc.nodes if node.opcode == "phi" and set(node.operands) == {export_alias, "0:i32"})
         ret_node = next(node for node in proc.nodes if node.opcode == "ret")
         proc_data_edges = {(edge.source, edge.target) for edge in proc.edges if edge.kind == "data"}
 
-        self.assertIn((loop_branch_node.id, compare_node.id), proc_data_edges)
+        self.assertIn((loop_node.id, export_node.id), proc_data_edges)
+        self.assertIn((export_node.id, compare_node.id), proc_data_edges)
         self.assertIn((branch_node.id, phi_node.id), proc_data_edges)
         self.assertIn((phi_node.id, ret_node.id), proc_data_edges)
         self.assertNotIn((branch_node.id, compare_node.id), proc_data_edges)

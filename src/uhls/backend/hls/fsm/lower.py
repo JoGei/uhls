@@ -38,8 +38,11 @@ def lower_bind_to_fsm(design: UHIRDesign, *, encoding: str = "binary") -> UHIRDe
     if normalized_encoding not in FSM_ENCODINGS:
         supported = ", ".join(FSM_ENCODINGS)
         raise ValueError(f"unsupported fsm encoding '{encoding}'; expected one of: {supported}")
+    modular = design.schedule is not None and design.schedule.kind == "modular"
     symbolic = _design_has_symbolic_timing(design)
-    if symbolic:
+    if modular:
+        _validate_modular_bind_timing(design)
+    elif symbolic:
         _validate_supported_dynamic_bind_timing(design)
     else:
         _validate_concrete_bind_timing(design)
@@ -50,13 +53,439 @@ def lower_bind_to_fsm(design: UHIRDesign, *, encoding: str = "binary") -> UHIRDe
     lowered.constants = [_clone_constant(constant) for constant in design.constants]
     lowered.schedule = None if design.schedule is None else UHIRSchedule(design.schedule.kind)
     lowered.resources = [UHIRResource(resource.kind, resource.id, resource.value, resource.target) for resource in design.resources]
-    if symbolic:
+    if modular:
+        from uhls.backend.hls.sched.regions import procedure_regions
+
+        reserved_names = modular_controller_reserved_names(design)
+        lowered.controllers = [
+            _build_modular_controller(owned[0], normalized_encoding, reserved_names=reserved_names, regions=owned)
+            for owned in procedure_regions(design).values()
+        ]
+    elif symbolic:
         lowered.controllers = [_build_dynamic_controller(design, normalized_encoding)]
         lowered.controllers.extend(_build_dynamic_child_controllers(design, normalized_encoding))
     else:
         lowered.controllers = [_build_static_controller(design, normalized_encoding)]
     lowered.regions = [_clone_fsm_region(region) for region in design.regions]
     return lowered
+
+
+def _validate_modular_bind_timing(design: UHIRDesign) -> None:
+    """Check the capacity-one scalar profile without falling back to flattening."""
+    from uhls.backend.hls.sched.hierarchy import (
+        _dependency_order, modular_predecessors, validate_modular_profile,
+    )
+    from uhls.backend.hls.sched.regions import is_loop_carry, procedure_regions
+
+    # Older saved serial modular artifacts predate complete source/sink
+    # signatures. Dependency-controlled designs use the full current contract.
+    if any(node.attributes.get("control_model") == "dependency" or node.opcode == "loop"
+           for region in design.regions for node in region.nodes):
+        validate_modular_profile(design)
+    owned_regions = procedure_regions(design)
+    region_ids = set(owned_regions)
+    all_region_ids = {region.id for region in design.regions}
+    for region in design.regions:
+        sources = [node for node in region.nodes if node.attributes.get("role") == "source"]
+        if len(sources) != 1 or (region.kind == "procedure" and not isinstance(sources[0].attributes.get("symbol"), str)):
+            raise ValueError(f"modular region '{region.id}' must declare one source and procedures require symbol=...")
+        dependency_control = sources[0].attributes.get("control_model") == "dependency"
+        for node in region.nodes:
+            if node.opcode == "print":
+                raise ValueError(f"modular fsm lowering does not yet support '{node.opcode}' node '{node.id}'")
+            for name in ("phase", "start", "end"):
+                value = node.attributes.get(name)
+                if type(value) is not int or value < 0:
+                    raise ValueError(f"modular node '{node.id}' must declare a non-negative integer {name}")
+            if node.attributes["end"] < node.attributes["start"]:
+                raise ValueError(f"modular node '{node.id}' has end < start")
+            if node.opcode == "call":
+                if node.attributes.get("timing") != "handshake" or node.attributes.get("handshake") != "req_resp":
+                    raise ValueError(f"modular call '{node.id}' must use timing=handshake handshake=req_resp")
+                if node.attributes.get("child") not in region_ids:
+                    raise ValueError(f"modular call '{node.id}' references an unknown procedure")
+                if node.attributes.get("capacity") != 1:
+                    raise ValueError(f"modular call '{node.id}' must declare capacity=1")
+            elif node.opcode == "branch":
+                if not dependency_control or len(node.operands) != 1:
+                    raise ValueError(f"modular branch '{node.id}' requires dependency control and one condition")
+                if any(node.attributes.get(key) not in all_region_ids for key in ("true_child", "false_child")):
+                    raise ValueError(f"modular branch '{node.id}' references an unknown arm region")
+            elif node.opcode == "loop":
+                if not dependency_control or node.operands:
+                    raise ValueError(f"modular loop '{node.id}' requires dependency control and a header condition")
+                if any(node.attributes.get(key) not in all_region_ids for key in ("header_child", "body_child")):
+                    raise ValueError(f"modular loop '{node.id}' references an unknown iteration region")
+            elif not isinstance(node.attributes.get("delay"), int):
+                raise ValueError(f"modular primitive '{node.id}' must have a concrete delay")
+            elif dependency_control and (
+                node.attributes["delay"] < 0
+                or node.attributes["end"] != node.attributes["start"] + max(1, node.attributes["delay"]) - 1
+            ):
+                raise ValueError(f"modular primitive '{node.id}' has timing inconsistent with its allocated delay")
+            register = node.attributes.get("result_register")
+            if register is not None and not isinstance(register, str):
+                raise ValueError(f"modular node '{node.id}' has an invalid result_register")
+            if register is not None and node.opcode not in {"call", "branch", "loop"} and not is_loop_carry(node):
+                capture_step = node.attributes.get("capture_step")
+                if type(capture_step) is not int or capture_step < node.attributes["start"]:
+                    raise ValueError(f"modular node '{node.id}' must declare capture_step >= start")
+                if dependency_control and capture_step != node.attributes["end"]:
+                    raise ValueError(f"modular node '{node.id}' must capture at its declared end step")
+        if dependency_control:
+            nodes = {node.id: node for node in region.nodes}
+            phases: dict[int, list[UHIRNode]] = defaultdict(list)
+            dependencies = modular_predecessors(region)
+            _dependency_order(region, dependencies)
+            for node_id, predecessors in dependencies.items():
+                consumer = nodes[node_id]
+                phases[consumer.attributes["phase"]].append(consumer)
+                for predecessor in predecessors:
+                    producer = nodes[predecessor]
+                    if producer.attributes["phase"] != consumer.attributes["phase"] or producer.opcode in {"call", "branch", "loop"}:
+                        continue
+                    if consumer.attributes["start"] < producer.attributes["start"] + producer.attributes["delay"]:
+                        raise ValueError(f"modular schedule violates dependency '{region.id}/{predecessor} -> {node_id}'")
+            for phase, members in phases.items():
+                if any(node.opcode in {"call", "branch", "loop"} for node in members) and len(members) != 1:
+                    raise ValueError(f"modular region '{region.id}' phase {phase} must isolate one call, branch or loop operation")
+
+
+def modular_controller_reserved_names(design: UHIRDesign) -> tuple[str, ...]:
+    """Public/global declarations unavailable to generated progress registers."""
+    names = {port.name for port in (*design.inputs, *design.outputs)}
+    names.update(constant.name for constant in design.constants)
+    for resource in design.resources:
+        names.add(resource.id)
+        names.add(resource.id + ("_q" if resource.kind == "reg" else "_n"))
+    return tuple(sorted(names))
+
+
+def _build_modular_controller(region: UHIRRegion, encoding: str, *, reserved_names=(), regions=None) -> UHIRController:
+    source = next(node for node in region.nodes if node.attributes.get("role") == "source")
+    if source.attributes.get("control_model") == "dependency":
+        return _build_dependency_modular_controller(region, encoding, reserved_names=reserved_names, regions=regions)
+    # Older saved modular artifacts describe an explicitly serial phase list.
+    return _build_serial_modular_controller(region, encoding)
+
+
+def _build_dependency_modular_controller(region: UHIRRegion, encoding: str, *, reserved_names=(), regions=None) -> UHIRController:
+    """One activation controller with independent fixed segments and calls.
+
+    A phase counter is zero before launch, step+1 while executing that step,
+    and last_step+2 after completion. Once launched it never stalls. Calls
+    retain separate accepted/completed state, including void response tokens.
+    Loop iterations reuse owned regions after an atomic carry commit and reset
+    of their entire control subtree; only one iteration can be active at once.
+    """
+    from uhls.backend.hls.sched.hierarchy import (
+        modular_phase_dependencies, modular_predecessors, modular_static_phases,
+    )
+    from uhls.backend.hls.sched.regions import is_loop_carry
+
+    regions = tuple(regions) if regions is not None else (region,)
+    phases = {(local.id, phase): members for local in regions
+              for phase, members in modular_static_phases(local).items()}
+    predecessors = {node_id: deps for local in regions for node_id, deps in modular_predecessors(local).items()}
+    phase_dependencies = {(local.id, phase): deps for local in regions
+                          for phase, deps in modular_phase_dependencies(local).items()}
+    nodes = {node.id: node for local in regions for node in local.nodes}
+    node_regions = {node.id: local.id for local in regions for node in local.nodes}
+    ordered_nodes = sorted(nodes.values(), key=lambda node: node.id)
+    source = next(node for node in region.nodes if node.attributes.get("role") == "source")
+    occupied = set(reserved_names) | set(source.attributes.get("params", ()))
+    occupied.update(("state", "state_q", "next_state", "next_state_n", "req_fire", "resp_fire"))
+    occupied.update(mapping.source_id for local in regions for mapping in local.mappings)
+    for node in ordered_nodes:
+        occupied.add(node.id)
+        occupied.update(node.operands)
+        for attr in ("bind", "result_register"):
+            if isinstance(node.attributes.get(attr), str):
+                occupied.update((node.attributes[attr], f"{node.attributes[attr]}_q", f"{node.attributes[attr]}_n"))
+        if node.opcode == "call":
+            occupied.update(f"{node.id}_{suffix}" for suffix in ("req_valid", "req_ready", "resp_valid", "resp_ready", "result"))
+            occupied.update(f"{node.id}_arg{index}" for index in range(len(node.operands) - 1))
+
+    def allocate(base):
+        candidate, suffix = base, 0
+        while candidate in occupied or f"{candidate}_q" in occupied:
+            suffix += 1
+            candidate = f"{base}_{suffix}"
+        occupied.update((candidate, f"{candidate}_q"))
+        return candidate
+
+    counter_names = {
+        key: allocate(f"progress_phase_{key[1]}" if key[0] == region.id else f"progress_{key[0]}_phase_{key[1]}")
+        for key in phases
+    }
+    issued_names = {node.id: allocate(f"issued_{node.id}") for node in ordered_nodes if node.opcode == "call"}
+    done_names = {node.id: allocate(f"completed_{node.id}") for node in ordered_nodes if node.opcode in {"call", "branch"}}
+    branches = [node for node in ordered_nodes if node.opcode == "branch"]
+    loops = [node for node in ordered_nodes if node.opcode == "loop"]
+    started_names = {node.id: allocate(f"started_{node.id}") for node in branches}
+    selector_names = {node.id: allocate(f"selected_{node.id}") for node in (*branches, *loops)}
+    # 0: awaiting entry, 1: header, 2: captured decision, 3: body, 4: complete.
+    loop_states = {node.id: allocate(f"loop_state_{node.id}") for node in loops}
+    active = {region.id: "true"}
+    for node in branches:
+        active[node.attributes["true_child"]] = f"{started_names[node.id]} && {selector_names[node.id]}"
+        active[node.attributes["false_child"]] = f"{started_names[node.id]} && !{selector_names[node.id]}"
+    for node in loops:
+        active[node.attributes["header_child"]] = f"{loop_states[node.id]} == 1"
+        active[node.attributes["body_child"]] = f"{loop_states[node.id]} == 3"
+    if set(active) != {local.id for local in regions}:
+        raise ValueError(f"procedure '{region.id}' contains regions without a unique control activation")
+    registers: list[str] = []
+    emits = [UHIRControllerEmit("IDLE", {"req_ready": True}),
+             UHIRControllerEmit("DONE", {"resp_valid": True})]
+    completed: dict[str, list[str]] = {local.id: [] for local in regions}
+    progress_by_region: dict[str, list[str]] = {local.id: [] for local in regions}
+    for (region_id, _), counter in counter_names.items():
+        progress_by_region[region_id].append(counter)
+    for node in ordered_nodes:
+        if node.opcode == "call":
+            progress_by_region[node_regions[node.id]].extend((issued_names[node.id], done_names[node.id]))
+        elif node.opcode == "branch":
+            progress_by_region[node_regions[node.id]].extend((started_names[node.id], selector_names[node.id], done_names[node.id]))
+        elif node.opcode == "loop":
+            progress_by_region[node_regions[node.id]].extend((loop_states[node.id], selector_names[node.id]))
+
+    def conjoin(parts):
+        return " && ".join(f"({part})" for part in parts) or "true"
+
+    def available(node_id: str) -> str:
+        node = nodes[node_id]
+        if node.opcode == "loop":
+            return f"{loop_states[node.id]} == 4"
+        if is_loop_carry(node):
+            return "true"  # Entry/commit installed this iteration's carry value.
+        if node.opcode in {"call", "branch"}:
+            return done_names[node.id]
+        step = node.attributes.get("capture_step", node.attributes["end"])
+        return f"{counter_names[node_regions[node_id], node.attributes['phase']]} >= {step + 2}"
+
+    for phase, members in phases.items():
+        counter = counter_names[phase]
+        last_step = max(node.attributes["end"] for node in members)
+        final = last_step + 2
+        registers.append(f"{counter}:u{max(1, final.bit_length())}")
+        completed[phase[0]].append(f"{counter} == {final}")
+        deps = conjoin(available(node_id) for node_id in phase_dependencies[phase])
+        if phase[0] != region.id:
+            deps = conjoin((active[phase[0]], deps))
+        emits.append(UHIRControllerEmit("RUN", {
+            "when": f"({counter} == 0) && ({deps})", "update": (f"{counter}<-1",),
+        }))
+        emits.append(UHIRControllerEmit("RUN", {
+            "when": f"({counter} >= 1) && ({counter} < {final})", "update": (f"{counter}<-{counter} + 1",),
+        }))
+        for node in members:
+            bind = node.attributes.get("bind")
+            if _is_issuable_binding(bind, node.attributes.get("class")):
+                emits.append(UHIRControllerEmit("RUN", {
+                    "when": f"{counter} == {node.attributes['start'] + 1}", "issue": (f"{bind}<-{node.id}",),
+                }))
+            register = node.attributes.get("result_register")
+            if isinstance(register, str):
+                emits.append(UHIRControllerEmit("RUN", {
+                    "when": f"{counter} == {node.attributes['capture_step'] + 1}",
+                    "capture": (f"{register}<-{node.id}",), "latch": (register,),
+                }))
+
+    inputs = [UHIRPort("input", "req_valid", "i1"), UHIRPort("input", "resp_ready", "i1")]
+    outputs = [UHIRPort("output", "req_ready", "i1"), UHIRPort("output", "resp_valid", "i1")]
+    for node in ordered_nodes:
+        if node.opcode != "call":
+            continue
+        issued, done = issued_names[node.id], done_names[node.id]
+        registers.extend((f"{issued}:i1", f"{done}:i1"))
+        completed[node_regions[node.id]].append(done)
+        deps = conjoin(available(node_id) for node_id in predecessors[node.id])
+        if node_regions[node.id] != region.id:
+            deps = conjoin((active[node_regions[node.id]], deps))
+        endpoint = node.id
+        req_fire = f"{endpoint}_req_valid && {endpoint}_req_ready"
+        resp_fire = f"{endpoint}_resp_valid && {endpoint}_resp_ready"
+        offer = f"!{issued} && ({deps})"
+        response_ready = f"{issued} && !{done}"
+        emits.extend((
+            UHIRControllerEmit("RUN", {"when": offer, f"{endpoint}_req_valid": True}),
+            UHIRControllerEmit("RUN", {"when": response_ready, f"{endpoint}_resp_ready": True}),
+            UHIRControllerEmit("RUN", {"when": req_fire, "update": (f"{issued}<-1",)}),
+        ))
+        response: dict = {"when": resp_fire, "update": (f"{done}<-1",)}
+        register = node.attributes.get("result_register")
+        if isinstance(register, str):
+            response.update(capture=(f"{register}<-{node.id}",), latch=(register,))
+        emits.append(UHIRControllerEmit("RUN", response))
+        inputs.extend((UHIRPort("input", f"{endpoint}_req_ready", "i1"), UHIRPort("input", f"{endpoint}_resp_valid", "i1")))
+        outputs.extend((UHIRPort("output", f"{endpoint}_req_valid", "i1"), UHIRPort("output", f"{endpoint}_resp_ready", "i1")))
+    for node in branches:
+        completed[node_regions[node.id]].append(done_names[node.id])
+    for node in loops:
+        completed[node_regions[node.id]].append(f"{loop_states[node.id]} == 4")
+    for node in branches:
+        started, selected, done = started_names[node.id], selector_names[node.id], done_names[node.id]
+        registers.extend((f"{started}:i1", f"{selected}:i1", f"{done}:i1"))
+        deps = conjoin((active[node_regions[node.id]], *(available(pred) for pred in predecessors[node.id])))
+        child_done = f"({selected} ? ({conjoin(completed[node.attributes['true_child']])}) : ({conjoin(completed[node.attributes['false_child']])}))"
+        emits.extend((
+            UHIRControllerEmit("RUN", {
+                "when": f"!{started} && ({deps})", "update": (f"{started}<-1",),
+                "capture": (f"{selected}<-{node.id}",),
+            }),
+            UHIRControllerEmit("RUN", {
+                "when": f"{started} && !{done} && {child_done}", "update": (f"{done}<-1",),
+            }),
+        ))
+    reset_emits = []
+    for node in loops:
+        state, selected = loop_states[node.id], selector_names[node.id]
+        header, body = node.attributes["header_child"], node.attributes["body_child"]
+        registers.extend((f"{state}:u3", f"{selected}:i1"))
+        carries = [member for member in ordered_nodes if is_loop_carry(member) and member.attributes["loop_owner"] == node.id]
+        initial = tuple(f"{carry.attributes['result_register']}<-{carry.attributes['initial_operand']}" for carry in carries)
+        backedge = tuple(f"{carry.attributes['result_register']}<-{carry.attributes['backedge_operand']}" for carry in carries)
+        deps = conjoin((active[node_regions[node.id]], *(available(pred) for pred in predecessors[node.id])))
+        commit = conjoin((f"{state} == 3", conjoin(completed[body])))
+        predicate = selected if node.attributes.get("continue_on_true", True) else f"!{selected}"
+        emits.extend((
+            UHIRControllerEmit("RUN", {
+                "when": f"({state} == 0) && ({deps})", "update": (f"{state}<-1",), "transfer": initial,
+            }),
+            UHIRControllerEmit("RUN", {
+                "when": conjoin((f"{state} == 1", conjoin(completed[header]))),
+                "capture": (f"{selected}<-{node.id}",), "update": (f"{state}<-2",),
+            }),
+            UHIRControllerEmit("RUN", {
+                "when": f"({state} == 2) && ({predicate})", "update": (f"{state}<-3",),
+            }),
+            UHIRControllerEmit("RUN", {
+                "when": f"({state} == 2) && !({predicate})", "update": (f"{state}<-4",),
+            }),
+            UHIRControllerEmit("RUN", {
+                "when": commit, "update": (f"{state}<-1",), "transfer": backedge,
+            }),
+        ))
+        subtree = {header, body}
+        while True:
+            expanded = subtree | {local.id for local in regions if local.parent in subtree}
+            if expanded == subtree:
+                break
+            subtree = expanded
+        reset = tuple(f"{name}<-0" for local in regions if local.id in subtree for name in progress_by_region[local.id])
+        if reset:
+            reset_emits.append(UHIRControllerEmit("RUN", {"when": commit, "update": reset}))
+    # Storage lowering gives earlier guarded assignments priority. Iteration
+    # reset must win over any update in a nested region at the boundary edge.
+    emits[2:2] = reset_emits
+    attributes = {"encoding": encoding, "protocol": "req_resp", "completion_order": "in_order",
+                  "capacity": 1, "overlap": False, "region": region.id, "function": source.attributes["symbol"],
+                  "control_model": "dependency", "registers": tuple(registers)}
+    if branches:
+        attributes["branch_selectors"] = tuple(f"{node.id}:{selector_names[node.id]}" for node in branches)
+    return UHIRController(
+        name=f"C_{region.id}",
+        attributes=attributes,
+        inputs=inputs, outputs=outputs,
+        states=[UHIRControllerState(name, {"code": _state_code(index, encoding)})
+                for index, name in enumerate(("IDLE", "RUN", "DONE"))],
+        transitions=[
+            UHIRControllerTransition("IDLE", "RUN", {"when": "req_valid && req_ready"}),
+            UHIRControllerTransition("RUN", "DONE", {"when": conjoin(completed[region.id])}),
+            UHIRControllerTransition("DONE", "IDLE", {"when": "resp_valid && resp_ready"}),
+        ], emits=emits,
+    )
+
+
+def _build_serial_modular_controller(region: UHIRRegion, encoding: str) -> UHIRController:
+    """Build local fixed schedules separated by accepted call transactions.
+
+    Calls expose endpoints owned by this procedure. Physical instance sharing
+    and arbitration are composition concerns, rather than private child links.
+    """
+    phases: dict[int, list[UHIRNode]] = defaultdict(list)
+    for node in region.nodes:
+        phases[node.attributes["phase"]].append(node)
+
+    state_names = ["IDLE"]
+    transitions: list[UHIRControllerTransition] = []
+    emits = [
+        UHIRControllerEmit("IDLE", {"req_ready": True}),
+        UHIRControllerEmit("DONE", {"resp_valid": True}),
+    ]
+    # Each entry records the first/last state of a phase and its completion
+    # condition. A false handshake guard means the state must hold.
+    segments: list[tuple[str, str, str | None]] = []
+    for phase, nodes in sorted(phases.items()):
+        calls = [node for node in nodes if node.opcode == "call"]
+        if calls:
+            if len(calls) != 1 or any(node.opcode not in {"call", "nop"} for node in nodes):
+                raise ValueError(f"modular procedure '{region.id}' phase {phase} must isolate one call")
+            call = calls[0]
+            send, wait = f"SEND_{call.id}", f"WAIT_{call.id}"
+            state_names.extend((send, wait))
+            req_fire = f"{call.id}_req_valid && {call.id}_req_ready"
+            resp_fire = f"{call.id}_resp_valid && {call.id}_resp_ready"
+            transitions.append(UHIRControllerTransition(send, wait, {"when": req_fire}))
+            emits.append(UHIRControllerEmit(send, {f"{call.id}_req_valid": True}))
+            emits.append(UHIRControllerEmit(wait, {f"{call.id}_resp_ready": True}))
+            register = call.attributes.get("result_register")
+            if isinstance(register, str):
+                emits.append(UHIRControllerEmit(wait, {
+                    "capture": (f"{register}<-{call.id}",),
+                    "latch": (register,),
+                    "when": resp_fire,
+                }))
+            segments.append((send, wait, resp_fire))
+            continue
+
+        actions: dict[int, dict[str, list[str]]] = defaultdict(lambda: {"issue": [], "capture": [], "latch": []})
+        last_step = max((node.attributes["end"] for node in nodes), default=0)
+        for node in nodes:
+            bind = node.attributes.get("bind")
+            if _is_issuable_binding(bind, node.attributes.get("class")):
+                actions[node.attributes["start"]]["issue"].append(f"{bind}<-{node.id}")
+            register = node.attributes.get("result_register")
+            if isinstance(register, str):
+                capture_step = node.attributes["capture_step"]
+                actions[capture_step]["capture"].append(f"{register}<-{node.id}")
+                actions[capture_step]["latch"].append(register)
+                last_step = max(last_step, capture_step)
+        local_states = [f"P{phase}_T{step}" for step in range(last_step + 1)]
+        state_names.extend(local_states)
+        for source, target in zip(local_states, local_states[1:]):
+            transitions.append(UHIRControllerTransition(source, target))
+        for step, step_actions in sorted(actions.items()):
+            attrs = {key: tuple(sorted(values)) for key, values in step_actions.items() if values}
+            if attrs:
+                emits.append(UHIRControllerEmit(local_states[step], attrs))
+        segments.append((local_states[0], local_states[-1], None))
+
+    state_names.append("DONE")
+    transitions.insert(0, UHIRControllerTransition(
+        "IDLE", segments[0][0] if segments else "DONE", {"when": "req_valid && req_ready"}
+    ))
+    for index, (_, last_state, completion) in enumerate(segments):
+        target = segments[index + 1][0] if index + 1 < len(segments) else "DONE"
+        transitions.append(UHIRControllerTransition(last_state, target, {} if completion is None else {"when": completion}))
+    transitions.append(UHIRControllerTransition("DONE", "IDLE", {"when": "resp_valid && resp_ready"}))
+
+    inputs = [UHIRPort("input", "req_valid", "i1"), UHIRPort("input", "resp_ready", "i1")]
+    outputs = [UHIRPort("output", "req_ready", "i1"), UHIRPort("output", "resp_valid", "i1")]
+    for node in region.nodes:
+        if node.opcode == "call":
+            inputs.extend((UHIRPort("input", f"{node.id}_req_ready", "i1"), UHIRPort("input", f"{node.id}_resp_valid", "i1")))
+            outputs.extend((UHIRPort("output", f"{node.id}_req_valid", "i1"), UHIRPort("output", f"{node.id}_resp_ready", "i1")))
+    source = next(node for node in region.nodes if node.attributes.get("role") == "source")
+    return UHIRController(
+        name=f"C_{region.id}",
+        attributes={"encoding": encoding, "protocol": "req_resp", "completion_order": "in_order",
+                    "capacity": 1, "overlap": False, "region": region.id, "function": source.attributes["symbol"]},
+        inputs=inputs, outputs=outputs,
+        states=[UHIRControllerState(name, {"code": _state_code(index, encoding)}) for index, name in enumerate(state_names)],
+        transitions=transitions, emits=emits,
+    )
 
 
 def _validate_concrete_bind_timing(design: UHIRDesign) -> None:

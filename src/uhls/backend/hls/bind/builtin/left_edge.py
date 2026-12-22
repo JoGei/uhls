@@ -9,6 +9,7 @@ from uhls.backend.hls.uhir.model import UHIRDesign, UHIRResource, UHIRValueBindi
 from uhls.utils.graph import greedy_color_graph
 
 from ..interfaces import BindingOccurrence, OperationBinderBase, OperationBindingResult
+from ..modular import bind_modular_operations
 
 
 @dataclass(slots=True)
@@ -18,6 +19,8 @@ class LeftEdgeBinder(OperationBinderBase):
     flatten: bool = False
 
     def bind_operations(self, design: UHIRDesign) -> OperationBindingResult:
+        if design.schedule is not None and design.schedule.kind == "modular":
+            return bind_modular_operations(design, flatten=self.flatten)
         self.validate_sched_design(design)
         if self.flatten:
             self.assert_fully_static_design(design)

@@ -32,6 +32,10 @@ def lower_fsm_to_uglir(design: UHIRDesign, component_library: dict[str, dict[str
     """Lower one static fsm-stage µhIR design to one initial uglir shell."""
     if design.stage != "fsm":
         raise ValueError(f"uglir lowering expects fsm-stage µhIR input, got stage '{design.stage}'")
+    if design.schedule is not None and design.schedule.kind == "modular":
+        from .composition import lower_modular_fsm
+
+        return lower_modular_fsm(design, component_library)
     if not design.controllers:
         raise ValueError("uglir lowering expects at least one fsm controller")
     top_controller = _require_top_level_controller(design)
@@ -43,7 +47,7 @@ def lower_fsm_to_uglir(design: UHIRDesign, component_library: dict[str, dict[str
     helper_signal_ids: dict[tuple[str, str], str] = {}
     held_input_updates: list[tuple[str, str, str, str]] = []
     memory_interfaces = _memory_interfaces(design, component_library)
-    phi_carries = _phi_carry_specs(design)
+    phi_carries = {} if _is_modular_local(design) else _phi_carry_specs(design)
     _validate_memory_interface_schedule(top_controller, memory_interfaces)
     lowered.inputs = [
         UGLIRPort("input", "clk", "clock"),
@@ -57,6 +61,8 @@ def lower_fsm_to_uglir(design: UHIRDesign, component_library: dict[str, dict[str
         UGLIRPort("output", "resp_valid", "i1"),
     ]
     lowered.outputs.extend(_lowered_data_outputs(design, memory_interfaces))
+    if _is_modular_local(design):
+        _add_callable_ports(lowered, design, top_controller)
     lowered.constants = list(design.constants)
     for interface in memory_interfaces.values():
         if interface["depth"] is not None:
@@ -74,11 +80,11 @@ def lower_fsm_to_uglir(design: UHIRDesign, component_library: dict[str, dict[str
         lowered.resources.append(UGLIRResource("net", _controller_next_state_id(controller, top_controller), state_type))
         for port in controller.inputs:
             signal_id = _controller_port_signal_id(controller, port.name, top_controller)
-            if signal_id not in {"req_valid", "resp_ready"}:
+            if signal_id not in {port.name for port in lowered.inputs}:
                 lowered.resources.append(UGLIRResource("net", signal_id, port.type))
         for port in controller.outputs:
             signal_id = _controller_port_signal_id(controller, port.name, top_controller)
-            if signal_id not in {"req_ready", "resp_valid"}:
+            if signal_id not in {port.name for port in lowered.outputs}:
                 lowered.resources.append(UGLIRResource("net", signal_id, port.type))
     for signal_name in _link_export_signal_names(design, top_controller):
         lowered.resources.append(UGLIRResource("net", signal_name, "i1"))
@@ -97,7 +103,7 @@ def lower_fsm_to_uglir(design: UHIRDesign, component_library: dict[str, dict[str
                 if result_type is not None:
                     lowered.resources.append(UGLIRResource("net", f"{resource.id}_y", result_type))
             else:
-                should_hold_inputs = _component_should_hold_inputs(component_kind)
+                should_hold_inputs = _component_should_hold_inputs(component_kind) and not _is_modular_local(design)
                 held_input_names = {
                     port_name
                     for port_name, _ in _component_routed_input_ports(component_library, resource.value)
@@ -110,7 +116,8 @@ def lower_fsm_to_uglir(design: UHIRDesign, component_library: dict[str, dict[str
                     lowered.resources.append(UGLIRResource(kind, f"{resource.id}_{port_name}", port_type))
         elif resource.kind == "reg":
             lowered.resources.append(UGLIRResource("reg", resource.id, resource.value))
-    _add_semantic_value_result_nets(lowered, design, component_library)
+    if not _is_modular_local(design):
+        _add_semantic_value_result_nets(lowered, design, component_library)
     for carry in phi_carries.values():
         lowered.resources.append(UGLIRResource("reg", carry["register"], carry["type"]))
 
@@ -122,6 +129,10 @@ def lower_fsm_to_uglir(design: UHIRDesign, component_library: dict[str, dict[str
             for register in emit.attributes.get("latch", ())
         }
     )
+    if _is_modular_local(design):
+        # Dedicated activation-local storage is written by explicit capture
+        # events, not numeric live intervals spanning a transaction wait.
+        latch_targets = []
     for register in latch_targets:
         lowered.resources.append(UGLIRResource("net", f"latch_{register}", "i1"))
         lowered.resources.append(UGLIRResource("net", f"sel_{register}", "ctrl"))
@@ -190,7 +201,7 @@ def lower_fsm_to_uglir(design: UHIRDesign, component_library: dict[str, dict[str
                     )
             continue
 
-        should_hold_inputs = _component_should_hold_inputs(_component_kind(component_library, resource.value))
+        should_hold_inputs = _component_should_hold_inputs(_component_kind(component_library, resource.value)) and not _is_modular_local(design)
         port_names = _instance_port_names(component_library, resource.value)
         issue_bindings = _component_issue_bindings(component_library, resource.value)
         for port_name, binding_key in issue_bindings.items():
@@ -424,6 +435,8 @@ def lower_fsm_to_uglir(design: UHIRDesign, component_library: dict[str, dict[str
         top_seq_block.updates.append(UGLIRSeqUpdate(target, value, enable))
     for register in latch_targets:
         top_seq_block.updates.append(UGLIRSeqUpdate(register, f"mx_{register}", f"latch_{register}"))
+    if _is_modular_local(design):
+        _add_callable_storage(lowered, design, top_controller, top_seq_block, component_library)
     lowered.seq_blocks.append(top_seq_block)
     for controller in design.controllers:
         if controller.name == top_controller.name:
@@ -439,12 +452,163 @@ def lower_fsm_to_uglir(design: UHIRDesign, component_library: dict[str, dict[str
     return _apply_signal_naming_convention(lowered)
 
 
+def _is_modular_local(design: UHIRDesign) -> bool:
+    return design.schedule is not None and design.schedule.kind == "modular_local"
+
+
+def _add_callable_ports(lowered: UGLIRDesign, design: UHIRDesign, controller) -> None:
+    """Expose call-site channels on one definition, before structural routing."""
+    reserved = {"clk", "rst", "req_valid", "req_ready", "resp_valid", "resp_ready", "result"}
+    for port in design.inputs:
+        if port.name in reserved:
+            raise ValueError(f"callable parameter '{port.name}' conflicts with a reserved interface signal")
+    for port in controller.inputs:
+        if port.name not in {"req_valid", "resp_ready"}:
+            lowered.inputs.append(UGLIRPort("input", port.name, port.type))
+    for port in controller.outputs:
+        if port.name not in {"req_ready", "resp_valid"}:
+            lowered.outputs.append(UGLIRPort("output", port.name, port.type))
+    for region in design.regions:
+        for node in region.nodes:
+            if node.opcode != "call":
+                continue
+            arg_types = node.attributes.get("arg_types", ())
+            actuals = node.operands[1:]
+            if len(actuals) != len(arg_types):
+                raise ValueError(f"call '{node.id}' does not match its callee's parameter signature")
+            for index, (actual, type_name) in enumerate(zip(actuals, arg_types, strict=True)):
+                port_name = f"{node.id}_arg{index}"
+                lowered.outputs.append(UGLIRPort("output", port_name, type_name))
+                lowered.assigns.append(UGLIRAssign(
+                    port_name, _resolve_value_signal(design, actual, None, region=region),
+                ))
+            if node.result_type is not None and node.result_type != "void":
+                lowered.inputs.append(UGLIRPort("input", f"{node.id}_result", node.result_type))
+    names = [port.name for port in [*lowered.inputs, *lowered.outputs]]
+    if len(names) != len(set(names)):
+        raise ValueError(f"callable '{design.name}' has colliding data and handshake port names")
+
+
+def _add_callable_storage(lowered, design, controller, seq_block, component_library) -> None:
+    """Capture arguments and operation results only at their declared events."""
+    argument_registers = _callable_argument_registers(design)
+    for port in design.inputs:
+        register = argument_registers[port.name]
+        lowered.resources.append(UGLIRResource("reg", register, port.type))
+        seq_block.reset_updates.append(UGLIRSeqUpdate(register, _default_net_expr(port.type)))
+        seq_block.updates.append(UGLIRSeqUpdate(register, port.name, "req_fire"))
+
+    codes = {state.name: state.attributes["code"] for state in controller.states}
+    progress: dict[str, list[tuple[str, str]]] = {}
+    for declaration in controller.attributes.get("registers", ()):
+        register, separator, type_name = declaration.partition(":")
+        if not separator or not re.fullmatch(r"[iu][1-9][0-9]*", type_name) or register in progress:
+            raise ValueError(f"invalid controller register declaration '{declaration}'")
+        progress[register] = []
+        lowered.resources.append(UGLIRResource("reg", register, type_name))
+        seq_block.reset_updates.append(UGLIRSeqUpdate(register, "0"))
+    captures: dict[str, list[tuple[str, str]]] = {}
+    stored_values = {resource.id for resource in design.resources if resource.kind == "reg"}
+    for emit in controller.emits:
+        condition = _controller_emit_condition(controller, emit, codes, controller)
+        for update in emit.attributes.get("update", ()):
+            register, separator, value = update.partition("<-")
+            if not separator or register not in progress:
+                raise ValueError(f"invalid controller progress update '{update}'")
+            progress[register].append((condition, _rewrite_controller_expr(value, controller, controller)))
+        for capture in emit.attributes.get("capture", ()):
+            register, separator, producer = capture.partition("<-")
+            if not separator:
+                raise ValueError(f"invalid capture action '{capture}'")
+            region = _producer_region(design, producer)
+            source = _resolve_producer_signal(
+                design, producer, component_library, region=region, prefer_semantic_value=False,
+            )
+            if source is None:
+                raise ValueError(f"capture '{capture}' has no result source")
+            if register in progress:
+                # Branch decisions share activation reset with progress bits,
+                # but capture a data value once rather than a counter update.
+                progress[register].append((condition, source))
+            else:
+                captures.setdefault(register, []).append((condition, source))
+        for transfer in emit.attributes.get("transfer", ()):
+            register, separator, value = transfer.partition("<-")
+            if not separator or register not in stored_values or not value:
+                raise ValueError(f"invalid stored-value transfer '{transfer}'")
+            source = _resolve_value_signal(
+                design, value, component_library, region=_producer_region(design, value),
+            )
+            # Every RHS reads pre-edge held values. Loop-carried swaps and
+            # cross-dependent recurrences therefore commit simultaneously.
+            captures.setdefault(register, []).append((condition, source))
+    for register, choices in progress.items():
+        value_expr = register
+        for condition, value in reversed(choices):
+            value_expr = f"({condition}) ? ({value}) : ({value_expr})"
+        # A new activation clears every issued/completed bit and phase counter;
+        # output stalls never reopen or replay completed work.
+        value_expr = f"req_fire ? 0 : ({value_expr})"
+        enable = " | ".join(["req_fire", *(f"({condition})" for condition, _ in choices)])
+        seq_block.updates.append(UGLIRSeqUpdate(register, value_expr, enable))
+    for register, choices in captures.items():
+        source_expr = register
+        for condition, source in reversed(choices):
+            source_expr = f"({condition}) ? {source} : ({source_expr})"
+        enable = " | ".join(f"({condition})" for condition, _ in choices)
+        seq_block.updates.append(UGLIRSeqUpdate(register, source_expr, enable))
+
+
+def _callable_argument_registers(design: UHIRDesign) -> dict[str, str]:
+    """Allocate stable argument names without shadowing user interface names."""
+    occupied = {port.name for port in (*design.inputs, *design.outputs)}
+    occupied.update(constant.name for constant in design.constants)
+    occupied.update({"state", "next_state", "req_fire", "resp_fire"})
+    for controller in design.controllers:
+        occupied.update(port.name for port in (*controller.inputs, *controller.outputs))
+        for declaration in controller.attributes.get("registers", ()):
+            register = declaration.partition(":")[0]
+            occupied.update((register, _uglir_signal_name("reg", register)))
+    for resource in design.resources:
+        occupied.add(resource.id)
+        occupied.add(_uglir_signal_name(resource.kind, resource.id))
+    for region in design.regions:
+        for node in region.nodes:
+            if node.opcode == "call":
+                occupied.add(f"{node.id}_result")
+                occupied.update(f"{node.id}_arg{index}" for index in range(len(node.operands) - 1))
+
+    registers: dict[str, str] = {}
+    for port in design.inputs:
+        base = f"arg_{port.name}"
+        candidate, suffix = base, 0
+        while candidate in occupied or _uglir_signal_name("reg", candidate) in occupied:
+            suffix += 1
+            candidate = f"{base}_{suffix}"
+        registers[port.name] = candidate
+        occupied.update((candidate, _uglir_signal_name("reg", candidate)))
+    return registers
+
+
 def _apply_signal_naming_convention(design: UGLIRDesign) -> UGLIRDesign:
     rename_map = {
         resource.id: _uglir_signal_name(resource.kind, resource.id)
         for resource in design.resources
         if resource.kind in {"reg", "net", "mux"}
     }
+    # Expression rewriting is name based. A generated resource that shadows a
+    # port/constant would silently redirect its reads, even if normalization
+    # subsequently gives the declarations different names.
+    for names in (
+        [resource.id for resource in design.resources],
+        [rename_map.get(resource.id, resource.id) for resource in design.resources],
+    ):
+        seen = {port.name for port in (*design.inputs, *design.outputs)}
+        seen.update(constant.name for constant in design.constants)
+        for name in names:
+            if name in seen:
+                raise ValueError(f"generated signal '{name}' collides with another declaration in '{design.name}'")
+            seen.add(name)
     if not rename_map:
         return design
 
@@ -453,6 +617,7 @@ def _apply_signal_naming_convention(design: UGLIRDesign) -> UGLIRDesign:
         stage=design.stage,
         component_libraries=list(getattr(design, "component_libraries", ())),
     )
+    normalized.modules = list(getattr(design, "modules", ()))
     normalized.inputs = list(design.inputs)
     normalized.outputs = list(design.outputs)
     normalized.constants = list(design.constants)
@@ -564,7 +729,10 @@ def _controller_next_state_id(controller, top_controller) -> str:
 
 
 def _controller_port_signal_id(controller, port_name: str, top_controller) -> str:
-    if controller.name == top_controller.name and port_name in {"req_valid", "resp_ready", "req_ready", "resp_valid"}:
+    if controller.name == top_controller.name and (
+        port_name in {"req_valid", "resp_ready", "req_ready", "resp_valid"}
+        or controller.attributes.get("capacity") == 1
+    ):
         return port_name
     return f"{controller.name}_{port_name}"
 
@@ -593,7 +761,7 @@ def _next_state_expr(controller, state_code: dict[str, int], top_controller) -> 
             branches.append(f"{state_guard} ? {state_code[transition.target]}")
         else:
             branches.append(f"({state_guard} && {transition_condition}) ? {state_code[transition.target]}")
-    return " : ".join(branches) + f" : {state_code['IDLE']}"
+    return " : ".join(branches) + f" : {state_signal}"
 
 
 def _normalized_transition_condition(condition: object, controller, top_controller) -> str | None:
@@ -627,7 +795,7 @@ def _strip_one_outer_paren_pair(expr: str) -> str:
 
 def _issue_expr(controllers, top_controller, resource_id: str, controller_codes: dict[str, dict[str, int]]) -> str:
     active_states = [
-        _state_eq_expr(_controller_state_id(controller, top_controller), controller_codes[controller.name][emit.state])
+        _controller_emit_condition(controller, emit, controller_codes[controller.name], top_controller)
         for controller in controllers
         for emit in controller.emits
         for attrs in (emit.attributes,)
@@ -789,15 +957,26 @@ def _child_region_shift(node, key: str) -> int:
     return 0
 
 
+def _controller_emit_condition(controller, emit, state_code: dict[str, int], top_controller) -> str:
+    condition = _state_eq_expr(_controller_state_id(controller, top_controller), state_code[emit.state])
+    guard = emit.attributes.get("when")
+    if isinstance(guard, str) and guard:
+        condition = f"({condition}) && ({_rewrite_controller_expr(guard, controller, top_controller)})"
+    return condition
+
+
 def _controller_output_expr(controller, port_name: str, state_code: dict[str, int], top_controller) -> str:
     active_states = [
-        _state_eq_expr(_controller_state_id(controller, top_controller), state_code[emit.state])
+        _controller_emit_condition(controller, emit, state_code, top_controller)
         for emit in controller.emits
         if emit.attributes.get(port_name) is True
     ]
     if not active_states:
         return "false"
-    return " | ".join(active_states)
+    expr = " | ".join(active_states)
+    if controller.attributes.get("capacity") == 1:
+        return f"!rst & ({expr})"
+    return expr
 
 
 def _controller_action_expr(
@@ -1783,7 +1962,7 @@ def _memory_interfaces(
     design: UHIRDesign,
     component_library: dict[str, dict[str, Any]] | None,
 ) -> dict[str, dict[str, Any]]:
-    if component_library is None:
+    if component_library is None or _is_modular_local(design):
         return {}
 
     top_level_memories = {
@@ -2073,6 +2252,8 @@ def _lower_explicit_input_mux(
         controller_codes,
         component_library,
     )
+    if _is_modular_local(design):
+        operand_choices = _dedicated_input_choices(resource_id, operand_choices)
     return _lower_input_choices_mux(
         lowered,
         helper_signal_ids,
@@ -2106,6 +2287,8 @@ def _lower_opcode_input_mux(
         controller_codes,
         component_library,
     )
+    if _is_modular_local(design):
+        opcode_choices = _dedicated_input_choices(resource_id, opcode_choices)
     return _lower_input_choices_mux(
         lowered,
         helper_signal_ids,
@@ -2115,6 +2298,14 @@ def _lower_opcode_input_mux(
         opcode_choices,
         latched=latched,
     )
+
+
+def _dedicated_input_choices(resource_id: str, choices: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Activation registers drive dedicated FUs throughout their local latency."""
+    sources = list(dict.fromkeys(source for _condition, source in choices))
+    if len(sources) > 1:
+        raise ValueError(f"modular primitive '{resource_id}' must have dedicated operand storage")
+    return [("true", sources[0])] if sources else []
 
 
 def _lower_input_choices_mux(
@@ -2794,6 +2985,8 @@ def _binding_key_expr(
                 f"node '{node.id}' opcode '{node.opcode}' does not provide operand index {operand_index} for binding '{binding_key}'"
             )
         operand_region, operand_value = _specialize_child_call_operand(design, node_region, node.operands[operand_index])
+        if _is_modular_local(design):
+            return _resolve_value_signal(design, operand_value, component_library, region=operand_region)
         consumer_start = node.attributes.get("start")
         operand_producer = _region_producer_node(operand_region, operand_value)
         if operand_producer is None:
@@ -2922,6 +3115,12 @@ def _resolve_value_signal(
     prefer_semantic_value: bool = True,
     allow_forward_handoff: bool = True,
 ) -> str:
+    if _is_modular_local(design):
+        producer = _region_producer_node(region, value_id) or _producer_node_map(design).get(value_id)
+        if producer is not None and isinstance(producer.attributes.get("result_register"), str):
+            return producer.attributes["result_register"]
+        if value_id in {port.name for port in design.inputs}:
+            return _callable_argument_registers(design)[value_id]
     local_producer = _region_producer_node(region, value_id)
     binding_value_id = value_id
     producer_region = region if local_producer is not None else _producer_region(design, value_id)
@@ -3332,6 +3531,37 @@ def _node_value_expr(
     consumer_start: int | None = None,
     region=None,
 ) -> str | None:
+    if _is_modular_local(design) and node.opcode in {"branch", "loop"}:
+        if node.opcode == "branch":
+            if len(node.operands) != 1:
+                raise ValueError(f"modular branch '{node.id}' requires one condition")
+            condition = node.operands[0]
+        else:
+            condition = node.attributes.get("condition")
+            if not isinstance(condition, str) or not condition:
+                raise ValueError(f"modular loop '{node.id}' requires a header condition")
+            region = design.get_region(node.attributes["header_child"])
+        predicate = _resolve_value_signal(design, condition, component_library, region=region)
+        return f"({predicate}) != 0"
+    if _is_modular_local(design) and node.opcode == "phi":
+        selectors = {}
+        for controller in design.controllers:
+            for declaration in controller.attributes.get("branch_selectors", ()):
+                branch, separator, selector = declaration.partition(":")
+                if not separator or branch in selectors:
+                    raise ValueError(f"invalid captured branch selector '{declaration}'")
+                selectors[branch] = selector
+        branch = node.attributes.get("merge_branch")
+        if branch not in selectors:
+            raise ValueError(f"modular phi '{node.id}' requires a captured merge_branch selector")
+        choices = []
+        for key in ("true_operand", "false_operand"):
+            operand = node.attributes.get(key)
+            if not isinstance(operand, str) or not operand:
+                raise ValueError(f"modular phi '{node.id}' requires {key}")
+            choices.append(_resolve_value_signal(design, operand, component_library, region=region))
+        return f"({selectors[branch]}) ? ({choices[0]}) : ({choices[1]})"
+
     def resolve_phi_choice(chosen: str) -> str:
         producer_expr = _resolve_producer_signal(
             design,
@@ -3404,6 +3634,8 @@ def _node_value_expr(
             chosen = node.operands[0]
         return resolve_phi_choice(chosen)
     if node.opcode == "call":
+        if _is_modular_local(design):
+            return f"{node.id}_result" if node.result_type is not None else None
         returned_value = _call_return_value_id(design, node)
         if returned_value is None:
             return None

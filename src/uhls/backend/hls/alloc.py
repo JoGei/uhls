@@ -219,6 +219,7 @@ def lower_seq_to_alloc(
     graph = _normalize_executability_graph(executability_graph)
     candidates = _validate_and_collect_allocations(graph, algorithm=algorithm)
     value_types = _design_value_types(design)
+    region_value_types = _region_value_types(design, value_types)
     memory_impls = _design_memory_implementations(
         design,
         memory_policy=memory_policy,
@@ -232,7 +233,8 @@ def lower_seq_to_alloc(
     allocated.schedule = _clone_schedule(design.schedule)
     allocated.resources = [_clone_resource(resource) for resource in design.resources]
     allocated.regions = [
-        _allocate_region(region, candidates, value_types, memory_impls, algorithm=algorithm) for region in design.regions
+        _allocate_region(region, candidates, region_value_types[region.id], memory_impls, algorithm=algorithm)
+        for region in design.regions
     ]
     allocated.regions.extend(
         _embed_executability_regions(
@@ -491,10 +493,17 @@ def _allocate_region(
 
     local_value_types = dict(value_types)
     for node in region.nodes:
+        if node.opcode == "nop" and node.attributes.get("role") == "source":
+            params = node.attributes.get("params", ())
+            param_types = node.attributes.get("param_types", ())
+            if isinstance(params, tuple) and isinstance(param_types, tuple):
+                local_value_types.update(zip(params, param_types))
+    for node in region.nodes:
         if node.result_type is None:
             continue
+        local_value_types[node.id] = node.result_type
         for source_id in source_ids_by_node.get(node.id, ()):
-            local_value_types.setdefault(source_id, node.result_type)
+            local_value_types[source_id] = node.result_type
 
     value_rewrites: dict[str, str] = {}
     final_node_by_original: dict[str, str] = {}
@@ -800,6 +809,38 @@ def _infer_memory_candidate_plan(
             f"no typed memory allocation available for node '{node.id}' with resource '{memory_choice.component_spec}'"
         )
     return plan
+
+
+def _region_value_types(design: UHIRDesign, fallback: dict[str, str]) -> dict[str, dict[str, str]]:
+    """Keep ancestor/live-in scalar types in their owning function's scope."""
+    by_id = {region.id: region for region in design.regions}
+    groups: dict[str, list[UHIRRegion]] = {}
+    owners: dict[str, str] = {}
+    for region in design.regions:
+        root = region
+        visited: set[str] = set()
+        while root.parent in by_id:
+            if root.id in visited:
+                raise ValueError(f"cyclic region ownership at '{root.id}'")
+            visited.add(root.id)
+            root = by_id[root.parent]
+        owners[region.id] = root.id
+        groups.setdefault(root.id, []).append(region)
+    scopes: dict[str, dict[str, str]] = {}
+    for root_id, members in groups.items():
+        scope = dict(fallback)
+        for node in by_id[root_id].nodes:
+            if node.attributes.get("role") == "source":
+                scope.update(zip(node.attributes.get("params", ()), node.attributes.get("param_types", ())))
+        for member in members:
+            nodes = {node.id: node for node in member.nodes}
+            scope.update((node.id, node.result_type) for node in member.nodes if node.result_type is not None)
+            for mapping in member.mappings:
+                node = nodes.get(mapping.node_id)
+                if node is not None and node.result_type is not None:
+                    scope[mapping.source_id] = node.result_type
+        scopes[root_id] = scope
+    return {region_id: scopes[owner] for region_id, owner in owners.items()}
 
 
 def _design_value_types(design: UHIRDesign) -> dict[str, str]:

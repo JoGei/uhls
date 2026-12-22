@@ -1,0 +1,90 @@
+= Modular scalar branches
+
+`modular_branches.c` combines nested and sequential `if`/`else` statements,
+an empty arm, scalar merges, and calls from several arms to one shared `helper`.
+The second outer condition uses the value selected by the first branch.
+The synthesized function has one final return and keeps `live` across the
+branch-local calls. Inactive arms issue no helper requests.
+
+The result is `7*x + 924` for `x < -5`, `7*x + 615` for `-5 <= x < 0`,
+`8*x - 1` for `0 <= x <= 4`, and `7*x + 623` for `x > 4`.
+The software `main` checks 16 fixed vectors, including each boundary, the
+empty-arm path, and repeated inputs. Its loop and arrays remain outside the
+synthesized design when `seq --top modular_branches` selects the entry.
+
+From the repository root, build the existing stages with the generic library:
+
+[source,bash]
+----
+export UHLS_ROOT="$PWD"
+mkdir -p modular_branches_build
+./uhls parse examples/modular_branches/modular_branches.c -o modular_branches_build/input.uir
+./uhls run modular_branches_build/input.uir --function main
+./uhls seq modular_branches_build/input.uir --top modular_branches -o modular_branches_build/seq.uhir
+./uhls alloc modular_branches_build/seq.uhir -exg src/uhls/backend/hls/impl/generic/gen.uhlslib.json -o modular_branches_build/alloc.uhir
+./uhls sched modular_branches_build/alloc.uhir --algo asap -o modular_branches_build/sched.uhir
+./uhls bind modular_branches_build/sched.uhir -o modular_branches_build/bind.uhir
+./uhls fsm modular_branches_build/bind.uhir -o modular_branches_build/fsm.uhir
+./uhls glue modular_branches_build/fsm.uhir -o modular_branches_build/design.uglir
+./uhls rtl modular_branches_build/design.uglir --hdl verilog -o modular_branches_build/design.v
+----
+
+The emitted RTL contains a composition and two function definitions, with one
+physical instance of `helper` shared across its four callsites. Nested branch
+regions remain explicit in µhIR and are implemented inside their owning
+function's controller. Each branch activates only its selected arm; scalar
+merges retain that arm's value for later arithmetic and conditions.
+
+Each function uses `req_valid/req_ready` and `resp_valid/resp_ready`, with one
+accepted invocation at a time. Arguments are captured on acceptance. A blocked
+response retains its result and the selected caller's ownership. Arithmetic
+uses the local primitive schedule; a helper call completes on its response
+handshake. A branch waits for its selected arm, including any calls in that arm.
+
+To execute the same software testbench against the generated RTL, add the
+existing OBI slave adapter and use the Verilator backend. This requires
+Verilator and a C++ compiler:
+
+[source,bash]
+----
+./uhls glue modular_branches_build/fsm.uhir --wrap=slave --protocol=obi -o modular_branches_build/obi.uglir
+./uhls run modular_branches_build/input.uir --function main --backend=verilator --uglir modular_branches_build/obi.uglir
+----
+
+The interpreter and RTL runs should both print
+`modular_branches: all 16 cases passed` and return value `0`. The RTL run also
+reports 16 hardware invocations. `main` executes in the interpreter, while each
+call to `modular_branches` runs the generated function hierarchy. The runner
+resolves the generic arithmetic HDL dependencies automatically and requires a
+wrapped design; use `obi.uglir` for this command.
+
+ALAP can schedule the same local arithmetic phases through the existing CLI.
+It requires a latency budget; `--sgu_latency_max asap+2` allows two additional
+steps beyond each phase's ASAP schedule. Reuse the allocation artifact and
+regenerate the downstream artifacts:
+
+[source,bash]
+----
+./uhls sched modular_branches_build/alloc.uhir --algo alap --sgu_latency_max asap+2 -o modular_branches_build/alap_sched.uhir
+./uhls bind modular_branches_build/alap_sched.uhir -o modular_branches_build/alap_bind.uhir
+./uhls fsm modular_branches_build/alap_bind.uhir -o modular_branches_build/alap_fsm.uhir
+./uhls glue modular_branches_build/alap_fsm.uhir --wrap=slave --protocol=obi -o modular_branches_build/alap_obi.uglir
+./uhls run modular_branches_build/input.uir --function main --backend=verilator --uglir modular_branches_build/alap_obi.uglir
+----
+
+The CLI prints the testbench return value without using it as its process exit
+status. Inspect the printed value as well as the mismatch messages. The runner
+resets hardware for each invocation; continuous handshake, randomized callee
+stalls, output backpressure, inactive-arm checks, and reset during pending work
+are exercised separately by `test/backend/test_modular_branches.py` in both
+controller encodings.
+
+This example uses acyclic scalar control with one final return, direct calls,
+and capacity-one function interfaces. See xref:../modular_loops/README.adoc[modular
+loops] for retained nested loops with carried values. Early/multiple returns
+are rejected as noncanonical control. See
+xref:../modular_memory/README.adoc[modular memory] for addressed loads/stores and
+shared array arguments, and xref:../modular_library/README.adoc[modular library]
+for separately compiled callables. Pipelined invocation remains
+outside this supported profile. The branch hierarchy belongs to the function;
+it does not require a separate hardware module for every arm.

@@ -643,14 +643,19 @@ def view_cmd(
 
 @cli.command("seq")
 @click.argument("input_path", metavar="input", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.option("--top", "top_name", help="Root function to lower when the input µIR module has multiple functions.")
+@click.option("--top", "top_name", help="Entry function to synthesize with its reachable procedures retained as callable units.")
 @click.option("-o", "--output", type=click.Path(dir_okay=False, path_type=Path))
 def seq_cmd(
     input_path: Path,
     top_name: str | None,
     output: Path | None,
 ) -> None:
-    """Lower canonical µIR to seq-stage µhIR."""
+    """Lower canonical µIR to modular seq-stage µhIR.
+
+    Functions remain shared across calls. The executable backend currently
+    supports scalar calls, structured branches, and retained loops. Use explicit source inline/unroll transforms
+    when those hierarchy changes are desired.
+    """
     module = _load_ir_file(input_path)
     if not hasattr(module, "functions"):
         raise CLIError(f"'seq' expects canonical µIR input, got {type(module).__name__}")
@@ -1326,11 +1331,11 @@ def _emit_asic_bundle(
 @click.option(
     "--algo",
     required=True,
-    help="Flat SGU scheduler name or external /path/to/scheduler.py:Symbol.",
+    help="Flat SGU scheduler name or external /path/to/scheduler.py:Symbol. Modular designs schedule each local static phase separately.",
 )
 @click.option(
     "--sgu_latency_max",
-    help="External scheduler latency target map: region:value,... or asap[+slack].",
+    help="Scheduler latency target map: region:value,... or asap[+slack]. In modular designs the bound applies to each static phase, excluding call, branch, loop and memory waits.",
 )
 @click.option("-o", "--output", type=click.Path(dir_okay=False, path_type=Path))
 def sched_cmd(input_path: Path, algo: str | None, sgu_latency_max: str | None, output: Path | None) -> None:
@@ -1348,11 +1353,16 @@ def sched_cmd(input_path: Path, algo: str | None, sgu_latency_max: str | None, o
     help=(
         "Bind sched-stage µhIR operations to concrete resource instances.\n"
         "\n"
-        "Built-in binders:\n"
+        "Modular schedules: both built-in binders allocate dedicated procedure-owned\n"
+        "FUs and result registers, preserving shared callees and call waits.\n"
+        "\n"
+        "Legacy schedule binders:\n"
         "  left_edge  concrete interval-based FU+register binding for fully scheduled static designs\n"
         "  compat     hierarchy/control compatibility-based FU-only binding for symbolic schedules\n"
         "\n"
-        "Note: bind analysis dumps currently require concrete bind timing.\n"
+        "Note: --flatten applies only to legacy static artifacts. Modular hierarchy\n"
+        "changes require explicit source inline/unroll transforms. Timing-based bind\n"
+        "analysis dumps do not provide a global timeline for modular phases.\n"
         "\n"
         "Examples:\n"
         "\n"
@@ -1363,7 +1373,7 @@ def sched_cmd(input_path: Path, algo: str | None, sgu_latency_max: str | None, o
         "  uhls bind input.sched.uhir --algo left_edge -o output.bind.uhir\n"
         "\n"
         "\b\n"
-        "  uhls bind input.sched.uhir --algo left_edge --flatten -o output.bind.uhir\n"
+        "  uhls bind legacy.sched.uhir --algo left_edge --flatten -o legacy.bind.uhir\n"
         "\n"
         "\b\n"
         "  uhls bind input.sched.uhir --algo compat -o output.bind.uhir\n"
@@ -1374,14 +1384,14 @@ def sched_cmd(input_path: Path, algo: str | None, sgu_latency_max: str | None, o
     "--algo",
     help=(
         "Operation binder name. "
-        "Use 'left_edge' for concrete interval-based FU+register binding, "
-        "or 'compat' for symbolic-schedule FU-only binding."
+        "Both built-ins preserve modular procedure ownership. For legacy schedules, "
+        "use 'left_edge' for interval-based FU+register binding or 'compat' for symbolic FU binding."
     ),
 )
 @click.option(
     "--flatten",
     is_flag=True,
-    help="Flatten fully static hierarchical schedules into one global occurrence space before binding. Errors on non-static loop timing.",
+    help="Legacy artifacts only: flatten fully static hierarchical schedules into one occurrence space. Rejects modular schedules and non-static loop timing.",
 )
 @click.option("-o", "--output", type=click.Path(dir_okay=False, path_type=Path))
 def bind_cmd(

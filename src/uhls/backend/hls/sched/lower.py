@@ -17,6 +17,7 @@ from uhls.backend.hls.uhir.model import (
 from uhls.backend.hls.uhir.timing import TimingBinary, TimingCall, TimingExpr, TimingVar, simplify_timing_expr
 
 from .interfaces import SGUScheduleResult, SGUScheduler
+from .hierarchy import is_modular_design, schedule_modular_regions
 from .registry import create_builtin_scheduler
 
 
@@ -38,6 +39,11 @@ def lower_alloc_to_sched(
     scheduled.constants = [_clone_constant(constant) for constant in design.constants]
     scheduled.schedule = UHIRSchedule("hierarchical")
     scheduled.regions = [_clone_sched_region(region) for region in design.regions if region.kind != "executability"]
+
+    if is_modular_design(scheduled):
+        scheduled.schedule = UHIRSchedule("modular")
+        schedule_modular_regions(scheduled, flat_scheduler, apply_schedule_result=_apply_schedule_result)
+        return scheduled
 
     _uniquify_shared_hierarchy_regions(scheduled)
     region_by_id = {region.id: region for region in scheduled.regions}

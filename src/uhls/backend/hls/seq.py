@@ -36,6 +36,7 @@ from uhls.middleend.uir import (
 )
 from uhls.utils.graph import breadth_first_walk
 from .seq_loops import LoopSummary, detect_top_level_loops, loop_defined_names, lower_loop_body_unit, lower_loop_empty_unit
+from .seq_control import is_structured_control, lower_structured_control_function
 
 
 @dataclass(slots=True)
@@ -212,6 +213,31 @@ def _reachable_external_callees(module: Module, reachable: list[Function]) -> li
     return sorted(externals)
 
 
+def _pure_scalar_functions(module: Module) -> frozenset[str]:
+    """Prove the narrow effect-free call summary used to remove source barriers.
+
+    Unknown/external calls, memory, output, local arrays and unsupported control
+    stay conservative. The fixed point deliberately does not bless recursion.
+    """
+    pure: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for function in module.functions:
+            if function.name in pure or function.local_arrays or not is_structured_control(function):
+                continue
+            if any(isinstance(parameter.type, ArrayType) for parameter in function.params):
+                continue
+            if all(
+                (isinstance(instruction, CallOp) and instruction.callee in pure)
+                or isinstance(instruction, (BinaryOp, CompareOp, ConstOp, ParamOp, UnaryOp, PhiOp))
+                for block in function.blocks for instruction in block.instructions
+            ):
+                pure.add(function.name)
+                changed = True
+    return frozenset(pure)
+
+
 @dataclass
 class _BranchSummary:
     header: str
@@ -231,8 +257,10 @@ class _SeqLowerer:
     external_callees: list[str]
     top: Function
     value_counter: int = 0
+    pure_functions: frozenset[str] = field(default_factory=frozenset)
 
     def lower(self) -> SGDesign:
+        self.pure_functions = _pure_scalar_functions(self.module)
         design = SGDesign(name=self.module.name or self.top.name)
         design.inputs.extend(self._top_inputs())
         if type_name(self.top.return_type) is not None:
@@ -241,6 +269,15 @@ class _SeqLowerer:
         units: list[SGUnit] = []
         for function in self.reachable:
             units.extend(self._lower_function(function))
+        # A saved graph must retain semantic effect order even after its nodes
+        # are formatted topologically or its redundant dependency edges vanish.
+        # Pure call/control events are recorded too; actual effect summaries are
+        # recomputed transitively when the modular profile is validated.
+        for unit in units:
+            source = next(node for node in unit.nodes if node.attributes.get("role") == "source")
+            source.attributes["effect_order"] = tuple(
+                node.id for node in unit.nodes if node.opcode in {"load", "store", "call", "branch", "loop"}
+            )
         for callee in self.external_callees:
             units.append(self._external_stub_unit(callee))
         for unit in units:
@@ -263,6 +300,13 @@ class _SeqLowerer:
         return ports
 
     def _lower_function(self, function: Function) -> list[SGUnit]:
+        if (any(isinstance(block.terminator, CondBranchOp) for block in function.blocks)
+                or not is_structured_control(function)):
+            return lower_structured_control_function(self, function)
+        return self._lower_function_legacy(function)
+
+    def _lower_function_legacy(self, function: Function) -> list[SGUnit]:
+        """Preserved construction for historical artifact fixtures, not a fallback."""
         proc_id = _function_region_id(function.name)
         top_level_loops = detect_top_level_loops(function)
         loop_by_header = {loop.header: loop for loop in top_level_loops}
@@ -304,9 +348,18 @@ class _SeqLowerer:
 
         proc_unit = SGUnit(id=proc_id, kind="procedure")
         source = self._nop_node("source")
-        if function.params:
-            source.attributes["params"] = tuple(parameter.name for parameter in function.params)
-            source.attributes["param_types"] = tuple(_parameter_type_name(parameter.type) for parameter in function.params)
+        source.attributes.update(
+            symbol=function.name,
+            return_type=type_name(function.return_type) or "void",
+            entry=function.name == self.top.name,
+            interface="req_resp",
+            params=tuple(parameter.name for parameter in function.params),
+            param_types=tuple(_parameter_type_name(parameter.type) for parameter in function.params),
+        )
+        if function.name in self.pure_functions:
+            source.attributes["effects"] = "pure"
+        if function.local_arrays:
+            source.attributes["local_arrays"] = tuple(sorted(function.local_arrays))
         sink = self._nop_node("sink")
         proc_unit.nodes.extend([source, sink])
 
@@ -506,6 +559,9 @@ class _SeqLowerer:
         last_node_id = cursor
         for instruction in instructions:
             node = self._instruction_node(instruction)
+            prior_nodes = [candidate for candidate in unit.nodes if candidate.opcode != "nop"]
+            prior_call = next((candidate for candidate in reversed(prior_nodes)
+                               if candidate.opcode == "call" and candidate.attributes.get("effects") != "pure"), None)
             unit.nodes.append(node)
             produced_nodes.append(node.id)
             unit.mappings.extend(_instruction_maps(node.id, instruction))
@@ -524,7 +580,18 @@ class _SeqLowerer:
                 last_memory[memory_name] = node.id
 
             if isinstance(instruction, CallOp):
+                if instruction.callee in self.pure_functions:
+                    node.attributes["effects"] = "pure"
+                    if prior_call is not None:
+                        unit.edges.append(SGEdge("control", prior_call.id, node.id))
+                else:
+                    # Preserve barriers unless the complete reachable callee
+                    # summary proves the scalar operation has no effects.
+                    for predecessor in prior_nodes:
+                        unit.edges.append(SGEdge("control", predecessor.id, node.id))
                 self._connect_call_hierarchy(unit, node.id, instruction.callee)
+            elif prior_call is not None:
+                unit.edges.append(SGEdge("control", prior_call.id, node.id))
 
             last_node_id = node.id
             dest_name = _instruction_dest(instruction)
@@ -557,12 +624,18 @@ class _SeqLowerer:
     ) -> str:
         operands = () if terminator.value is None else (_format_operand_name(terminator.value),)
         node = SGNode(self._new_node_id(), "ret", operands)
+        prior_call = next((candidate for candidate in reversed(unit.nodes)
+                           if candidate.opcode == "call" and candidate.attributes.get("effects") != "pure"), None)
         unit.nodes.append(node)
+        if prior_call is not None:
+            unit.edges.append(SGEdge("control", prior_call.id, node.id))
         added_predecessor = False
         if terminator.value is not None:
             operand_name = _format_operand_name(terminator.value)
             if _looks_like_symbol_operand(operand_name):
-                producer = node_defs.get(operand_name, cursor)
+                source = next(candidate for candidate in unit.nodes if candidate.attributes.get("role") == "source")
+                fallback = source.id if source.attributes.get("effects") == "pure" else cursor
+                producer = node_defs.get(operand_name, fallback)
                 unit.edges.append(SGEdge("data", producer, node.id))
                 added_predecessor = True
         if not added_predecessor:
@@ -796,6 +869,11 @@ class _SeqLowerer:
         for unit in design.units:
             for node in unit.nodes:
                 node.id = rename[node.id]
+                for key in ("merge_branch", "loop_owner", "loop_result"):
+                    if isinstance(node.attributes.get(key), str):
+                        node.attributes[key] = rename[node.attributes[key]]
+                if isinstance(node.attributes.get("effect_order"), tuple):
+                    node.attributes["effect_order"] = tuple(rename[value] for value in node.attributes["effect_order"])
             for edge in unit.edges:
                 edge.source = rename.get(edge.source, edge.source)
                 edge.target = rename.get(edge.target, edge.target)

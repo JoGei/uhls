@@ -290,6 +290,7 @@ class UHIRInterpreter:
         *,
         step_limit: int,
         predecessor_label: str | None,
+        initialized_loop: str | None = None,
     ) -> _RegionOutcome:
         state.current_block = region.id
         state.predecessor_block = predecessor_label
@@ -312,6 +313,16 @@ class UHIRInterpreter:
                 continue
 
             if node.opcode == "phi":
+                loop_owner = self._text_attr(node, "loop_owner")
+                if loop_owner is not None:
+                    if loop_owner != initialized_loop:
+                        raise InterpreterError(
+                            f"loop carry '{node.id}' executed outside its owning loop '{loop_owner}'"
+                        )
+                    # The loop transfers all carries together before entering
+                    # this header. Resolving them one by one breaks swaps.
+                    index += 1
+                    continue
                 value = self._resolve_phi(node, current_predecessor, state)
                 self._assign_node(region.id, node, value, state)
                 state.record("phi", block=region.id, opcode="phi", detail=f"{node.id} = {value}")
@@ -396,6 +407,9 @@ class UHIRInterpreter:
         *,
         step_limit: int,
     ) -> _RegionOutcome:
+        if "header_child" in node.attributes or "body_child" in node.attributes:
+            return self._execute_retained_loop(region, node, state, step_limit=step_limit)
+
         child_id = self._text_attr(node, "child")
         if child_id is None:
             raise InterpreterError(f"loop node '{node.id}' is missing child=...")
@@ -424,12 +438,66 @@ class UHIRInterpreter:
         state.record("call", block=region.id, opcode="loop", detail=f"{node.id} -> {child_id}")
         return outcome
 
+    def _execute_retained_loop(
+        self,
+        region: UHIRRegion,
+        node: UHIRNode,
+        state: ExecutionState,
+        *,
+        step_limit: int,
+    ) -> _RegionOutcome:
+        header_id = self._text_attr(node, "header_child")
+        body_id = self._text_attr(node, "body_child")
+        condition = self._text_attr(node, "condition")
+        continue_on_true = node.attributes.get("continue_on_true")
+        if header_id is None or body_id is None or condition is None or not isinstance(continue_on_true, bool):
+            raise InterpreterError(f"loop node '{node.id}' has an incomplete retained-loop contract")
+        header = self.region_by_id.get(header_id)
+        if header is None or body_id not in self.region_by_id:
+            raise InterpreterError(f"loop node '{node.id}' references an unknown header or body region")
+        carries = tuple(
+            carry for carry in header.nodes
+            if carry.opcode == "phi" and carry.attributes.get("loop_owner") == node.id
+        )
+
+        def transfer(attribute: str) -> None:
+            values = []
+            for carry in carries:
+                operand = self._text_attr(carry, attribute)
+                if operand is None:
+                    raise InterpreterError(f"loop carry '{carry.id}' is missing {attribute}")
+                values.append(normalize_int(self._resolve_operand(operand, state), carry.result_type))
+            # Read every source before writing any destination, for both the
+            # initial entry and the simultaneous loop-carried recurrence.
+            for carry, value in zip(carries, values):
+                self._assign_node(header_id, carry, value, state)
+                state.record("phi", block=header_id, opcode="phi", detail=f"{carry.id} = {value}")
+
+        transfer("initial_operand")
+        while True:
+            # Empty regions and a literal condition still consume steps; a
+            # nonterminating retained loop must honor the interpreter limit.
+            self._tick(state, step_limit)
+            outcome = self._execute_child_region(
+                header_id, state, step_limit=step_limit, initialized_loop=node.id
+            )
+            if outcome.returned:
+                return outcome
+            if bool(self._resolve_operand(condition, state)) != continue_on_true:
+                state.record("branch", block=region.id, opcode="loop", detail=f"{node.id} -> exit")
+                return _RegionOutcome()
+            outcome = self._execute_child_region(body_id, state, step_limit=step_limit)
+            if outcome.returned:
+                return outcome
+            transfer("backedge_operand")
+
     def _execute_child_region(
         self,
         child_region_id: str,
         state: ExecutionState,
         *,
         step_limit: int,
+        initialized_loop: str | None = None,
     ) -> _RegionOutcome:
         child = self.region_by_id.get(child_region_id)
         if child is None:
@@ -439,6 +507,7 @@ class UHIRInterpreter:
             state,
             step_limit=step_limit,
             predecessor_label=self.region_entry_label.get(child_region_id),
+            initialized_loop=initialized_loop,
         )
 
     def _execute_node(

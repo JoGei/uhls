@@ -9,9 +9,11 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from test.backend.legacy_uhir import lower_legacy_seq_fixture
 from uhls.backend.hls import AnalyticalAreaReport, AreaEstimateReport
+from uhls.backend.hls.uhir import format_uhir
 from uhls.cli import _load_component_library, main
-from uhls.middleend.uir import COMPACT_OPCODE_LABELS
+from uhls.middleend.uir import COMPACT_OPCODE_LABELS, parse_module
 
 
 class CLITests(unittest.TestCase):
@@ -552,6 +554,9 @@ block for_exit_4:
             uir_path.write_text(uir, encoding="utf-8")
 
             self.assertEqual(main(["seq", str(uir_path), "-o", str(seq_path)]), 0)
+            # Keep the source CLI smoke above; these gopt passes consume the
+            # historical loop dialect, not newly retained modular loop regions.
+            seq_path.write_text(format_uhir(lower_legacy_seq_fixture(parse_module(uir))), encoding="utf-8")
             self.assertEqual(main(["gopt", str(seq_path), "-p", "infer_loops,translate_loop_dialect,infer_static", "-o", str(opt_path)]), 0)
 
             optimized_text = opt_path.read_text(encoding="utf-8")
@@ -588,6 +593,9 @@ block for_exit_4:
             uir_path.write_text(uir, encoding="utf-8")
 
             self.assertEqual(main(["seq", str(uir_path), "-o", str(seq_path)]), 0)
+            # This command exercises compatibility with a saved legacy graph;
+            # normal source lowering retains separate loop header/body regions.
+            seq_path.write_text(format_uhir(lower_legacy_seq_fixture(parse_module(uir))), encoding="utf-8")
             self.assertEqual(main(["gopt", str(seq_path), "-p", "infer_loops,translate_loop_dialect", "-o", str(opt_path)]), 0)
 
             optimized_text = opt_path.read_text(encoding="utf-8")
@@ -720,6 +728,9 @@ block for_exit_4:
             uir_path.write_text(uir, encoding="utf-8")
 
             self.assertEqual(main(["seq", str(uir_path), "-o", str(seq_path)]), 0)
+            # Static-loop simplification remains coverage of the historical
+            # dialect; the new modular source default must not fall back to it.
+            seq_path.write_text(format_uhir(lower_legacy_seq_fixture(parse_module(uir))), encoding="utf-8")
             self.assertEqual(
                 main(
                     [

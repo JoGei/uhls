@@ -135,7 +135,7 @@ class _FunctionLowerer:
             return current
 
         if isinstance(statement, ast.If):
-            condition = self.lower_expr(statement.condition, current)
+            condition = self.lower_condition(statement.condition, current)
             then_block = self.new_block("if_then")
             else_block = self.new_block("if_else")
             merge_block = self.new_block("if_end")
@@ -162,7 +162,7 @@ class _FunctionLowerer:
             exit_block = self.new_block("for_exit")
             current.terminator = BranchOp(header.label)
 
-            condition = self.lower_expr(statement.condition, header)
+            condition = self.lower_condition(statement.condition, header)
             header.terminator = CondBranchOp(condition, body.label, exit_block.label)
 
             body_end = self.lower_block(statement.body, body)
@@ -175,6 +175,17 @@ class _FunctionLowerer:
             return exit_block
 
         raise ValueError(f"unsupported statement {statement!r}")
+
+    def lower_condition(self, expr: ast.Expr, current: _BlockBuilder) -> object:
+        value = self.lower_expr(expr, current)
+        value_type = self.info.expr_types[id(expr)]
+        if type_name(value_type) == "i1":
+            return value
+        # µC permits scalar integer conditions; canonical µIR branches use i1.
+        # Comparing against a matching-width zero preserves every source bit.
+        temp = self.new_temp()
+        current.instructions.append(CompareOp("ne", temp, value, Literal(0, value_type)))
+        return Variable(temp, "i1")
 
     def lower_expr(self, expr: ast.Expr, current: _BlockBuilder) -> object:
         if isinstance(expr, ast.IntegerLiteral):

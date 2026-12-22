@@ -1283,6 +1283,24 @@ def _emit_asic_bundle(
     sdc_path.write_text(emit_sdc(target, clock_port="clk", clock_name="clk", clock_period_ns=clock_period_ns), encoding="utf-8")
 
     macro_collaterals = collect_flow_macros(target, design, {} if component_library is None else component_library)
+    from uhls.backend.hls.uglir.model import generated_module_catalog
+    if any(resource.kind == "port" and resource.value.startswith("callable_import<")
+           for module in generated_module_catalog(design).values() for resource in module.resources):
+        from uhls.backend.hls.rtl.verilator import _collect_verilog_support_assets
+
+        support = _collect_verilog_support_assets(design, component_library, library_root)
+        canonical_sources = {source.read_bytes(): str(source.resolve()) for source in support.sources}
+        normalized_collaterals = []
+        for collateral in macro_collaterals:
+            sources = []
+            for source in collateral.verilog_sources:
+                path = Path(source)
+                path = (path if path.is_absolute() else library_root / path).resolve()
+                sources.append(canonical_sources.get(path.read_bytes(), str(path)))
+            normalized_collaterals.append(replace(collateral, verilog_sources=tuple(dict.fromkeys(sources))))
+        # Preserve physical instance collateral while making copied package
+        # dependencies converge to one path for ORFS's global source dedup.
+        macro_collaterals = tuple(normalized_collaterals)
     macro_collaterals_outdir = _rebase_macro_collaterals(macro_collaterals, base_root=library_root, out_root=outdir.resolve())
     macro_collaterals_orfs = _rebase_macro_collaterals(macro_collaterals, base_root=library_root, out_root=orfs_dir.resolve())
     macros_payload = [

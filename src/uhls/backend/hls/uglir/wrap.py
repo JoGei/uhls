@@ -10,7 +10,8 @@ from ..rtl.protocol import (
     plan_wishbone_slave_protocol,
 )
 from ..rtl.wrap import plan_master_wrapper, plan_slave_wrapper
-from .model import UGLIRDesign, to_uglir_design
+from .memory_adapter import adapt_handshaked_memories
+from .model import UGLIRAssign, UGLIRDesign, to_uglir_design
 from .validate import validate_uglir_for_rtl
 
 GLUE_WRAPS: tuple[str, ...] = ("none", "slave", "master")
@@ -36,9 +37,13 @@ def wrap_uglir_design(
         return to_uglir_design(design)
     if normalized_wrap == "none" and normalized_protocol.base == "memory" and not normalized_protocol.features:
         return to_uglir_design(design)
+    adapted_memories = ()
+    if normalized_wrap == "slave" and normalized_protocol.base in {"obi", "wishbone"}:
+        design, adapted_memories = adapt_handshaked_memories(design)
     if normalized_wrap == "slave" and normalized_protocol.base == "wishbone":
         wrapper_plan = plan_slave_wrapper(design, normalized_protocol.base, component_library=component_library)
         protocol_plan = plan_wishbone_slave_protocol(wrapper_plan, features=normalized_protocol.features)
+        _validate_adapted_memory_windows(protocol_plan, adapted_memories)
         wrapped = to_uglir_design(
             build_wishbone_slave_wrapper_uglir(
                 design,
@@ -47,11 +52,13 @@ def wrap_uglir_design(
                 component_library=component_library,
             )
         )
+        _exclude_host_memory_access(wrapped, adapted_memories, "wb_req_n")
         validate_uglir_for_rtl(wrapped)
         return wrapped
     if normalized_wrap == "slave" and normalized_protocol.base == "obi":
         wrapper_plan = plan_slave_wrapper(design, normalized_protocol.base, component_library=component_library)
         protocol_plan = plan_obi_slave_protocol(wrapper_plan, features=normalized_protocol.features)
+        _validate_adapted_memory_windows(protocol_plan, adapted_memories)
         wrapped = to_uglir_design(
             build_obi_slave_wrapper_uglir(
                 design,
@@ -60,6 +67,7 @@ def wrap_uglir_design(
                 component_library=component_library,
             )
         )
+        _exclude_host_memory_access(wrapped, adapted_memories, "obi_gnt_o")
         validate_uglir_for_rtl(wrapped)
         return wrapped
     if normalized_wrap == "master":
@@ -70,6 +78,34 @@ def wrap_uglir_design(
     raise NotImplementedError(
         f"µglIR wrapping for wrap='{normalized_wrap}' protocol='{_format_protocol_spec(normalized_protocol)}' is not implemented yet"
     )
+
+
+def _exclude_host_memory_access(design, memory_bases, admission_signal) -> None:
+    """Keep host writes/reads outside an active accelerator's memory ownership."""
+    if not memory_bases:
+        return
+    memory_hit = " | ".join(f"{base}_bus_hit_n" for base in memory_bases)
+    blocked = f"(busy_q | start_pending_q) & ({memory_hit})"
+    design.assigns = [
+        UGLIRAssign(assign.target, f"({assign.expr}) & !({blocked})")
+        if assign.target == admission_signal else assign
+        for assign in design.assigns
+    ]
+
+
+def _validate_adapted_memory_windows(protocol, memory_bases) -> None:
+    if not memory_bases:
+        return
+    windows = sorted(protocol.memory_windows, key=lambda window: window.base_address)
+    for index, first in enumerate(windows):
+        for second in windows[index + 1:]:
+            if first.base not in memory_bases and second.base not in memory_bases:
+                continue
+            if first.base_address + first.span_bytes > second.base_address:
+                raise ValueError(
+                    f"wrapper memory windows '{first.base}' and '{second.base}' overlap; "
+                    "the current host layout assigns memory bases at 0x1000-byte intervals"
+                )
 
 
 def _normalize_optional_choice(name: str, value: str | None, choices: tuple[str, ...]) -> str | None:

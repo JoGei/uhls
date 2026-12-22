@@ -653,7 +653,8 @@ def seq_cmd(
     """Lower canonical µIR to modular seq-stage µhIR.
 
     Functions remain shared across calls. The executable backend currently
-    supports scalar calls, structured branches, and retained loops. Use explicit source inline/unroll transforms
+    supports structured branches, retained loops, and handshaked memory through
+    whole-array parameters. Use explicit source inline/unroll transforms
     when those hierarchy changes are desired.
     """
     module = _load_ir_file(input_path)
@@ -2852,11 +2853,20 @@ def _make_verilog_run_call_hook(
         if callee_name != target_name:
             return None
         arrays_by_alias: dict[str, list[int]] = {}
+        supplied_slots: dict[int, str] = {}
+        snapshot = state.memory.snapshot()
         for parameter_name, spec in array_arguments.items():
             alias = str(spec["alias"])
-            snapshot = state.memory.snapshot()
             if alias not in snapshot:
                 raise CLIError(f"call argument '{alias}' for hardware-backed function '{callee_name}' is not bound in memory")
+            slot_identity = id(state.memory.arrays[alias])
+            previous = supplied_slots.get(slot_identity)
+            if previous is not None:
+                raise CLIError(
+                    f"hardware-backed function '{callee_name}' arguments '{previous}' and '{parameter_name}' "
+                    "alias the same host array, but its top-level wrapper uses separate memory windows"
+                )
+            supplied_slots[slot_identity] = parameter_name
             arrays_by_alias[parameter_name] = snapshot[alias]
         hook_result = runner.invoke(scalar_arguments, arrays_by_alias)
         report_outputs: dict[str, object] = {}

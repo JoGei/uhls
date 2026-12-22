@@ -1,0 +1,93 @@
+= Shared functions with addressed memory
+
+`modular_memory.c` passes two arrays through a shared `forward` function to a
+shared `leaf`. The same leaf is called with `P` and `Q` bound first to `A/A`,
+then to `A/B`, and finally to `B/A`. Arrays retain their identity across these
+calls. The first call aliases its formals, so its final read must observe the
+preceding write through the other formal.
+
+The top then runs nested loops with branch-selected writes. Its outer condition
+reads `A[0]` on every test, including the final false test. Each loop has one
+active iteration. The example uses limits from -1 through 3, keeping every
+address within the eight-element arrays. The software `main` checks eight
+fixed result vectors and weighted checksums of both modified arrays.
+
+From the repository root, build the existing stages with the generic library:
+
+[source,bash]
+----
+export UHLS_ROOT="$PWD"
+mkdir -p modular_memory_build
+./uhls parse examples/modular_memory/modular_memory.c -o modular_memory_build/input.uir
+./uhls run modular_memory_build/input.uir --function main
+./uhls seq modular_memory_build/input.uir --top modular_memory -o modular_memory_build/seq.uhir
+./uhls alloc modular_memory_build/seq.uhir -exg src/uhls/backend/hls/impl/generic/gen.uhlslib.json -o modular_memory_build/alloc.uhir
+./uhls sched modular_memory_build/alloc.uhir --algo asap -o modular_memory_build/sched.uhir
+./uhls bind modular_memory_build/sched.uhir -o modular_memory_build/bind.uhir
+./uhls fsm modular_memory_build/bind.uhir -o modular_memory_build/fsm.uhir
+./uhls glue modular_memory_build/fsm.uhir -o modular_memory_build/design.uglir
+./uhls rtl modular_memory_build/design.uglir --hdl verilog -o modular_memory_build/design.v
+----
+
+The composition contains one instance of each reachable function. `forward` and
+`leaf` capture the array bindings alongside their scalar arguments; they do not
+copy array contents. The bare top exposes one addressed transaction port for
+each top-level array, named `mem_A_*` and `mem_B_*`. The `addr` signal is an
+element index. Each port carries request `valid/ready`, address, write flag,
+write data, and byte enables, plus response `valid/ready` and read data. Reads
+and writes both receive a response; a write's response data is ignored.
+
+Each physical memory port permits one outstanding transaction. A request and
+its response can transfer on the same edge. An accepted request is not repeated
+while waiting for its response, and stalled requests retain their payload.
+The router keeps the selected caller until response retirement. Arithmetic
+remains locally scheduled; memory completion controls dependent operations.
+
+To execute the same software testbench against the generated RTL, add the OBI
+slave adapter. It provides array storage and the existing host address windows.
+This example uses 32-bit elements, matching the adapter's array-window width.
+Verilator and a C++ compiler are required:
+
+[source,bash]
+----
+./uhls glue modular_memory_build/fsm.uhir --wrap=slave --protocol=obi -o modular_memory_build/obi.uglir
+./uhls run modular_memory_build/input.uir --function main --backend=verilator --uglir modular_memory_build/obi.uglir
+----
+
+Both runs should print `modular_memory: all 8 cases passed` and return value
+`0`. The RTL run reports eight top-level hardware invocations. `main` executes
+in the interpreter; each call to `modular_memory` executes the generated
+hierarchy, with array contents transferred through the adapter's host windows.
+The host arrays `A` and `B` occupy distinct wrapper-owned windows. Passing the
+same host array to both top-level windows is diagnosed; aliases within the
+generated hierarchy, such as `leaf(A, A, ...)`, use the same storage. Host arrays
+must fit their windows, and copyback preserves their supplied lengths.
+
+ALAP uses the same allocation artifact with an explicit local latency budget:
+
+[source,bash]
+----
+./uhls sched modular_memory_build/alloc.uhir --algo alap --sgu_latency_max asap+2 -o modular_memory_build/alap_sched.uhir
+./uhls bind modular_memory_build/alap_sched.uhir -o modular_memory_build/alap_bind.uhir
+./uhls fsm modular_memory_build/alap_bind.uhir -o modular_memory_build/alap_fsm.uhir
+./uhls glue modular_memory_build/alap_fsm.uhir --wrap=slave --protocol=obi -o modular_memory_build/alap_obi.uglir
+./uhls run modular_memory_build/input.uir --function main --backend=verilator --uglir modular_memory_build/alap_obi.uglir
+----
+
+The CLI prints the testbench return value without using it as its process exit
+status. Check that value and any mismatch messages. The runner resets hardware
+between top-level invocations. Continuous protocol checks live in
+`test/backend/test_modular_memory.py`: they exercise both controller encodings
+and schedulers, same-edge responses, randomized memory stalls, alias routing,
+source-ordered effects, blocked top outputs, and reset with pending reads or
+writes. Each scheduler/encoding combination runs 100 reproducible seeds with
+0..31-cycle response delays, directed 32-cycle holds, and a global effect trace
+across both memory ports. Accepted writes remain committed across reset; reset does not roll back
+the external memory.
+
+This example uses whole-array parameters, full-element accesses, structured
+loops and branches, and one final return. Local synthesized arrays, pointer
+arithmetic or subviews, early exits, pipelined invocations or iterations, and
+FIFO/ordered-stream interfaces are outside this example's supported profile.
+The bare memory ports require an external responder; the OBI adapter supplies
+one for the software testbench.

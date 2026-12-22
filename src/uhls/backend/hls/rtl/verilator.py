@@ -89,6 +89,16 @@ class VerilatorWrappedRunner:
             pass
 
     def invoke(self, scalar_arguments: Mapping[str, int], arrays_by_alias: Mapping[str, Sequence[int]]) -> CallHookResult:
+        windows = {window.name: window for window in self.memory_windows}
+        for name, values in arrays_by_alias.items():
+            window = windows.get(name)
+            if window is None:
+                raise ValueError(f"hardware memory argument '{name}' has no wrapper window")
+            if len(values) > window.depth:
+                raise ValueError(
+                    f"hardware memory argument '{name}' has {len(values)} elements, "
+                    f"exceeding its wrapper window capacity of {window.depth}"
+                )
         self._ensure_built()
         assert self._tempdir is not None
         assert self._binary_path is not None
@@ -116,9 +126,15 @@ class VerilatorWrappedRunner:
             detail = stderr or stdout or str(exc)
             raise ValueError(f"Verilator execution failed: {detail}") from exc
         response = _decode_response(response_path.read_text(encoding="utf-8"))
+        # A wrapper window may be larger than the caller's actual object, in
+        # particular for an unsized parameter. Preserve that object's length.
+        returned_arrays = {
+            name: values[:len(arrays_by_alias[name])] if name in arrays_by_alias else values
+            for name, values in response["arrays"].items()
+        }
         return CallHookResult(
             return_value=response["return_value"],
-            updated_arrays=response["arrays"],
+            updated_arrays=returned_arrays,
             metadata={
                 "backend": "verilator",
                 "cycles": response["cycles"],

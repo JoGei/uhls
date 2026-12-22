@@ -43,6 +43,9 @@ def lower_alloc_to_sched(
     if is_modular_design(scheduled):
         scheduled.schedule = UHIRSchedule("modular")
         schedule_modular_regions(scheduled, flat_scheduler, apply_schedule_result=_apply_schedule_result)
+        from .timing_contracts import infer_modular_timing
+
+        infer_modular_timing(scheduled)
         return scheduled
 
     _uniquify_shared_hierarchy_regions(scheduled)

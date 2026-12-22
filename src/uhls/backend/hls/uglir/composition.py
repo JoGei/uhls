@@ -7,6 +7,7 @@ from math import ceil, log2
 
 from uhls.backend.hls.sched.hierarchy import validate_modular_profile
 from uhls.backend.hls.sched.regions import procedure_regions
+from uhls.backend.hls.sched.timing_contracts import validate_modular_composition_timing
 from uhls.backend.hls.uhir.model import UHIRDesign, UHIRPort, UHIRSchedule
 from .model import (
     UGLIRAssign, UGLIRAttach, UGLIRDesign, UGLIRPort, UGLIRResource,
@@ -26,6 +27,7 @@ def lower_function_definitions(design: UHIRDesign, component_library=None) -> di
     from .lower import lower_fsm_to_uglir
 
     validate_modular_profile(design)
+    validate_modular_composition_timing(design, component_library)
     owned_regions = procedure_regions(design)
     procedures = {name: owned[0] for name, owned in owned_regions.items()}
     signatures = {name: _signature(region) for name, region in procedures.items()}

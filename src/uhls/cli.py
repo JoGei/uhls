@@ -442,7 +442,7 @@ def lint_cmd(input_path: Path) -> None:
     "lib",
     context_settings={"allow_extra_args": True},
     help=(
-        "Import foreign HDL module interfaces and merge component-library JSON files.\n"
+        "Export callable RTL packages, import foreign HDL interfaces, and merge component libraries.\n"
         "\n"
         "Examples:\n"
         "\n"
@@ -454,10 +454,15 @@ def lint_cmd(input_path: Path) -> None:
         "\n"
         "\b\n"
         "  uhls lib resources.json --merge vendor.json -o merged.json\n"
+        "\n"
+        "\b\n"
+        "  uhls lib kernel.fsm.uhir --export-callable -o kernel.uhlslib\n"
     ),
 )
 @click.pass_context
-@click.argument("input_path", metavar="input.json", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.argument("input_path", metavar="input", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--export-callable", is_flag=True, help="Export fsm-stage modular µhIR as a portable callable library and HDL assets; requires -o.")
+@click.option("--resources", "resources_path", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Component library for callable export; otherwise use the input artifact's library provenance.")
 @click.option(
     "--import",
     "import_paths",
@@ -470,7 +475,7 @@ def lint_cmd(input_path: Path) -> None:
     "merge_paths",
     multiple=True,
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help="Additional component-library JSON to merge into the base input. Later files win on name collisions.",
+    help="Additional component-library JSON to merge. Conflicting callable definitions are rejected; later primitive definitions win.",
 )
 @click.option(
     "--module",
@@ -494,6 +499,8 @@ def lint_cmd(input_path: Path) -> None:
 def lib_cmd(
     ctx: click.Context,
     input_path: Path,
+    export_callable: bool,
+    resources_path: Path | None,
     import_paths: tuple[Path, ...],
     merge_paths: tuple[Path, ...],
     module_name: str,
@@ -501,7 +508,21 @@ def lib_cmd(
     component_kind: str,
     output: Path | None,
 ) -> None:
-    """Extend one component-library JSON with one imported HDL module stub."""
+    """Export generated callables, merge libraries, or import foreign HDL stubs."""
+    if export_callable:
+        if output is None:
+            raise CLIError("'lib --export-callable' requires -o <package.uhlslib>")
+        if import_paths or merge_paths or module_name or ops or ctx.args:
+            raise CLIError("'lib --export-callable' cannot be combined with HDL-stub import or library merge options")
+        from uhls.backend.hls.lib.callable import export_callable_library
+        design = parse_uhir_file(input_path)
+        library, library_root = _resolve_component_library_for_design(
+            design, explicit_path=resources_path, artifact_path=input_path,
+        )
+        export_callable_library(design, output, library or {}, library_root)
+        return
+    if resources_path is not None:
+        raise CLIError("'lib --resources' requires --export-callable")
     if not import_paths and not merge_paths:
         raise CLIError("'lib' requires at least one --import <hdl.v> or --merge <library.json>")
     if import_paths and not module_name:

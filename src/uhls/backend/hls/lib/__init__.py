@@ -1,5 +1,6 @@
 """Component-library helpers and import utilities."""
 
+from .callable import export_callable_library, validate_callable_component, validate_callable_contract
 from .component_library import (
     format_component_spec,
     materialize_hdl_component_spec,
@@ -13,6 +14,9 @@ from .importer import import_verilog_component_stub, import_verilog_component_st
 from .merge_component_libraries import merge_component_libraries, merged_component_library_payload
 
 __all__ = [
+    "export_callable_library",
+    "validate_callable_component",
+    "validate_callable_contract",
     "format_component_spec",
     "import_verilog_component_stub",
     "import_verilog_component_stub_from_files",

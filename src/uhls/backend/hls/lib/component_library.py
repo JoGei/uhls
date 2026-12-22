@@ -295,6 +295,13 @@ def validate_component_library(components: dict[str, object]) -> dict[str, dict[
             if not isinstance(word_len, int) or word_len <= 0:
                 raise ValueError(f"component '{component_name}' memory.word_len must be one positive integer")
         normalized[str(component_name)] = component_payload
+    # Callable service references may point forward in the same library. Keep
+    # primitive validation unchanged and validate their ABI after normalization.
+    from .callable import validate_callable_component
+
+    for component_name, component_payload in normalized.items():
+        if "callable" in component_payload:
+            validate_callable_component(component_name, component_payload, normalized)
     return normalized
 
 

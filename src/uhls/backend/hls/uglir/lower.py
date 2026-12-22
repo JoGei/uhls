@@ -6,6 +6,10 @@ from math import ceil, log2
 import re
 from typing import Any
 
+from uhls.backend.hls.memory import (
+    MEM_ADDRESS_TYPE, MEM_CONTEXT_TYPE, is_memory_operation, memory_byte_count,
+    memory_endpoint,
+)
 from uhls.backend.hls.lib import (
     format_component_spec,
     materialize_hdl_component_spec,
@@ -470,6 +474,9 @@ def _add_callable_ports(lowered: UGLIRDesign, design: UHIRDesign, controller) ->
             lowered.outputs.append(UGLIRPort("output", port.name, port.type))
     for region in design.regions:
         for node in region.nodes:
+            if is_memory_operation(node):
+                _add_callable_memory_ports(lowered, design, region, node)
+                continue
             if node.opcode != "call":
                 continue
             arg_types = node.attributes.get("arg_types", ())
@@ -487,6 +494,33 @@ def _add_callable_ports(lowered: UGLIRDesign, design: UHIRDesign, controller) ->
     names = [port.name for port in [*lowered.inputs, *lowered.outputs]]
     if len(names) != len(set(names)):
         raise ValueError(f"callable '{design.name}' has colliding data and handshake port names")
+
+
+def _add_callable_memory_ports(lowered, design, region, node) -> None:
+    """Expose a dynamic access using held operands and captured array context."""
+    element_type = node.attributes.get("memory_type")
+    if not isinstance(element_type, str):
+        raise ValueError(f"memory operation '{node.id}' is missing its element type")
+    byte_count = memory_byte_count(element_type)
+    endpoint = memory_endpoint(node)
+    expected_operands = 2 if node.opcode == "load" else 3
+    if len(node.operands) != expected_operands:
+        raise ValueError(f"memory operation '{node.id}' requires {expected_operands} operands")
+    payloads = {
+        "object": (MEM_CONTEXT_TYPE, _resolve_value_signal(design, node.operands[0], None, region=region)),
+        "addr": (MEM_ADDRESS_TYPE, _resolve_value_signal(design, node.operands[1], None, region=region)),
+        "write": ("i1", "true" if node.opcode == "store" else "false"),
+        "wdata": (element_type, _resolve_value_signal(design, node.operands[2], None, region=region)
+                  if node.opcode == "store" else f"0:{element_type}"),
+        # Typed load/store currently accesses a whole element. The channel
+        # carries byte enables so adapters do not infer lanes from names.
+        "be": (f"u{byte_count}", f"{(1 << byte_count) - 1}:u{byte_count}"),
+    }
+    for suffix, (type_name, expression) in payloads.items():
+        name = f"{endpoint}_{suffix}"
+        lowered.outputs.append(UGLIRPort("output", name, type_name))
+        lowered.assigns.append(UGLIRAssign(name, expression))
+    lowered.inputs.append(UGLIRPort("input", f"{endpoint}_rdata", element_type))
 
 
 def _add_callable_storage(lowered, design, controller, seq_block, component_library) -> None:
@@ -577,6 +611,10 @@ def _callable_argument_registers(design: UHIRDesign) -> dict[str, str]:
             if node.opcode == "call":
                 occupied.add(f"{node.id}_result")
                 occupied.update(f"{node.id}_arg{index}" for index in range(len(node.operands) - 1))
+            elif is_memory_operation(node):
+                occupied.update(f"{memory_endpoint(node)}_{suffix}" for suffix in (
+                    "object", "addr", "write", "wdata", "be", "rdata",
+                ))
 
     registers: dict[str, str] = {}
     for port in design.inputs:
@@ -3531,6 +3569,8 @@ def _node_value_expr(
     consumer_start: int | None = None,
     region=None,
 ) -> str | None:
+    if _is_modular_local(design) and node.opcode == "load":
+        return f"{memory_endpoint(node)}_rdata"
     if _is_modular_local(design) and node.opcode in {"branch", "loop"}:
         if node.opcode == "branch":
             if len(node.operands) != 1:

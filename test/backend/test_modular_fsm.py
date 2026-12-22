@@ -182,6 +182,12 @@ class ModularFSMTests(unittest.TestCase):
         with self.assertRaisesRegex(UHIRParseError, "overlap=true"):
             parse_uhir(format_uhir(fsm))
 
+    def test_memory_requires_dependency_control_in_saved_artifacts(self):
+        for opcode in ("load", "store"):
+            design = _shared_design()
+            design.regions[0].nodes[1].opcode = opcode
+            with self.subTest(opcode=opcode), self.assertRaisesRegex(ValueError, "memory operation.*requires dependency control"):
+                lower_bind_to_fsm(design)
 
     def test_malformed_loop_diagnoses_without_flattening(self):
         design = _shared_design()

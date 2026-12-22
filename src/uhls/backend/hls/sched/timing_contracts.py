@@ -12,6 +12,7 @@ from collections import Counter
 from dataclasses import dataclass
 
 from uhls.backend.hls.lib import resolve_component_definition
+from uhls.backend.hls.memory import is_memory_operation
 from uhls.backend.hls.uhir.model import UHIRDesign, UHIRNode, UHIRRegion
 from .regions import ensure_modular_value_dependencies, procedure_regions
 
@@ -77,7 +78,8 @@ def infer_modular_timing(design: UHIRDesign, *, validate: bool = False) -> dict[
         calls = {node.id: node for member in members for node in member.nodes if node.opcode == "call"}
         children = {node_id: visit(node.attributes["child"]) for node_id, node in calls.items()}
 
-        unknown = any(node.opcode == "loop" for member in members for node in member.nodes) or any(
+        has_memory = any(is_memory_operation(node) for member in members for node in member.nodes)
+        unknown = has_memory or any(node.opcode == "loop" for member in members for node in member.nodes) or any(
             child.kind == "unknown" for child in children.values()
         )
 
@@ -128,6 +130,10 @@ def infer_modular_timing(design: UHIRDesign, *, validate: bool = False) -> dict[
                         if upper:
                             service *= counts[node.attributes["child"]]
                         result = base + service
+                    elif is_memory_operation(node):
+                        # Traverse dependencies for validation, without inventing
+                        # a bounded external memory service time.
+                        result = max((finish(pred) for pred in predecessors[node_id]), default=0)
                     elif node.opcode == "branch":
                         base = max((finish(pred) for pred in predecessors[node_id]), default=0)
                         arm_times = [region_finish(regions[node.attributes[key]])
@@ -169,7 +175,7 @@ def infer_modular_timing(design: UHIRDesign, *, validate: bool = False) -> dict[
             "composed_no_stall_ii_kind": timing.kind,
         }
         if unknown:
-            attrs.update(unknown_reason="unproved_loop_or_callee_service", uncontended_estimate_kind="unknown")
+            attrs.update(unknown_reason="external_memory_service" if has_memory else "unproved_loop_or_callee_service", uncontended_estimate_kind="unknown")
         else:
             attrs.update(
                 composed_response_lower=timing.lower, composed_response_upper=timing.upper,

@@ -255,7 +255,7 @@ class ModularSchedulingTests(unittest.TestCase):
                 call = next(node for node in malformed.get_region("proc_top").nodes if node.opcode == "call")
                 if invalid_shape:
                     call.opcode = "load"
-                    message = "does not yet support retained.*load"
+                    message = "only supports retained call/branch/loop hierarchy"
                 else:
                     call.operands = ("helper", "7:i8")
                     message = "argument 1 .*explicit cast"

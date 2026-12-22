@@ -8,6 +8,7 @@ import re
 
 from uhls.backend.hls.impl import MemoryPolicy, select_memory_implementation
 from uhls.backend.hls.lib import format_component_spec, parse_component_spec
+from uhls.backend.hls.memory import is_memory_operation, memory_byte_count, memory_element_type
 from uhls.backend.hls.uhir.model import (
     UHIRConstant,
     UHIRDesign,
@@ -217,10 +218,11 @@ def lower_seq_to_alloc(
         raise ValueError(f"alloc lowering expects seq-stage µhIR input, got stage '{design.stage}'")
 
     graph = _normalize_executability_graph(executability_graph)
-    candidates = _validate_and_collect_allocations(graph, algorithm=algorithm)
+    modular = any(node.attributes.get("interface") == "req_resp" for region in design.regions for node in region.nodes)
+    candidates = _validate_and_collect_allocations(graph, algorithm=algorithm, dynamic_memory=modular)
     value_types = _design_value_types(design)
     region_value_types = _region_value_types(design, value_types)
-    memory_impls = _design_memory_implementations(
+    memory_impls = {} if modular else _design_memory_implementations(
         design,
         memory_policy=memory_policy,
         memory_vendor_components=memory_vendor_components,
@@ -233,7 +235,7 @@ def lower_seq_to_alloc(
     allocated.schedule = _clone_schedule(design.schedule)
     allocated.resources = [_clone_resource(resource) for resource in design.resources]
     allocated.regions = [
-        _allocate_region(region, candidates, region_value_types[region.id], memory_impls, algorithm=algorithm)
+        _allocate_region(region, candidates, region_value_types[region.id], memory_impls, algorithm=algorithm, modular=modular)
         for region in design.regions
     ]
     allocated.regions.extend(
@@ -309,6 +311,7 @@ def _validate_and_collect_allocations(
     graph: ExecutabilityGraph,
     *,
     algorithm: str,
+    dynamic_memory: bool = False,
 ) -> dict[str, list[AllocationCandidate]]:
     if algorithm not in _ALLOCATION_ALGORITHMS:
         supported = ", ".join(sorted(_ALLOCATION_ALGORITHMS))
@@ -353,6 +356,7 @@ def _validate_and_collect_allocations(
         operation
         for operation in _UIR_LANGUAGE_OPCODES
         if operation not in _IMPLICIT_EXECUTABILITY_OPS and not executable_on.get(operation)
+        and not (dynamic_memory and operation in {"load", "store"})
     )
     if missing:
         names = ", ".join(missing)
@@ -459,6 +463,8 @@ def _used_executability_operations(regions: list[UHIRRegion]) -> set[str]:
         if region.kind == "executability":
             continue
         for node in region.nodes:
+            if is_memory_operation(node) and node.attributes.get("class") == _CONTROL_FU:
+                continue  # Transaction ports do not require a physical memory FU.
             operation = _embedded_executability_opcode(node.opcode)
             if operation is not None:
                 operations.add(operation)
@@ -482,6 +488,7 @@ def _allocate_region(
     memory_impls: dict[str, object],
     *,
     algorithm: str,
+    modular: bool = False,
 ) -> UHIRRegion:
     allocated = UHIRRegion(id=region.id, kind=region.kind, parent=region.parent)
     allocated.region_refs = [UHIRRegionRef(ref.target) for ref in region.region_refs]
@@ -514,13 +521,21 @@ def _allocate_region(
     for node in region.nodes:
         rewritten_operands = tuple(value_rewrites.get(operand, operand) for operand in node.operands)
         working_node = UHIRNode(node.id, node.opcode, rewritten_operands, node.result_type, dict(node.attributes))
-        allocated_node, adapters = _allocate_node_with_adapters(
-            working_node,
-            candidates,
-            local_value_types,
-            memory_impls,
-            algorithm=algorithm,
-        )
+        if modular and is_memory_operation(working_node):
+            element = memory_element_type(local_value_types.get(working_node.operands[0])) if working_node.operands else None
+            if element is None:
+                raise ValueError(f"modular memory '{working_node.id}' requires a whole-array memref parameter")
+            memory_byte_count(element)
+            working_node.attributes.update({"class": _CONTROL_FU, "ii": 0, "delay": 0, "memory_type": element})
+            allocated_node, adapters = working_node, ()
+        else:
+            allocated_node, adapters = _allocate_node_with_adapters(
+                working_node,
+                candidates,
+                local_value_types,
+                memory_impls,
+                algorithm=algorithm,
+            )
         pre_adapters = [adapter for adapter in adapters if adapter.binding_name.startswith("operand")]
         return_adapters = [adapter for adapter in adapters if adapter.binding_name == "return"]
 

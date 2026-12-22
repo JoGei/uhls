@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 from uhls.utils.graph import topological_sort
+from uhls.backend.hls.memory import is_memory_operation, memory_endpoint
 from uhls.backend.hls.uhir.timing import TimingExpr
 from uhls.backend.hls.uhir.model import (
     UHIRConstant,
@@ -99,7 +100,31 @@ def _validate_modular_bind_timing(design: UHIRDesign) -> None:
                     raise ValueError(f"modular node '{node.id}' must declare a non-negative integer {name}")
             if node.attributes["end"] < node.attributes["start"]:
                 raise ValueError(f"modular node '{node.id}' has end < start")
-            if node.opcode == "call":
+            if is_memory_operation(node):
+                if not dependency_control:
+                    raise ValueError(f"modular memory operation '{node.id}' requires dependency control")
+                if node.attributes.get("timing") != "memory" or node.attributes.get("handshake") != "req_resp":
+                    raise ValueError(f"modular memory operation '{node.id}' must use timing=memory handshake=req_resp")
+                if node.attributes.get("capacity") != 1:
+                    raise ValueError(f"modular memory operation '{node.id}' must declare capacity=1")
+                for name, expected in (
+                    ("delay", f"symb_delay_{node.id}"),
+                    ("ii", f"symb_ii_{node.id}"),
+                    ("ready", f"req_ready_{memory_endpoint(node)}"),
+                    ("completion", f"resp_fire_{memory_endpoint(node)}"),
+                ):
+                    value = node.attributes.get(name)
+                    if str(value) != expected or (name in {"delay", "ii"} and not isinstance(value, TimingExpr)):
+                        raise ValueError(f"modular memory operation '{node.id}' has a stale {name} contract; rerun sched/bind")
+                if node.attributes["start"] != 0 or node.attributes["end"] != 0:
+                    raise ValueError(f"modular memory operation '{node.id}' must use local start=end=0")
+                if "bind" in node.attributes or "capture_step" in node.attributes:
+                    raise ValueError(f"modular memory operation '{node.id}' cannot use a fixed FU binding or capture step")
+                if node.opcode == "load" and not isinstance(node.attributes.get("result_register"), str):
+                    raise ValueError(f"modular load '{node.id}' requires owned result storage")
+                if node.opcode == "store" and "result_register" in node.attributes:
+                    raise ValueError(f"modular store '{node.id}' cannot declare result storage")
+            elif node.opcode == "call":
                 if node.attributes.get("timing") != "handshake" or node.attributes.get("handshake") != "req_resp":
                     raise ValueError(f"modular call '{node.id}' must use timing=handshake handshake=req_resp")
                 if node.attributes.get("child") not in region_ids:
@@ -126,7 +151,7 @@ def _validate_modular_bind_timing(design: UHIRDesign) -> None:
             register = node.attributes.get("result_register")
             if register is not None and not isinstance(register, str):
                 raise ValueError(f"modular node '{node.id}' has an invalid result_register")
-            if register is not None and node.opcode not in {"call", "branch", "loop"} and not is_loop_carry(node):
+            if register is not None and node.opcode not in {"call", "branch", "loop"} and not is_memory_operation(node) and not is_loop_carry(node):
                 capture_step = node.attributes.get("capture_step")
                 if type(capture_step) is not int or capture_step < node.attributes["start"]:
                     raise ValueError(f"modular node '{node.id}' must declare capture_step >= start")
@@ -142,13 +167,13 @@ def _validate_modular_bind_timing(design: UHIRDesign) -> None:
                 phases[consumer.attributes["phase"]].append(consumer)
                 for predecessor in predecessors:
                     producer = nodes[predecessor]
-                    if producer.attributes["phase"] != consumer.attributes["phase"] or producer.opcode in {"call", "branch", "loop"}:
+                    if producer.attributes["phase"] != consumer.attributes["phase"] or producer.opcode in {"call", "branch", "loop"} or is_memory_operation(producer):
                         continue
                     if consumer.attributes["start"] < producer.attributes["start"] + producer.attributes["delay"]:
                         raise ValueError(f"modular schedule violates dependency '{region.id}/{predecessor} -> {node_id}'")
             for phase, members in phases.items():
-                if any(node.opcode in {"call", "branch", "loop"} for node in members) and len(members) != 1:
-                    raise ValueError(f"modular region '{region.id}' phase {phase} must isolate one call, branch or loop operation")
+                if any(node.opcode in {"call", "branch", "loop"} or is_memory_operation(node) for node in members) and len(members) != 1:
+                    raise ValueError(f"modular region '{region.id}' phase {phase} must isolate one call, branch, loop or memory operation")
 
 
 def modular_controller_reserved_names(design: UHIRDesign) -> tuple[str, ...]:
@@ -205,6 +230,10 @@ def _build_dependency_modular_controller(region: UHIRRegion, encoding: str, *, r
         if node.opcode == "call":
             occupied.update(f"{node.id}_{suffix}" for suffix in ("req_valid", "req_ready", "resp_valid", "resp_ready", "result"))
             occupied.update(f"{node.id}_arg{index}" for index in range(len(node.operands) - 1))
+        elif is_memory_operation(node):
+            occupied.update(f"{memory_endpoint(node)}_{suffix}" for suffix in (
+                "req_valid", "req_ready", "resp_valid", "resp_ready", "addr", "write", "wdata", "be", "object", "rdata",
+            ))
 
     def allocate(base):
         candidate, suffix = base, 0
@@ -218,8 +247,8 @@ def _build_dependency_modular_controller(region: UHIRRegion, encoding: str, *, r
         key: allocate(f"progress_phase_{key[1]}" if key[0] == region.id else f"progress_{key[0]}_phase_{key[1]}")
         for key in phases
     }
-    issued_names = {node.id: allocate(f"issued_{node.id}") for node in ordered_nodes if node.opcode == "call"}
-    done_names = {node.id: allocate(f"completed_{node.id}") for node in ordered_nodes if node.opcode in {"call", "branch"}}
+    issued_names = {node.id: allocate(f"issued_{node.id}") for node in ordered_nodes if node.opcode == "call" or is_memory_operation(node)}
+    done_names = {node.id: allocate(f"completed_{node.id}") for node in ordered_nodes if node.opcode in {"call", "branch"} or is_memory_operation(node)}
     branches = [node for node in ordered_nodes if node.opcode == "branch"]
     loops = [node for node in ordered_nodes if node.opcode == "loop"]
     started_names = {node.id: allocate(f"started_{node.id}") for node in branches}
@@ -243,7 +272,7 @@ def _build_dependency_modular_controller(region: UHIRRegion, encoding: str, *, r
     for (region_id, _), counter in counter_names.items():
         progress_by_region[region_id].append(counter)
     for node in ordered_nodes:
-        if node.opcode == "call":
+        if node.opcode == "call" or is_memory_operation(node):
             progress_by_region[node_regions[node.id]].extend((issued_names[node.id], done_names[node.id]))
         elif node.opcode == "branch":
             progress_by_region[node_regions[node.id]].extend((started_names[node.id], selector_names[node.id], done_names[node.id]))
@@ -259,7 +288,7 @@ def _build_dependency_modular_controller(region: UHIRRegion, encoding: str, *, r
             return f"{loop_states[node.id]} == 4"
         if is_loop_carry(node):
             return "true"  # Entry/commit installed this iteration's carry value.
-        if node.opcode in {"call", "branch"}:
+        if node.opcode in {"call", "branch"} or is_memory_operation(node):
             return done_names[node.id]
         step = node.attributes.get("capture_step", node.attributes["end"])
         return f"{counter_names[node_regions[node_id], node.attributes['phase']]} >= {step + 2}"
@@ -295,7 +324,7 @@ def _build_dependency_modular_controller(region: UHIRRegion, encoding: str, *, r
     inputs = [UHIRPort("input", "req_valid", "i1"), UHIRPort("input", "resp_ready", "i1")]
     outputs = [UHIRPort("output", "req_ready", "i1"), UHIRPort("output", "resp_valid", "i1")]
     for node in ordered_nodes:
-        if node.opcode != "call":
+        if node.opcode != "call" and not is_memory_operation(node):
             continue
         issued, done = issued_names[node.id], done_names[node.id]
         registers.extend((f"{issued}:i1", f"{done}:i1"))
@@ -303,11 +332,13 @@ def _build_dependency_modular_controller(region: UHIRRegion, encoding: str, *, r
         deps = conjoin(available(node_id) for node_id in predecessors[node.id])
         if node_regions[node.id] != region.id:
             deps = conjoin((active[node_regions[node.id]], deps))
-        endpoint = node.id
+        endpoint = memory_endpoint(node) if is_memory_operation(node) else node.id
         req_fire = f"{endpoint}_req_valid && {endpoint}_req_ready"
         resp_fire = f"{endpoint}_resp_valid && {endpoint}_resp_ready"
         offer = f"!{issued} && ({deps})"
-        response_ready = f"{issued} && !{done}"
+        # A memory response may accompany acceptance. Result storage is
+        # reserved already, so readiness must not wait for the issued flop.
+        response_ready = f"!{done} && ({issued} || ({offer}))" if is_memory_operation(node) else f"{issued} && !{done}"
         emits.extend((
             UHIRControllerEmit("RUN", {"when": offer, f"{endpoint}_req_valid": True}),
             UHIRControllerEmit("RUN", {"when": response_ready, f"{endpoint}_resp_ready": True}),

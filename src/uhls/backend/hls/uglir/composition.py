@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from math import ceil, log2
 
+from uhls.backend.hls.memory import MEM_CONTEXT_TYPE, memory_element_type
 from uhls.backend.hls.sched.hierarchy import validate_modular_profile
 from uhls.backend.hls.sched.regions import procedure_regions
 from uhls.backend.hls.sched.timing_contracts import validate_modular_composition_timing
@@ -40,7 +41,7 @@ def lower_function_definitions(design: UHIRDesign, component_library=None) -> di
             schedule=UHIRSchedule("modular_local"),
         )
         local.inputs = [
-            UHIRPort("input", name, type_name)
+            UHIRPort("input", name, MEM_CONTEXT_TYPE if memory_element_type(type_name) else type_name)
             for name, type_name in zip(signature.get("params", ()), signature.get("param_types", ()), strict=True)
         ]
         return_type = signature.get("return_type", "void")
@@ -63,7 +64,10 @@ def lower_function_definitions(design: UHIRDesign, component_library=None) -> di
             if child not in signatures:
                 raise ValueError(f"call '{node.id}' references an unresolved procedure '{child}'")
             child_signature = signatures[child]
-            node.attributes["arg_types"] = tuple(child_signature.get("param_types", ()))
+            node.attributes["arg_types"] = tuple(
+                MEM_CONTEXT_TYPE if memory_element_type(type_name) else type_name
+                for type_name in child_signature.get("param_types", ())
+            )
             if node.result_type not in (None, "void", child_signature.get("return_type")):
                 raise ValueError(f"call '{node.id}' has a mismatched return type")
         definitions[region_id] = lower_fsm_to_uglir(local, component_library)
@@ -93,7 +97,10 @@ def lower_modular_fsm(design: UHIRDesign, component_library=None) -> UGLIRDesign
             callers[node.attributes["child"]].append((proc, node))
     root_definition = definitions[root_id]
     public = {"clk", "rst", "req_valid", "req_ready", "resp_valid", "resp_ready", "result"}
-    public.update(signatures[root_id].get("params", ()))
+    public.update(
+        name for name, type_name in zip(signatures[root_id].get("params", ()), signatures[root_id].get("param_types", ()), strict=True)
+        if not memory_element_type(type_name)
+    )
     composition = UGLIRDesign(name=design.name, component_libraries=list(design.component_libraries))
     composition.inputs = [port for port in root_definition.inputs if port.name in public]
     composition.outputs = [port for port in root_definition.outputs if port.name in public]
@@ -119,6 +126,8 @@ def lower_modular_fsm(design: UHIRDesign, component_library=None) -> UGLIRDesign
         if not callsites:
             raise ValueError(f"unreachable procedure '{callee}' has no invocation source")
         _route_calls(composition, callee, callsites, signatures[callee], signals)
+    from .memory import compose_memory
+    compose_memory(composition, routing_regions, signatures, root_id, signals)
     return _apply_signal_naming_convention(composition)
 
 

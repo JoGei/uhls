@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from uhls.backend.hls.uhir.model import UHIRDesign, UHIRResource
+from uhls.backend.hls.memory import is_memory_operation
 
 from .interfaces import OperationBinderBase, OperationBindingResult
 from uhls.backend.hls.sched.regions import is_loop_carry, procedure_regions
@@ -47,7 +48,7 @@ def bind_modular_operations(design: UHIRDesign, *, flatten: bool = False) -> Ope
                 node_bindings[node.id] = resource_id
             if node.result_type is None or node.opcode == "const":
                 continue
-            if node.opcode != "call" and not is_loop_carry(node) and not isinstance(node.attributes.get("capture_step"), int):
+            if node.opcode != "call" and not is_memory_operation(node) and not is_loop_carry(node) and not isinstance(node.attributes.get("capture_step"), int):
                 raise ValueError(f"modular result '{region.id}/{node.id}' requires a concrete capture_step")
             register_id = _resource_id(f"r_{region.id}_{node.id}", used_ids)
             resources.append(UHIRResource("reg", register_id, node.result_type))

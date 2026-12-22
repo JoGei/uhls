@@ -6,6 +6,7 @@ from collections.abc import Callable
 import re
 
 from uhls.backend.hls.alloc import _operand_type
+from uhls.backend.hls.memory import is_memory_operation, memory_byte_count, memory_element_type, memory_endpoint
 from uhls.backend.hls.uhir.model import UHIRDesign, UHIREdge, UHIRNode, UHIRRegion
 from uhls.backend.hls.uhir.timing import TimingVar
 
@@ -14,10 +15,10 @@ from .regions import ensure_modular_value_dependencies, is_loop_carry, procedure
 
 
 _SCALAR_OPS = frozenset({
-    "nop", "const", "ret", "call", "branch", "loop", "phi", "mov", "neg", "not", "add", "sub", "mul", "div", "mod",
+    "nop", "const", "ret", "call", "branch", "loop", "load", "store", "phi", "mov", "neg", "not", "add", "sub", "mul", "div", "mod",
     "and", "or", "xor", "shl", "shr", "eq", "ne", "lt", "le", "gt", "ge", "sext", "zext", "trunc",
 })
-_DYNAMIC_OPS = frozenset({"call", "branch", "loop"})
+_DYNAMIC_OPS = frozenset({"call", "branch", "loop", "load", "store"})
 
 
 def is_modular_design(design: UHIRDesign) -> bool:
@@ -68,8 +69,11 @@ def validate_modular_profile(design: UHIRDesign) -> None:
             raise ValueError(f"modular procedure '{region.id}' requires matching params and param_types tuples")
         if len(set(params)) != len(params):
             raise ValueError(f"modular procedure '{region.id}' has duplicate parameter names")
-        if any(not _scalar_type(value) for value in param_types):
-            raise ValueError(f"modular scalar scheduling does not yet support memref or nonscalar parameters in '{region.id}'")
+        if any(not _scalar_type(value) and memory_element_type(value) is None for value in param_types):
+            raise ValueError(f"modular scheduling requires scalar or whole-array memref parameters in '{region.id}'")
+        for value in param_types:
+            if (element := memory_element_type(value)) is not None:
+                memory_byte_count(element)
         result_type = source.attributes.get("return_type")
         if result_type != "void" and not _scalar_type(result_type):
             raise ValueError(f"modular scalar scheduling requires a scalar or void return_type in '{region.id}'")
@@ -116,6 +120,10 @@ def validate_modular_profile(design: UHIRDesign) -> None:
         region = members[0]
         value_types = _procedure_value_types(design, members, sources[region_id])
         for node in (node for member in members for node in member.nodes):
+            if is_memory_operation(node):
+                _validate_memory_operation(node, sources[region_id], value_types)
+            elif node.opcode != "call" and any(memory_element_type(_operand_type(value, node, value_types)) is not None for value in node.operands):
+                raise ValueError(f"modular node '{node.id}' cannot compute with a memref; whole arrays may only be accessed or forwarded to calls")
             if node.opcode in {"branch", "loop"}:
                 # Integer conditions use C's zero/nonzero rule. The controller
                 # captures the comparison, never a truncation to the low bit.
@@ -146,6 +154,10 @@ def validate_modular_profile(design: UHIRDesign) -> None:
             for index, (operand, expected_type) in enumerate(
                 zip(node.operands[1:], callee.attributes["param_types"], strict=True), start=1,
             ):
+                if memory_element_type(expected_type) is not None:
+                    caller_parameters = dict(zip(sources[region_id].attributes["params"], sources[region_id].attributes["param_types"], strict=True))
+                    if memory_element_type(caller_parameters.get(operand)) is None:
+                        raise ValueError(f"modular call '{region.id}/{node.id}' argument {index} must forward a whole-array parameter, not a computed selector")
                 actual_type = _operand_type(operand, node, value_types)
                 if actual_type is None and operand in {"true", "false"}:
                     actual_type = "i1"
@@ -154,7 +166,7 @@ def validate_modular_profile(design: UHIRDesign) -> None:
                         f"modular call '{region.id}/{node.id}' argument {index} ('{operand}') has no known scalar type; "
                         "use a typed literal or an explicit cast before the call"
                     )
-                if actual_type != expected_type:
+                if not _argument_types_match(actual_type, expected_type):
                     raise ValueError(
                         f"modular call '{region.id}/{node.id}' argument {index} ('{operand}') has type '{actual_type}', "
                         f"expected '{expected_type}'; insert an explicit cast before the call"
@@ -180,6 +192,38 @@ def validate_modular_profile(design: UHIRDesign) -> None:
     for region_id in children:
         visit(region_id)
     ensure_modular_value_dependencies(design, groups)
+
+
+def _argument_types_match(actual: str, expected: str) -> bool:
+    actual_element, expected_element = memory_element_type(actual), memory_element_type(expected)
+    if expected_element is None:
+        return actual == expected
+    # Unsized formals accept whole arrays of the same element type. A fixed
+    # formal retains its shape contract and cannot silently narrow an object.
+    return actual_element == expected_element and ("," not in expected or actual.replace(" ", "") == expected.replace(" ", ""))
+
+
+def _validate_memory_operation(node: UHIRNode, source: UHIRNode, value_types: dict[str, str]) -> None:
+    expected_operands = 2 if node.opcode == "load" else 3
+    if len(node.operands) != expected_operands:
+        raise ValueError(f"modular memory '{node.id}' requires {expected_operands} operands")
+    parameters = dict(zip(source.attributes["params"], source.attributes["param_types"], strict=True))
+    element = memory_element_type(parameters.get(node.operands[0]))
+    if element is None:
+        raise ValueError(f"modular memory '{node.id}' requires a whole-array memref parameter as its base")
+    memory_byte_count(element)
+    address_type = _operand_type(node.operands[1], node, value_types)
+    if not _scalar_type(address_type) or int(address_type[1:]) > 32:
+        raise ValueError(f"modular memory '{node.id}' requires an integer element index of at most 32 bits; use an explicit checked cast")
+    if node.opcode == "load":
+        if node.result_type != element:
+            raise ValueError(f"modular load '{node.id}' must return its memory element type '{element}'")
+    elif node.result_type is not None or _operand_type(node.operands[2], node, value_types) != element:
+        raise ValueError(f"modular store '{node.id}' requires a value of memory element type '{element}' and no result; use an explicit cast")
+    if node.attributes.get("memory_type") != element:
+        raise ValueError(f"modular memory '{node.id}' has a missing or inconsistent memory_type; rerun allocation")
+    if node.attributes.get("class") != "CTRL" or "bind" in node.attributes:
+        raise ValueError(f"modular memory '{node.id}' is an event, not a primitive memory FU")
 
 
 def _procedure_value_types(design: UHIRDesign, regions: tuple[UHIRRegion, ...], source: UHIRNode) -> dict[str, str]:
@@ -247,6 +291,8 @@ def _schedule_procedure(
                 node.attributes.update(timing=node.opcode, completion=f"completed_{node.id}")
                 node.attributes.pop("handshake", None)
                 node.attributes.pop("ready", None)
+            elif is_memory_operation(node):
+                node.attributes.update(timing="memory", completion=f"resp_fire_{memory_endpoint(node)}", ready=f"req_ready_{memory_endpoint(node)}")
             continue
         for node in nodes:
             delay = node.attributes.get("delay")

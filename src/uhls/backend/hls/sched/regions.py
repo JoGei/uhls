@@ -7,6 +7,7 @@ Only call edges may share a procedure definition; branch arms have one owner.
 from __future__ import annotations
 
 from uhls.backend.hls.alloc import _looks_like_literal_operand
+from uhls.backend.hls.memory import is_memory_operation
 from uhls.backend.hls.uhir.model import UHIREdge, UHIRDesign, UHIRNode, UHIRRegion
 
 
@@ -104,7 +105,7 @@ def ensure_modular_effect_dependencies(
         return effectful[region_id]
 
     def node_has_effects(node: UHIRNode) -> bool:
-        if node.opcode in {"load", "store"}:
+        if is_memory_operation(node):
             return True
         if node.opcode == "call":
             return region_has_effects(node.attributes.get("child"))

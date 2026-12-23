@@ -10,6 +10,9 @@ Repository baseline inspected: `4203a92`.
 Research reviewed: 2026-12-22.
 Revision: incorporates timing-abstract module composition, bottom-up timing
 contracts, future pipelining, and random/addressed I/O without FIFO semantics.
+The next source-visible stream extension is drafted separately in
+xref:uhls_stream_io_spec.adoc[Stream I/O and concurrent regions]; its operations
+and control representation are not yet implemented.
 
 == Purpose and decision status
 
@@ -35,8 +38,9 @@ Hierarchical synthesis is the default: removing function or loop boundaries
 requires an explicit inlining or unrolling transform before synthesis. Bus
 wrappers are optional outer adapters; generated units call each other directly
 through the common invocation interface.
-FIFO/ordered-stream accesses are a later extension. The table separates
-these decisions from implementation recommendations that still need review:
+FIFO/ordered-stream accesses are the next separately specified extension. The
+table separates these decisions from implementation recommendations that still
+need review:
 
 [cols="1,3,3",options="header"]
 |===
@@ -57,7 +61,7 @@ explicit ownership and live-in/live-out interfaces.
 |D3: I/O scope
 |Memory plus exposed random/addressed ports synchronized by handshakes.
 Preserve dependencies and response matching. FIFO/ordered-stream semantics
-remain a later extension.
+are specified in a separate draft and remain unimplemented.
 |Confirmed: "unordered" refers to access selection, not out-of-order responses
 or permission to reorder dependent effects.
 |D4: physical placement
@@ -104,7 +108,8 @@ The remaining review choices include D4-D6, local-array coverage,
 the required extent of effectful pipelining, and the concrete interface
 serialization.
 Pipelining is a required later implementation milestone, with acceptance goals
-defined here; general streaming/dataflow remains a separate future extension.
+defined here. The stream-I/O draft proposes a bounded first profile; general
+streaming/dataflow remains a separate future extension.
 
 == Current implementation scope
 
@@ -797,6 +802,9 @@ The current scope is random/addressed memory and exposed handshaked ports.
 of the next FIFO element. It does not relax alias dependencies or imply
 out-of-order responses. FIFO/ordered-stream access is a future language and
 scheduling extension, separate from internal response/owner storage.
+Its proposed token, concurrent-control, and FIFO lifetime contracts are in
+xref:uhls_stream_io_spec.adoc[the stream-I/O draft]. Those rules do not relax
+the addressed-memory ordering contract below.
 
 Each exposed port MUST describe its payloads and direction, access selection,
 acceptance event, completion/visibility event, effect/ordering domain,
@@ -1653,10 +1661,16 @@ claimed without measurements and an agreed budget.
   export/import, timing-independent replacement, and A1-A22.
 . *Consolidate.* Remove superseded special cases, update the existing specs
   and examples, and document measured tradeoffs.
+. *Specify and implement the first stream profile.* Follow
+  xref:uhls_stream_io_spec.adoc[the stream-I/O draft]: explicit concurrent
+  dispatch/join, multi-port blocking token effects, finite point-to-point FIFOs,
+  communication-model verification with SPIN, and S1-S8.
+  Retain capacity-one calls and the existing addressed-memory ordering rules.
 . *Implement the required pipelined profile.* Add per-invocation context and
   storage, capacity-aware admission, in-order retirement and P1-P5. Reuse the
   same channel and callable interfaces, beginning with pure computations.
-  FIFO/ordered-stream I/O and richer dataflow remain separate future extensions.
+  Richer stream graphs and mixed stream/memory concurrency need separate
+  extensions beyond the first stream profile.
 
 Steps are reviewable implementation increments, not independent feature
 backends. Completion of the scalar slice alone does not satisfy the requested

@@ -1,0 +1,750 @@
+= µhLS stream I/O revision specification
+:toc:
+:toclevels: 2
+:sectnums:
+
+Status: *Draft; agreed direction, first verification prototype implemented.*
+Date: 2026-12-23.
+
+This extends xref:uhls_modular_synth_spec.adoc[modular synthesis] with
+source-visible, ordered stream effects. Stream source syntax, CLI switches, and
+callable-library fields remain proposals. The existing compiler supports
+addressed memory and optional call buffers; stream operations, concurrent
+regions, model extraction, and hardware streaming remain unimplemented. The
+current increment implements a small Python SPIN adapter and explicit prototype
+models to test the verification semantics. *MUST* states a requirement for this
+extension, not a claim that the complete flow is implemented.
+
+== Scope and decisions
+
+The agreed direction is blocking reads/writes, point-to-point streams, finite
+FIFO storage, and explicit concurrent execution of cooperating modules. Modules
+may have multiple named stream inputs and outputs. Point-to-point means exactly
+one producer and one consumer per channel, not one port per module. Replication
+or merging requires explicit module behavior, not an implicit shared endpoint.
+Each callable instance keeps capacity one. Different instances can execute
+concurrently without introducing pipelined invocation.
+The compiler derives each module's joint communication behavior and checks the
+assembled design for deadlock and progress under explicit assumptions.
+SPIN is the selected verifier. The communication model and its generated Promela
+target SPIN directly. Integration uses a small Python adapter with `subprocess`.
+The adapter and explicit Promela fixtures are the first implementation increment;
+deriving those models from source or IR is a subsequent increment.
+
+The following limits are proposed for the first implementation, rather than
+additional confirmed user requirements:
+
+* A finite feed-forward graph within an explicit concurrent region, including
+  multi-input stages. A linear pipeline is an initial test case, not an
+  interface restriction. Feedback and initial-token protocols are deferred.
+* Each stage processes the same nonnegative token count, fixed on region entry.
+  The count uses a supported unsigned scalar type. Each connected reader and
+  writer transfers that many tokens per activation. The actual order across
+  ports comes from module control; different phase orders are not equated by
+  their totals. Start with fixed finite counts and exactly modeled control,
+  then explicitly bounded count ranges. Local scalar computation and calls to
+  terminating stream-free helpers remain available.
+* Streams are internal to that region and empty at entry and normal completion.
+  No tokens persist into the next region activation.
+* Concurrent stages and their transitive callees have no addressed-memory or
+  device effects in this first profile. Such effects remain legal before and
+  after the region under the existing ordering rules.
+
+These limits define a first analysis scope; they do not guarantee that every
+graph or FIFO depth passes. Acyclic connectivity and balanced totals alone do
+not establish progress: two channels between otherwise acyclic stages can still
+deadlock when their operation orders disagree. Data-dependent token rates,
+external stream ports, persistent processes, mixed stream/memory stages, and
+pipelined calls need later profiles. Noncanonical control remains unsupported.
+
+== Three independent contracts
+
+[cols="2,3,3",options="header"]
+|===
+|Interface |Transferred information |Completion
+|Callable request/response
+|Scalar arguments, endpoint identities where needed, and scalar result or void
+completion. Optional call buffers register these bundles.
+|The callee completes its invocation after its required local effects complete.
+|Stream
+|One typed token, without an address or a separate response channel.
+|A write completes on producer-to-FIFO acceptance; a read completes on
+FIFO-to-consumer acceptance. These are different events for the same token.
+|Addressed memory
+|Address, operation, data, byte enables, and response.
+|The existing memory transaction profile, including same-edge completion.
+|===
+
+Call acceptance MUST NOT consume or produce a stream token. Stream payloads
+travel over their own channels, outside `--buffer-calls`. An endpoint binding
+identifies where tokens travel; it is not the stream's contents or a snapshot.
+A stage may return after its final write is accepted while that token is still
+queued. Region completion additionally waits for the consuming stage and empty
+internal FIFOs. A function result is not an implicit end-of-stream marker.
+
+== Explicit concurrent control
+
+An ordinary sequence of effectful calls retains its current meaning. The
+compiler MUST NOT silently reinterpret it as a streaming pipeline:
+
+[source,text]
+----
+producer(count, stream);  // waits for producer completion
+consumer(count, stream);  // may never start if producer fills the FIFO
+----
+
+Introduce an explicit concurrent region with fork/join semantics. The following
+is semantic pseudocode, not accepted µC or µIR grammar:
+
+[source,text]
+----
+region inputs: base_a, base_b, count
+internal streams a, b: u32, depth = 1 each
+concurrent members:
+    call produce_a(base_a, count, writer(a))
+    call produce_b(base_b, count, writer(b))
+    checksum = call combine(count, reader(a), reader(b))
+join all members; require a and b empty
+region results: checksum
+----
+
+For example, `combine` may read and retain one token from `a`, then read one
+from `b`, and accumulate their sum. The two reads need not transfer on the same
+edge. Its control establishes the pairing of tokens and the occupied operand
+slots while either input is stalled.
+
+On entry, capture the immutable scalar inputs and reserve the region's endpoint
+bindings. Each member becomes independently eligible for call issue. A blocked
+request, executing member, or held response MUST NOT prevent another member's
+request from being offered or its result from being captured. Acceptance need
+not happen on the same edge; a member may begin processing before a peer accepts.
+Each member is invoked exactly once, with separate accepted/completed state and
+result storage. The join waits for every member's response to be captured and
+every internal FIFO to be empty before exporting results or advancing control.
+
+Member arguments MUST be available at region entry. A member cannot depend on
+another member's return value to start; data exchanged during execution uses
+the declared stream. Branches may select whether the whole region runs, and a
+canonical enclosing loop may repeat it after the preceding activation joins.
+Inactive regions issue no calls or stream transfers. Nested concurrent regions
+are outside the first profile.
+
+Member calls must resolve to distinct physical stage instances. Reject sharing
+that prevents cooperating stages from being live together; never silently clone
+a shared function. A stream-using helper reachable from two concurrent stages
+is also excluded initially: one invocation could hold that helper while waiting
+for progress requiring the other invocation. Shared stream-free, memory-free
+helpers remain permitted when their transitive service graph has no dependency
+on the stream stages and arbitration is fair. Preserve one physical instance
+for such a helper.
+
+== Types, effects, and scheduling
+
+µIR needs typed, directional endpoint references and explicit blocking
+`stream_read` / `stream_write` operations. These are semantic names in this
+draft; exact source and text serialization are to be defined together with
+parser, formatter, and reference-execution changes. Endpoint references cannot
+be indexed, used in arithmetic, returned as ordinary scalar values, or mistaken
+for memrefs. A read produces one scalar SSA value; a write consumes one value
+of exactly the endpoint's element type. Initially use already supported scalar
+integer types, with no implicit width or signedness conversion.
+
+The read/write operations MUST be effectful, even if a read result is unused.
+Calls with transitive stream effects and the concurrent region itself are also
+effectful in surrounding sequential control. Only the region's explicit member
+dispatch permits overlap; ordinary effect ordering outside it remains intact.
+They cannot be speculated, duplicated, eliminated as pure computation, or moved
+out of their selected control path. Within a stage, retain source-required
+stream operation order and loop-carried dependencies. A blocked operation
+retains its control state and operands; execution advances only on its transfer.
+Read results are captured before dependent computation uses them.
+
+Across stages, the channel's FIFO order is the dependency. Do not add a
+producer-call-completion dependency before consumer launch: that would prevent
+the overlap explicitly requested by the region. The existing global addressed
+memory ordering domain remains unchanged. Reject unsupported memory effects
+inside the region instead of deleting their dependencies to create concurrency.
+
+Endpoint ownership is directional and exclusive for an activation. Forwarding
+an endpoint into a nested call delegates its use until that call completes;
+the parent cannot simultaneously access the same endpoint. Two formals MUST
+NOT alias one reader or one writer capability. A reader and writer of the same
+stream are complementary endpoints, not independent streams. Composition checks
+actual binding identities, including transitive imported services.
+
+For the first profile, a validator establishes equal per-channel counts and the
+joint communication pattern from supported control or a validated imported
+contract. It may recognize literal counts or the same immutable count parameter
+forwarded to every stage. An annotation alone does not override contradictory
+generated control. Unsupported data-dependent rates or unprovable patterns are
+diagnosed, not given an invented bound. Count zero produces no stream transfer.
+
+Local static arithmetic schedules remain valid. Stream waits make invocation
+latency and II unknown unless a stronger composition proof supplies a bound;
+FIFO depth or nominal local latency alone is insufficient. Neither scheduler
+may replace an accepted-transfer condition with a timer.
+
+== FIFO transport and storage
+
+Each direction uses synchronous `valid`, `ready`, and typed `data`, with a
+transfer on a rising edge exactly when `valid && ready` and reset is inactive.
+The producer holds valid and data stable while stalled and MUST NOT wait for
+ready before asserting valid for an available token. A consumer asserts ready
+only when it can capture the token. Neither side advances on valid alone.
+
+The proposed first FIFO has positive, compile-time depth `D`, registered token
+storage, and no empty-FIFO bypass. Let `q` be occupancy before the edge:
+
+[source,text]
+----
+write_ready = active && !reset && (q < D)
+read_valid  = active && !reset && (q > 0)
+push = write_valid && write_ready
+pop  = read_valid && read_ready
+q_next = q + push - pop
+----
+
+Reset takes priority over that update. A token accepted into an empty FIFO
+cannot be read until a later edge. A full FIFO does not accept a replacement
+on the same edge as a pop; it becomes ready on the next cycle. At intermediate
+occupancy, push and pop may happen together. This keeps ready independent of
+downstream ready. Depth one therefore alternates push/pop in the unstalled
+case; it is a correctness baseline, not a one-token-per-cycle throughput claim.
+Optimized fall-through or full-replacement profiles require explicit later
+contracts and tests.
+
+The reader observes the oldest queued token, held stable until pop. Occupancy
+always stays between zero and `D`; no token is dropped, duplicated, or reordered.
+Depth belongs to the composition-owned FIFO, not to the function implementation.
+Changing supported depth must not require rebuilding the stage HDL. The link
+report and saved µglIR must identify each FIFO, depth, element type, endpoints,
+and the registered transport profile. Added buffering never implies a larger
+callable invocation capacity or a proven latency bound. Changing depth requires
+rechecking the composition proof, even when the stage HDL is reused.
+
+== Lifetime, reset, and progress
+
+The containing region owns its FIFOs. They start empty, remain active until the
+join, and cannot be rebound while any member or token is outstanding. Normal
+completion requires empty queues; it MUST NOT discard residual tokens to make
+the next invocation appear correct. Imported count-contract violations must be
+reported by simulation monitors, including residual tokens when all members
+have completed. Hardware must not claim normal region completion in that case.
+Each member MUST deassert its stream `write_valid` and `read_ready` before its
+actual callee request handshake and after local invocation completion, even
+while peers keep the region active. Upstream acceptance into a call buffer is
+not callee acceptance. FIFO-driven `read_valid` and `write_ready` may remain
+asserted independently; a peer may have already queued data.
+
+Reset is coordinated across region control, call routers and optional buffers,
+all active stages/helpers, and the region's FIFOs. Synchronous active-high reset
+clears queued tokens and ownership; transfer signals are suppressed during
+reset. No pre-reset token, request, or completion may replay after release.
+Abort does not roll back effects already accepted outside the region. Resetting
+only one stage or FIFO during an activation is unsupported.
+
+Safety must hold under indefinitely held backpressure. Progress is conditional
+on finite token count, terminating local computation, and stated environmental
+service and arbitration guarantees. An assumed eventual response may apply to
+an independent stream-free helper or the environment. It MUST NOT assume that
+a cooperating streaming member completes or that an internal blocked read or
+write eventually succeeds; those are obligations of the composed analysis.
+Reject cyclic wait dependencies involving held capacity-one resources; ordinary
+contention for a terminating shared helper remains permitted. A simulation
+watchdog detects missing progress for a test; it is not a
+general deadlock proof or a synthesized timeout completion.
+
+== Communication models and proof obligations
+
+The model is a finite transition system per module, composed with finite FIFO
+and ownership state. Rate summaries are useful checks but cannot replace the
+joint behavior of all ports. For example, `write A; write A; write B; write B`
+and `write A; write B; write A; write B` have equal totals and different blocking
+behavior. With depth-one FIFOs, the first producer deadlocks against a consumer
+that waits for `B` before reading `A`. This remains possible with both calls
+active and every individual handshake obeying its protocol. The sources in
+<<stream-related-work>> motivate retaining order, storage and blocking state;
+their assumptions must not be silently substituted for this implementation.
+
+=== Extraction and implementation correspondence
+
+Derive the model from retained control and the controller semantics used by the
+existing synthesis flow. Preserve source/IR locations for diagnostics. A module
+model MUST describe:
+
+* Control locations, loop counters and bounds, branch guards, and correlations
+  between choices, including token values that affect subsequent communication.
+* Accepted reads and writes on named ports, internal progress, call acceptance
+  and retirement, and invocation completion. Preserve independent operations
+  that the implementation permits to overlap.
+* Captured input slots, held output values, pending requests/responses, and
+  ownership of delegated endpoints or shared helpers.
+* Initial, active, completed, and reset states; scalar parameter bindings and
+  the finite input domain covered by the model.
+
+Pure datapath values may be omitted only when they cannot affect communication
+guards, counts, or ownership. Collapsing local computation requires a justified
+termination/progress argument and preservation of its relevant effects. Never
+replace a committed input choice by whichever port happens to be ready.
+Adding possible transitions can invent an escape from a concrete deadlock;
+trace overapproximation alone is insufficient. A reduction MUST preserve the
+blocking and progress properties being checked, or the result is unknown.
+
+Models and generated controllers must share semantic definitions, but sharing
+code alone does not prove correspondence. Validate their accepted-transfer and
+control behavior, and identify the remaining trusted extraction/lowering steps.
+A proof of a model MUST NOT be reported as an unconditional RTL proof without
+an established correspondence argument. Imported models have the same obligation.
+
+=== Composition and synchronous semantics
+
+Compose module state with each FIFO's actual capacity and transfer profile,
+internal operand storage, call routers and optional buffers, arbitration and
+owner state, and region dispatch/join. A per-module model is reusable; a
+deadlock-freedom result is specific to the connected composition.
+
+The proposed first reference encoding uses synchronous state transitions:
+evaluate guards and transfers from the state before an edge, then commit all
+enabled module/FIFO/router updates together. A newly pushed token cannot be
+consumed on that edge in the registered FIFO profile, and popping a full FIFO
+does not enable a simultaneous replacement. Do not silently substitute the
+semantics of an interleaved software queue. Internal encoding steps must not be
+observable as hardware states or introduce new fairness choices.
+
+This reference encoding does not require publishing fixed latency in the call
+ABI. A later transfer-level reduction may omit clock steps when its blocking
+and liveness correspondence has been justified.
+
+=== Future pipelined token execution (unimplemented)
+
+A future profile may pipeline token processing within one active invocation.
+Several logical token iterations can then occupy different internal stages
+while the callable still accepts only one invocation at a time. This does not
+authorize overlapping callable invocations. Supporting those later requires
+separate invocation contexts, argument and result ownership, endpoint bindings,
+and reset/completion rules for every outstanding invocation.
+
+The communication model must expose each pipeline stage's occupancy and valid
+state, captured operands, held outputs, and storage reservations. It must track
+which storage owns each accepted token until that token advances or its output
+transfer completes. A stalled output remains valid and stable; its occupied
+storage or reservation cannot be reused by an upstream acceptance. Hidden
+storage and reservations affect blocking, so aggregate token counts or a single
+module busy bit cannot replace this state.
+
+For multiple inputs, record partial collections and their pairing across logical
+iterations. An input may be accepted before its peers only if a designated slot
+can retain it without overwrite. Its partners must belong to the same logical
+iteration according to the module's joint access contract. The model must not
+pair a retained operand with whichever later token is convenient, nor duplicate
+an accepted operand while waiting for another port. Slot and pairing state may
+be represented by bounded indices or equivalent control state; explicit tags
+are needed only when required by the implementation's ordering semantics.
+
+Input `ready` expresses safe admission into available or explicitly reserved
+storage, separately from computation or output completion. A stage need not
+finish processing a token before accepting another into a different permitted
+slot. Stallable stages retain their contents and propagate backpressure when
+the next stage cannot accept them. Nonstallable work must reserve enough
+eventual output storage before admission: computation cannot be stopped later
+to compensate for a full output. Its reservation becomes occupied output
+storage on completion and is released only when the output retires.
+Conversely, nominal initiation interval does not establish that a slot or
+reservation exists. Token initiation interval, token latency, storage capacity,
+and callable invocation capacity are separate properties. Any latency or II bound
+must state its backpressure and service assumptions; no nominal timing value
+overrides the storage and accepted-transfer rules.
+
+For a one-input/one-output pipeline, an additional conservation check is
+`outstanding_next = outstanding + accepted - retired`, with acceptance and
+retirement measured at the declared pipeline boundaries. The outstanding count
+must remain within capacity. This total alone cannot establish safe storage
+allocation, token identity, ordering, or multi-input pairing.
+
+Use the same synchronous reference semantics: compute offers and permitted
+transfers from pre-edge state, then commit all stage, FIFO, and ownership
+updates on that edge. Concurrent transfers between distinct stages are allowed
+when their contracts permit them. A stage's declared elastic contract may allow
+retirement and replacement on the same edge, deriving both transfers from
+pre-edge occupancy and downstream readiness. It must not derive an additional
+transfer by observing an already committed occupancy update or a newly produced
+token during that commit. This stage behavior does not change the first
+composition-owned FIFO profile: no empty bypass and no replacement into a full
+FIFO on the edge of its pop. Any different storage profile requires an explicit
+contract, model, and tests.
+
+Invocation completion must account for every admitted token iteration and all
+remaining occupied stages, held outputs, reservations, and outstanding local
+effects. Accepted writes may still leave tokens in composition-owned FIFOs,
+which the region join drains under the existing completion rule. Proofs and
+reset checks must include this additional state before pipelined token execution
+can be advertised; the first adapter and model fixtures do not implement it.
+
+=== Properties, assumptions, and results
+
+Check storage/ownership invariants, endpoint lifetime, and per-port transfer
+counts as safety properties. Normal completion requires all member results and
+empty FIFOs, with the declared number of transfers. Equal producer/consumer
+traces of the wrong length do not satisfy the count contract.
+
+Check absence of nonterminal communication deadlock and eventual completion of
+each admitted member and region. A clocked model always has another clock step;
+the checker's native absence-of-transitions test alone can therefore miss a
+deadlock. Completion properties must also detect an unfinished subset that
+starves or loops while unrelated parts continue. One temporarily stalled edge
+is not a deadlock, nor is a configurable number of idle cycles a proof criterion.
+
+The first completion proof starts from a reachable region entry and covers an
+activation without reset. Reset safety and clean restart are separate checks.
+Fairness assumptions must identify their service, enable condition, and scope.
+Model generated arbitration explicitly; do not assume fairness to conceal an
+implementation that can starve a requester. Check that assumptions admit region
+entry and legal executions so that inconsistent assumptions cannot yield a
+vacuous success.
+
+Report each property as proved within its declared scope, a validated
+counterexample, or unknown. Tool failures are errors, never proofs. An abstract
+counterexample must be checked against the supported concrete behavior or
+refined; an unvalidated trace is only a potential failure. Record module/model
+identities, composition and depths, input ranges, assumptions, properties,
+abstraction/correspondence obligations, tool version and options, and completion
+of the verification run. Changing a relevant artifact or configuration
+invalidates the prior result.
+
+The proposed first flow requires the mandatory properties to pass for the
+declared scope before final stream RTL emission. Counterexamples, unknown
+results, and verifier errors stop that flow while retaining models and
+diagnostics. An unavailable checker must not silently disable verification.
+
+Finite FIFO depth is not a bound on execution length. A complete finite-state
+check can cover arbitrarily long executions of that finite model. Checking only
+the first `k` transitions, testing selected counts, or exhausting memory/time
+does not establish the unrestricted property. A count-range restriction must
+be an explicit enforced entry precondition or a condition on the reported
+result; it cannot silently restrict the public callable contract.
+
+== SPIN verification and Python integration
+
+Use *SPIN* with generated Promela to check the extracted communication behavior.
+The model representation and generation may use SPIN-specific facilities. Use
+exhaustive finite-state checking for small models, safety assertions and LTL
+completion properties, and retain counterexample paths mapped to modules,
+blocked operations, owners and FIFO occupancies. SPIN supplies these checking
+facilities and is available under the BSD 3-Clause license; see
+<<stream-ref-spin>>.
+
+A small Python adapter orchestrates the installed SPIN executable and a C
+compiler using `subprocess`:
+
+. Write the Promela model and properties into the build directory.
+. Invoke SPIN to generate the C verifier.
+. Compile and execute the verifier with the selected checks and resource limits.
+. Collect proof results, diagnostics, and counterexample trails, retaining the
+  model, commands, tool versions and logs needed to reproduce the run.
+
+The first prototype is implemented in
+`src/uhls/backend/hls/verify/spin.py`, with adapter checks in
+`test/backend/test_spin.py` and explicitly authored Promela fixtures under
+`test/backend/fixtures/streams/`. These fixtures exercise small communication
+models independently of the compiler. They are not extracted from source or IR,
+and a successful fixture check is not a proof of synthesized streaming RTL.
+
+The Python entry point accepts a self-contained Promela string, a parent output
+directory, and an optional named LTL claim. Run safety and completion separately:
+
+[source,python]
+----
+from pathlib import Path
+from uhls.backend.hls.verify import verify_spin
+
+model = Path("test/backend/fixtures/streams/join.pml").read_text()
+for claim in (None, "completion"):
+    result = verify_spin(model, output_dir=Path("stream_verify_build/checks"),
+                         claim=claim, spin="spin", cc="cc")
+    print(result.status, result.reason, result.directory)
+----
+
+`claim=None` checks assertions and invalid end states without a never claim;
+the named claim enables acceptance-cycle checking. Both runs must pass: a
+completion check alone does not establish safety outside its claim's scope.
+The initial adapter accepts SPIN 6.x starting at 6.5.2 and a GCC/Clang-compatible
+C compiler. It does not install either dependency. `timeout` bounds each tool
+subprocess; `max_depth` and `memory_mb` bound verifier resources. The defaults
+are 30 seconds per command, 100000 search steps of depth, and 256 MiB.
+
+Each run gets a fresh subdirectory containing `model.pml`, generated verifier
+sources and executable when available, per-command stdout/stderr logs, and
+`report.json` with the model identity, property, limits, versions, commands,
+status and reason. A detected violation retains its trail and textual replay.
+The result statuses are `proved`, `counterexample`, `unknown`, and `error`.
+`proved` applies only to the supplied finite model and selected property.
+`counterexample` requires a successfully replayed model-level witness;
+mapping it to source or validating it against RTL is subsequent work.
+
+Run the prototype tests with:
+
+[source,sh]
+----
+PYTHONPATH=src .venv/bin/python -m unittest -v test.backend.test_spin
+----
+
+The real-verifier tests require SPIN and `cc` on `PATH`; `UHLS_SPIN` and
+`UHLS_CC` may select explicit executable paths for these tests. The adapter
+itself takes executable names/paths as arguments. Missing tools skip the real
+tool tests, while adapter failure-classification tests still run. Test reports
+must state those skips; they do not establish that the models pass.
+
+SPIN and the C compiler are external tool dependencies. The adapter checks their
+availability and supported versions, uses argument lists without a shell, and
+keeps generated files in a separate directory for each verification run. Missing
+tools, generation/compilation failures, timeouts and incomplete searches must
+remain distinguishable from a completed proof. A successful process exit alone
+is insufficient: inspect completion and coverage diagnostics for each required
+property. The prototype establishes this tool boundary first; automatic model
+extraction, source mappings, and enforcement before stream RTL emission remain
+subsequent integration work.
+
+The synchronous reference encoding must preserve every permitted nondeterministic
+choice and make the state commit indivisible. Promela `d_step` resolves
+nondeterminism deterministically, so it may only contain deterministic,
+nonblocking updates; choices must be preserved outside it. Native buffered
+channel operations are not automatically an implementation of this FIFO profile.
+See <<stream-ref-spin-step>>. This encoding sacrifices some interleaving-based
+reduction opportunities, so begin with small control domains and measure state
+growth before extending the accepted profile.
+
+Only completed exact searches may produce a proof result in this flow. SPIN
+bitstate/hash-compact searches and truncated runs are useful bug searches, not
+sufficient for a proof claim. The first implementation must test these result
+classifications, including missing tools and failed runs. State-space limits
+produce an unknown result under the declared scope, not a silent fallback to
+another verifier or an unsupported correctness claim.
+
+=== Later extension: counterexample-derived RTL stimuli
+
+Automatic translation of SPIN counterexamples into RTL testbench stimuli is
+deferred. It is not required for the first stream profile or S1-S8. Retaining
+the original model, error trail, and textual SPIN replay remains part of the
+implemented adapter; generating an executable RTL replay is a separate later
+extension after model extraction and streaming RTL are available.
+
+That extension should map the trail's committed hardware edges, concrete token
+values, and environment choices to protocol-compliant stimuli. Drive only
+environment-owned signals and compare expected transfers and relevant RTL state.
+Report the first divergence rather than withdrawing an unaccepted token or
+forcing an internal implementation choice to match the model. Abstract choices
+need consistent concrete values and a justified model-to-RTL mapping before
+the trace can be treated as an implementation counterexample.
+
+For conditional progress properties, the failure trace must satisfy the stated
+environment assumptions while violating the module guarantee. Safety violations
+can have finite witnesses; a liveness witness includes a prefix and repeating
+cycle. A finite RTL replay or timeout alone does not establish permanent
+noncompletion. The replay is targeted regression and correspondence evidence,
+with any stronger conclusion requiring a separate justification.
+
+== Imported units and artifact compatibility
+
+Extend the versioned callable contract explicitly. A stream-capable artifact
+must not be encoded as callable-v1 with extra unrecognized fields or fake memory
+endpoints. Existing v1 stream-free packages remain usable as helpers. New
+stream contracts require a new version/profile, with a precise schema and
+diagnostics implemented before export/import is advertised.
+The new artifact version does not require changing the existing capacity-one
+call request/response transport. A unit with transitive stream effects or
+endpoint-forwarding services also needs the extended contract, even if it
+performs no direct stream operation. The first export profile remains generated
+units whose supported control and rate summaries the compiler validates.
+
+The contract must describe typed reader/writer parameters, their physical signal
+mapping, transfer/stability/reset rules, stream effects, directional ownership,
+the supported count/rate pattern and its scalar parameter mapping, the joint
+communication model and assumptions, and endpoint forwarding through external
+services. Preserve the mapping of count/control arguments through nested calls,
+including parent parameters and literals; endpoint mapping alone cannot prove
+matching counts. Keep call capacity, result ownership, and timing metadata
+separate. Identity checks and saved-artifact validation must include stream
+semantics and the model's implementation association; matching port names is
+insufficient. An unvalidated imported model yields a conditional analysis,
+not an unconditional proof about its HDL.
+
+The linker owns and connects FIFOs outside imported stage HDL. A package that
+privately instantiates stream storage must declare that storage and its lifetime;
+such packages are outside the first profile. Diagnose missing endpoints,
+duplicate producers/consumers, type or profile mismatches, unsupported aliasing,
+count mismatches, unsafe sharing, and unresolved services before RTL emission.
+Do not silently remove stream fields when saving or loading any intermediate IR.
+
+== Acceptance criteria
+
+Use a side-effect-aware reference executor that can suspend and resume concurrent
+members. Sequentially interpreting the example's calls is not a valid reference.
+Compare accepted write/read token traces, per-member results, and completion
+counts independently of elapsed cycles. FIFO monitors must check conservation
+and payload stability at both interfaces. Within each reset epoch, the read
+trace is a prefix of the write trace and their length difference is occupancy.
+At a normally completed join the traces are equal; reset explicitly discards
+the queued suffix and starts a new epoch.
+
+[cols="1,3,5",options="header"]
+|===
+|Gate |Scenario |Required result
+|S1 |Explicit concurrency
+|Depth-one FIFO, token count greater than depth. Both member calls are accepted
+before the producer returns; the region completes with the expected checksum.
+Extend the case to three stages to cover intermediate read/compute/write order.
+Also run two independent producers into a two-input consumer, with skewed
+arrival times and a retained first operand. All channels remain point-to-point.
+|S2 |Transport and conservation
+|Depths one, two, and a non-power-of-two depth; empty/full holds, simultaneous
+push/pop where legal, wraparound, wide/signed payloads, and poisoned source data
+after acceptance. Read trace equals write trace and occupancy stays bounded.
+|S3 |Stalls and scheduling
+|Independent finite request, token, helper, and result stalls, including holds
+of at least 32 cycles, under ASAP/ALAP and binary/one-hot control. Every admitted
+member completes exactly once; a held member response does not stall its peers.
+Use reproducible reported seeds and include an unstalled run.
+|S4 |Lifetime and reset
+|Zero tokens, repeated activations with different counts/data, an enclosing
+canonical loop, a branch that skips the region, and reset during dispatch,
+empty-read wait, full-write wait,
+queued data, and held completion. Empty clean restart and no replay.
+Detect member-driven `write_valid` or `read_ready` before callee call acceptance
+or after local completion, without rejecting legal FIFO-driven readiness/data.
+|S5 |Imported stages and reusable helpers
+|Build producer and consumer independently; synthesize a bodyless parent.
+Compare whole-source/imported and direct/buffered-call traces, vary FIFO depth,
+and substitute compatible helper latency without rebuilding stage HDL. If both
+stages call one pure helper, preserve one instance and demonstrate progress.
+|S6 |Diagnostics and reference execution
+|Preserve ordinary call sequencing. Reject incompatible endpoint bindings,
+unequal/unprovable rates, unsupported memory effects, stream-dependent
+sharing, cyclic/unsupported graphs, and stale/unsupported artifact profiles.
+Round-trip all new semantic information and execute the same example in the
+reference model. Inject token/count faults to demonstrate monitor sensitivity.
+Include both sides transferring `N-1` or `N+1` tokens: empty queues and balanced
+traces must not hide a violation of the declared count.
+|S7 |Communication proofs and counterexamples
+|Prove a finite two-producer join for declared counts and depths. Detect the
+balanced burst/order deadlock described above, reporting source operations and
+occupancies; recheck after changing depth or access order. Exercise correlated
+guards, zero count, held operands, shared helpers, and permanently blocked
+subsets. Distinguish exact proof, validated counterexample, bounded search,
+unknown and tool error. A truncated or approximate search must never pass as a
+proof. State environment/fairness assumptions and test their satisfiability.
+Exercise adapter handling of missing tools, verifier generation and compilation
+failures, timeouts, and incomplete searches despite successful process exit.
+|S8 |Model and implementation correspondence
+|Compare generated model and reference/RTL transfers at committed boundaries,
+including simultaneous FIFO operations and all full/empty cases. Inject a
+controller or model mismatch and a stale imported model. Record the scope of
+formal correspondence checks separately from simulation evidence; neither
+passing traces nor a model-only proof establishes unrestricted RTL correctness.
+|===
+
+== Review and implementation order
+
+. Review this semantic profile and the SPIN encoding, including multi-port
+  behavior, finite proof scope, synchronous model semantics, stream lifetime,
+  and exclusion of memory effects from the first parallel region.
+. Implement the first Python subprocess adapter and explicit Promela models
+  for a relay, a two-input join, and the burst/order deadlock. This increment is
+  implemented as the verification prototype above. Its tests cover tool
+  failures, incomplete searches, proof classifications, and reproducible
+  counterexample trails before connecting the compiler.
+. Define source spelling and µIR serialization together; revise the existing
+  parser, formatter, validators, and reference executor. Carry effects and
+  ownership through µhIR instead of introducing a second synthesis path.
+. Derive the communication models from supported control and retain source
+  mappings. Check the extracted behavior against the explicit prototype
+  fixtures and establish its correspondence with controller semantics.
+. Lower independent member dispatch/join and blocking stream operations through
+  the existing scheduling, binding, and controller passes. Add FIFO composition
+  and structural round trips, then the whole-source multi-input example. Check
+  that controller lowering preserves the communication model.
+. Version callable metadata and link independently exported stages using the
+  same representation. Complete S1-S8 before claiming the stream profile works.
+
+This draft does not choose a C pragma, builtin spelling, serialized contract
+version number, or CLI option prematurely. Those are the remaining representation
+decisions for the next implementation increment. The existing source/IR specs
+must be revised alongside that implementation, with executable examples replacing
+the semantic pseudocode here.
+
+[[stream-related-work]]
+== Related work and rationale
+
+These sources justify requirements and identify limits of possible analysis
+routes. They do not establish correctness of µhLS or supply a proof for an
+arbitrary imported module.
+
+[[stream-ref-fifo-order]]
+=== Access order and finite storage
+
+AMD/Xilinx,
+https://xilinx.github.io/Vitis-Tutorials/2022-1/build/html/docs/Hardware_Acceleration/Feature_Tutorials/03-dataflow_debug_and_optimization/fifo_sizing_and_deadlocks.html[FIFO Sizing for Performance and avoiding Deadlocks],
+Vitis Tutorials 2022.1, section "Deadlock Detection and Analysis", compares
+alternating and burst writes with the same channel topology. Their different
+buffer requirements demonstrate why connectivity and aggregate token counts
+do not determine progress. For µhLS, record cross-port operation order and
+capacities, including captured operands. The tutorial's numerical sizing
+examples depend on its execution model and are not universal µhLS depth rules.
+
+[[stream-ref-sdf]]
+=== Fixed rates and admissible schedules
+
+Edward A. Lee and David G. Messerschmitt,
+https://ptolemy.berkeley.edu/publications/papers/87/staticscheduling/staticscheduling.pdf[Static Scheduling of Synchronous Data Flow Programs for Digital Signal Processing],
+IEEE Transactions on Computers, 1987, develops fixed-rate actor scheduling.
+Its consistent graphs without admissible schedules (Figure 7) distinguish rate
+balance from schedulability. Using fixed-rate summaries in the Promela model
+requires establishing their firing, storage, and initial-token assumptions for
+the generated controllers. A whole module that captures inputs at different times
+cannot simply be replaced by one atomic firing. The
+https://ptolemy.berkeley.edu/publications/papers/99/HMAD/html/sdf.html[Ptolemy SDF specification]
+states the atomic firing model explicitly.
+
+[[stream-ref-csdf]]
+=== Joint communication phases
+
+Kristof Denolf, Marco Bekooij, Johan Cockx, Diederik Verkest and Henk Corporaal,
+https://pure.tue.nl/ws/portalfiles/portal/2491032/Metis215065.pdf[Exploiting the Expressiveness of Cyclo-Static Dataflow to Model Multimedia Implementations],
+EURASIP Journal on Advances in Signal Processing, 2007, Article 84078, sections
+2.1 and 2.3, describes cyclic production/consumption patterns whose ports share
+an actor firing index. Inputs are consumed atomically at firing start and
+outputs produced atomically at completion. For µhLS, this motivates joint
+phases rather than independent port totals. Sequential reads and retained
+operands require finer modeled states; a CSDF summary is valid only when it
+preserves those implementation dependencies. These phase semantics inform the
+generated Promela model without replacing the joint module behavior.
+
+[[stream-ref-blocking]]
+=== Abstraction must preserve blocking
+
+Sagar Chaki, Edmund Clarke, Joël Ouaknine, Natasha Sharygina and Nishant Sinha,
+https://people.mpi-sws.org/~joel/publications/seltlplusdeadlock05.pdf[Concurrent Software Verification with States, Events, and Deadlocks],
+2005, sections 7-9, analyzes communicating transition systems and abstraction.
+An abstraction that adds enabled transitions can remove a concrete deadlock;
+preserving possible event traces alone is insufficient. The paper retains
+refusal information, describing actions a component cannot perform, and refines
+potential counterexamples. For µhLS this motivates the explicit blocking and
+correspondence obligations above. Its software communication semantics are not
+automatically the semantics of synchronous FIFO hardware.
+
+=== Checker and encoding references
+
+[[stream-ref-spin]]
+* *SPIN:* the
+  https://spinroot.com/spin/Man/4_SpinVerification.html[verification roadmap]
+  distinguishes safety, liveness and exhaustive versus approximate exploration;
+  the https://spinroot.com/spin/Man/Pan.html[verifier options]
+  document fairness, search limits and counterexample output. The
+  https://raw.githubusercontent.com/nimble-code/Spin/master/LICENSE[project license]
+  permits redistribution and modification under BSD 3-Clause terms. Pin and
+  record a reviewed tool version when the adapter is implemented.
+
+[[stream-ref-spin-step]]
+* *Promela encoding:* the
+  https://spinroot.com/spin/Man/d_step.html[`d_step` reference]
+  specifies deterministic, indivisible, nonblocking execution. This is why
+  permitted alternatives must not be hidden inside a deterministic commit.

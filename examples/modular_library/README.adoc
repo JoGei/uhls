@@ -108,5 +108,42 @@ or `` `include`` directives are rejected by the current exporter.
 imports, explicit source override, one shared instance in a diamond, and the same
 reference vectors as whole-source synthesis. Its memory test additionally applies
 same-cycle responses, randomized request/response stalls, repeated invocations,
-and reset during pending transactions. The CLI test moves each stage to a
+and reset during pending transactions, including stores held before acceptance
+and stores awaiting their completion response. The CLI test moves each stage to a
 different output directory to check component-library path preservation.
+
+The separate scalar imported-graph stress gate is run from the repository root:
+
+[source,bash]
+----
+PYTHONPATH=src .venv/bin/python -m unittest -v test.backend.test_callable_stress
+----
+
+This gate uses independently packaged `left` and `right` callers with retained
+loops issuing three and four helper calls, plus two direct top-level helper
+calls. All callers share one imported helper. It monitors six call-site
+boundaries and three callee intake boundaries, with independent request and
+response stall gates. A gate masks valid and ready together and stays open
+until the transfer or reset, preserving a presented transaction. Monitors on
+both sides check transfer agreement, stable valid/payload, exactly-once
+completion, capacity-one admission, retained response ownership, and progress
+after finite stalls, alongside result checks, reset, and repeated invocations.
+
+The imported packages themselves are built using all four combinations of
+binary/one-hot encoding and ASAP/ALAP scheduling, with ALAP slack two. The same
+caller HDL is linked against native, fixed-long, and data-dependent-latency
+helper implementations obeying the same registered-response contract. A zero
+injected stall does not allow a callable response on its request-acceptance edge.
+
+The default run uses 100 reproducible seeds, independent 0..31-cycle injected
+delays, and directed holds. To replay a seed reported by a failure:
+
+[source,bash]
+----
+UHLS_STRESS_SEED=42 UHLS_STRESS_SEEDS=1 PYTHONPATH=src .venv/bin/python -m unittest -v test.backend.test_callable_stress
+----
+
+This is the scoped A22 scalar callable acceptance gate in
+`doc/uhls_modular_synth_spec.adoc`. It does not cover source-visible FIFO or
+ordered-stream accesses, channel buffering, or pipelined invocation; those
+retain separate contracts and acceptance criteria.

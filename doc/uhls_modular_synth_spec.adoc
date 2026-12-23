@@ -1462,6 +1462,18 @@ for recorded completion.
 |Inserting request/response holding buffers preserves transaction traces and
 correlation. Reject unsupported unstable-payload profiles, hidden live sideband
 dependencies, and invalid signal omissions; require a validated adapter.
+|A22 |Opaque imported graph under internal handshake stress
+|Independently packaged loop-containing parents repeatedly contend with direct
+top-level calls for one imported helper. Monitor six call-site boundaries and
+three callee intake boundaries, on both sides of independent request/response
+stall gates. Verify stable valid/payload, matching transfers, exactly-once
+completion, retained owner, capacity-one admission, correct results, and
+eventual progress after stalls release. Exercise reset and repeated invocations.
+Build the imported packages themselves with all four binary/one-hot and
+ASAP/ALAP combinations; use ALAP slack two. Substitute native, fixed-long, and
+data-dependent-latency registered helper implementations under the same contract
+without changing caller HDL. This gate covers scalar callable composition;
+it does not establish FIFO/ordered-stream semantics or pipelined invocation.
 |===
 
 The timing-aware scheduling revision additionally requires:
@@ -1491,7 +1503,7 @@ rescheduling/event-driven lowering, or a specific diagnostic. No silent reuse
 of invalid static control. A17 continues to apply to default generic callers.
 |===
 
-The pipelined profile is complete only after A1-A21 are adapted to its declared
+The pipelined profile is complete only after A1-A22 are adapted to its declared
 capacity (A7's capacity-one admission restriction remains specific to that
 profile) and the following additional tests pass:
 
@@ -1536,6 +1548,20 @@ acceptance edge. Run a canonical nested-loop load/compute/store example with
 shared helpers, aliased arguments, repeated invocations, and reset, combining
 immediate responses with independently randomized request/response stalls.
 
+For A22, each unbuffered stall gate masks valid and ready together and remains
+open from presentation of a transaction until its transfer or reset. Monitor
+both sides so the gate cannot lose or manufacture an accepted transfer. Apply
+the seed and directed-hold coverage above to the imported graph's internal
+boundaries, including repeated calls from retained loops. Check progress under
+finite admission, service, and consumption delays; a request hidden behind a
+closed gate is not yet eligible for arbitration. Zero injected delay does not
+permit a callable response on its request-acceptance edge: callable-v1 responses
+remain registered. The targeted regression command is
+`PYTHONPATH=src .venv/bin/python -m unittest -v test.backend.test_callable_stress`.
+It defaults to 100 seeds; replay a reported seed with
+`UHLS_STRESS_SEED=<seed> UHLS_STRESS_SEEDS=1` before the command. These scoped
+checks do not replace the memory/effect, buffering, or pipelined-profile gates.
+
 Structural checks count generated definitions/instances after elaboration and
 inspect loop/control topology. Functional tests alone cannot detect accidental
 hardware duplication. Existing tests that require cloned callees or unrolled
@@ -1570,7 +1596,7 @@ claimed without measurements and an agreed budget.
   this does not require pipelined invocation.
 . *Complete memory and integration.* Array routing/aliasing, transactional
   adapters and exposed ports, wrapper ownership/reset behavior, generated-unit
-  export/import, timing-independent replacement, and A1-A21.
+  export/import, timing-independent replacement, and A1-A22.
 . *Consolidate.* Remove superseded special cases, update the existing specs
   and examples, and document measured tradeoffs.
 . *Implement the required pipelined profile.* Add per-invocation context and

@@ -348,6 +348,27 @@ int main(int argc, char **argv) {
         for (auto &port : b.memory) { pending += port.requests - port.responses; b.check(port.responses == 0, "32-cycle response hold retired a response"); }
         b.check(pending == 1, "directed response hold lost its pending request");
         b.hold_reads = b.hold_writes = false; b.finish(32);
+        b.prepare(6, 2, 10001); b.accept(6);
+        b.wait_for([&]() {
+            for (auto &port : b.memory) if (*port.req_valid && *port.write) return true;
+            return false;
+        }, "unaccepted-store reset fixture never offered a store");
+        b.hold_requests = true;
+        const unsigned effects_before_store = b.next_effect;
+        std::vector<std::array<int32_t, 8>> before_store;
+        for (auto &port : b.memory) before_store.push_back(port.words);
+        for (int i = 0; i < 32; ++i) b.tick();
+        bool store_stalled = false;
+        for (auto &port : b.memory)
+            store_stalled |= *port.req_valid && *port.write && !*port.req_ready;
+        b.check(store_stalled, "unaccepted-store reset fixture lost its stalled store");
+        b.check(b.next_effect == effects_before_store, "unaccepted store committed a memory effect");
+        for (unsigned index = 0; index < b.memory.size(); ++index)
+            b.check(b.memory[index].words == before_store[index], "unaccepted store changed memory before reset");
+        b.reset();
+        for (unsigned index = 0; index < b.memory.size(); ++index)
+            b.check(b.memory[index].words == before_store[index], "reset committed or replayed an unaccepted store");
+        b.idle(17); b.run(-4, 2, 10002);
         for (bool write : {false, true}) {
             b.prepare(3, 2, 19); b.hold_writes = write; b.hold_reads = !write; b.accept(3);
             b.wait_for([&]() {

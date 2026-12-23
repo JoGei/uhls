@@ -75,6 +75,27 @@ value `0`. The RTL run requires Verilator and a C++ compiler. `main` remains a
 software testbench; only its calls to `modular_library` execute the linked RTL.
 The CLI prints the return value rather than using it as its process exit status.
 
+To add registered request and response storage at every non-root callable,
+reuse the same FSM and packages with `--buffer-calls`:
+
+[source,bash]
+----
+./uhls glue modular_library_build/top.fsm.uhir --buffer-calls --link-report modular_library_build/buffered-link.json -o modular_library_build/buffered.uglir
+./uhls rtl modular_library_build/buffered.uglir --hdl verilog -o modular_library_build/buffered.v
+./uhls glue modular_library_build/top.fsm.uhir --buffer-calls --wrap=slave --protocol=obi -o modular_library_build/buffered-obi.uglir
+./uhls run modular_library_build/reference.uir --function main --backend=verilator --uglir modular_library_build/buffered-obi.uglir
+----
+
+The same six results and array checks must pass. Each shared callee gains one
+composition-owned buffer, with one registered stage in each direction. The
+buffer reserves the complete invocation until its upstream response retires,
+so capacity stays one even after the callee becomes idle. There is no bypass or
+same-edge replacement acceptance. The imported HDL and source function
+definitions are unchanged; the extra latency belongs to the composition.
+Top-level ports and addressed-memory channels are unchanged, including support
+for immediate memory responses. This option applies when composing modular FSM
+input and does not add source-visible FIFOs or pipelined invocation.
+
 `link.json` identifies the selected implementation, component, HDL module,
 physical instance, and retained region provenance for every function. It should
 list `modular_library` as source and `left`, `right`, and `helper` as imported.
@@ -84,6 +105,11 @@ merge; incompatible definitions under the same component key are rejected.
 Region provenance currently records region identifiers, not the full original
 control tree. Saved µglIR pins the chosen component and its contract identity;
 imported packages require the generated synchronous active-high reset profile.
+With `--buffer-calls`, each buffered unit also has a `call_buffer` entry naming
+its module and instance, capacity one, and registered request/response channels.
+`buffered-link.json` records `composed_timing.kind=unknown` with reason
+`registered_call_buffers`. The input FSM's unbuffered composition bounds do not
+describe the buffered link's performance.
 
 Each exported `.uhlslib` travels with its adjacent `<name>_assets/` directory.
 It contains relative paths to the local function RTL and copied primitive or
@@ -132,7 +158,9 @@ after finite stalls, alongside result checks, reset, and repeated invocations.
 The imported packages themselves are built using all four combinations of
 binary/one-hot encoding and ASAP/ALAP scheduling, with ALAP slack two. The same
 caller HDL is linked against native, fixed-long, and data-dependent-latency
-helper implementations obeying the same registered-response contract. A zero
+helper implementations obeying the same registered-response contract, in both
+direct and buffered compositions. Completed invocation traces must agree across
+these variants; monitors account for transactions held in the buffers. A zero
 injected stall does not allow a callable response on its request-acceptance edge.
 
 The default run uses 100 reproducible seeds, independent 0..31-cycle injected
@@ -145,5 +173,13 @@ UHLS_STRESS_SEED=42 UHLS_STRESS_SEEDS=1 PYTHONPATH=src .venv/bin/python -m unitt
 
 This is the scoped A22 scalar callable acceptance gate in
 `doc/uhls_modular_synth_spec.adoc`. It does not cover source-visible FIFO or
-ordered-stream accesses, channel buffering, or pipelined invocation; those
+ordered-stream accesses or pipelined invocation; those
 retain separate contracts and acceptance criteria.
+
+Focused A21 buffer coverage is available with
+`PYTHONPATH=src .venv/bin/python -m unittest -v test.backend.test_callable_buffers`.
+It checks signed and wide payloads, multiple arguments and memory selectors,
+void completion, stable held transactions, capacity while a response is blocked,
+and reset during each occupied stage. The imported-memory test in
+`test_callable_linking` additionally compares buffered and direct executions
+under memory stalls and reset without replaying stores.

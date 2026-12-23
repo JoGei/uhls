@@ -5,13 +5,14 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
+import json
 import os
 import shutil
 import subprocess
 import tempfile
 import unittest
 
-from uhls.backend.hls import lower_alloc_to_sched, lower_bind_to_fsm, lower_sched_to_bind
+from uhls.backend.hls import lower_alloc_to_sched, lower_bind_to_fsm, lower_fsm_to_uglir, lower_sched_to_bind
 from uhls.backend.hls.lib import merge_component_libraries, validate_component_library
 from uhls.backend.hls.lib.callable import export_callable_library
 from uhls.backend.hls.rtl import lower_uglir_to_rtl
@@ -187,7 +188,7 @@ endmodule
     return validate_component_library(library)
 
 
-def _simulate(testcase, directory, design, library, harness, *, check_monitors=False):
+def _simulate(testcase, directory, design, library, harness, *, buffered=False, check_monitors=False):
     assets = _collect_verilog_support_assets(design, library, _GENERIC.parent)
     rtl, cpp = directory / "design.v", directory / "testbench.cpp"
     rtl.write_text(lower_uglir_to_rtl(design, "verilog"), encoding="utf-8")
@@ -206,10 +207,13 @@ def _simulate(testcase, directory, design, library, harness, *, check_monitors=F
         testcase.assertEqual(checks.returncode, 0, checks.stdout + checks.stderr)
         testcase.assertIn("callable monitor checks passed", checks.stdout)
     seed, seeds = os.environ.get("UHLS_STRESS_SEED", "0"), os.environ.get("UHLS_STRESS_SEEDS", "100")
-    result = subprocess.run([executable, "--seed", seed, "--seeds", seeds],
+    result = subprocess.run([executable, "--seed", seed, "--seeds", seeds, *(["--buffered"] if buffered else [])],
                             capture_output=True, text=True, timeout=60)
     testcase.assertEqual(result.returncode, 0, result.stdout + result.stderr)
     testcase.assertIn("callable stress checks passed", result.stdout)
+    traces = [json.loads(line.removeprefix("TRACE ")) for line in result.stdout.splitlines() if line.startswith("TRACE ")]
+    testcase.assertTrue(traces, "the stress harness must report completed invocation traces")
+    return traces
 
 
 @unittest.skipUnless(shutil.which("verilator"), "Verilator is required for imported handshake stress")
@@ -242,34 +246,52 @@ class CallableStressTests(unittest.TestCase):
             fsm = _compile(self, _only(module, "imported_stress"), "imported_stress", library,
                            bindings, encoding, algorithm)
             self.assertEqual(len(fsm.controllers), 1, "imported loops must remain opaque")
-            design, harness = _instrument(_glue(self, fsm, library), fsm, library)
-            instances = [resource.value for resource in design.resources if resource.kind == "inst"]
-            self.assertCountEqual(instances, [f"uhls_fn_{name}" for name in (*bindings, "imported_stress")])
-            self.assertEqual([local.name for local in design.modules], ["uhls_fn_imported_stress"])
-            saved_fsm, saved_glue = format_uhir(fsm), format_uglir(design)
-            saved_rtl = lower_uglir_to_rtl(design, "verilog")
+            plain = _glue(self, fsm, library)
+            buffered = parse_uglir(format_uglir(lower_fsm_to_uglir(fsm, component_library=library, buffer_calls=True)))
+            self.assertEqual([local for local in buffered.modules if local.name.startswith("uhls_fn_")], plain.modules)
+            designs = {}
+            for enabled, composition in ((False, plain), (True, buffered)):
+                design, harness = _instrument(composition, fsm, library)
+                instances = [resource.value for resource in design.resources if resource.kind == "inst"]
+                self.assertCountEqual([name for name in instances if name.startswith("uhls_fn_")],
+                                      [f"uhls_fn_{name}" for name in (*bindings, "imported_stress")])
+                self.assertCountEqual([name for name in instances if name.startswith("uhls_call_buffer_")],
+                                      [f"uhls_call_buffer_{name}" for name in bindings] if enabled else [])
+                designs[enabled] = (design, harness, format_uglir(design), lower_uglir_to_rtl(design, "verilog"))
+            saved_fsm = format_uhir(fsm)
             caller_sources = {Path(path): Path(path).read_bytes() for symbol in ("left", "right")
                               for path in library[f"callable_{symbol}"]["hdl"]["sources"]}
             old_helper = Path(library["callable_helper"]["hdl"]["sources"][0])
+            reference = None
             for variant in ("native", "fixed_long", "data_dependent"):
-                with self.subTest(encoding=encoding, scheduler=algorithm, implementation=variant):
-                    directory = root / variant
-                    directory.mkdir()
-                    selected = library if variant == "native" else _replace_helper(directory, library, variant)
-                    for component in bindings.values():
-                        self.assertEqual(selected[component]["callable"], library[component]["callable"])
-                    if variant != "native":
-                        assets = _collect_verilog_support_assets(design, selected, _GENERIC.parent)
-                        self.assertNotIn(old_helper, assets.sources)
-                    # No sequencing, scheduling, binding, or glue regeneration
-                    # occurs after swapping the selected library's helper HDL.
-                    _simulate(self, directory, design, selected, harness,
-                              check_monitors=(encoding, algorithm, variant) == ("binary", "asap", "native"))
-                    self.assertEqual(format_uhir(fsm), saved_fsm)
-                    self.assertEqual(format_uglir(design), saved_glue)
-                    self.assertEqual(lower_uglir_to_rtl(design, "verilog"), saved_rtl)
-                    for path, contents in caller_sources.items():
-                        self.assertEqual(path.read_bytes(), contents)
+                variant_dir = root / variant
+                variant_dir.mkdir()
+                selected = library if variant == "native" else _replace_helper(variant_dir, library, variant)
+                for component in bindings.values():
+                    self.assertEqual(selected[component]["callable"], library[component]["callable"])
+                for enabled, (design, harness, saved_glue, saved_rtl) in designs.items():
+                    with self.subTest(encoding=encoding, scheduler=algorithm, implementation=variant, buffered=enabled):
+                        directory = variant_dir / ("buffered" if enabled else "unbuffered")
+                        directory.mkdir()
+                        if variant != "native":
+                            assets = _collect_verilog_support_assets(design, selected, _GENERIC.parent)
+                            self.assertNotIn(old_helper, assets.sources)
+                        # The selected composition and caller HDL remain fixed
+                        # across all helper substitutions. Compare per-callsite
+                        # order; independent pure callers may interleave differently.
+                        traces = _simulate(self, directory, design, selected, harness, buffered=enabled,
+                                           check_monitors=(encoding, algorithm, variant, enabled) ==
+                                           ("binary", "asap", "native", False))
+                        if reference is None:
+                            reference = traces
+                        self.assertEqual(len(traces), len(reference))
+                        for expected, actual in zip(reference, traces, strict=True):
+                            self.assertEqual(actual, expected, "buffering or latency substitution changed a transaction trace")
+                        self.assertEqual(format_uhir(fsm), saved_fsm)
+                        self.assertEqual(format_uglir(design), saved_glue)
+                        self.assertEqual(lower_uglir_to_rtl(design, "verilog"), saved_rtl)
+                        for path, contents in caller_sources.items():
+                            self.assertEqual(path.read_bytes(), contents)
 
     def test_binary_asap(self):
         self._check("binary", "asap")

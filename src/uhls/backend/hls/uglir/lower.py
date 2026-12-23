@@ -32,14 +32,19 @@ from .model import (
 )
 
 
-def lower_fsm_to_uglir(design: UHIRDesign, component_library: dict[str, dict[str, Any]] | None = None) -> UGLIRDesign:
+def lower_fsm_to_uglir(
+    design: UHIRDesign, component_library: dict[str, dict[str, Any]] | None = None,
+    *, buffer_calls: bool = False,
+) -> UGLIRDesign:
     """Lower one static fsm-stage µhIR design to one initial uglir shell."""
     if design.stage != "fsm":
         raise ValueError(f"uglir lowering expects fsm-stage µhIR input, got stage '{design.stage}'")
     if design.schedule is not None and design.schedule.kind == "modular":
         from .composition import lower_modular_fsm
 
-        return lower_modular_fsm(design, component_library)
+        return lower_modular_fsm(design, component_library, buffer_calls=buffer_calls)
+    if buffer_calls:
+        raise ValueError("call buffering requires modular fsm-stage µhIR input")
     if not design.controllers:
         raise ValueError("uglir lowering expects at least one fsm controller")
     top_controller = _require_top_level_controller(design)

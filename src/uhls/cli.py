@@ -1563,6 +1563,7 @@ def fsm_cmd(input_path: Path, encoding: str, output: Path | None) -> None:
     help="Run synth-only ASIC area estimation on the wrapped µglIR. If -o is omitted, only the area report is printed.",
 )
 @click.option("--link-report", type=click.Path(dir_okay=False, path_type=Path), help="Write callable implementation and physical-instance selection as JSON (fsm input).")
+@click.option("--buffer-calls", is_flag=True, help="Register internal callable requests and responses with end-to-end capacity one (modular fsm input).")
 @click.option("-o", "--output", type=click.Path(dir_okay=False, path_type=Path))
 def glue_cmd(
     input_path: Path,
@@ -1572,17 +1573,20 @@ def glue_cmd(
     target_name: str | None,
     estimate_area: bool,
     link_report: Path | None,
+    buffer_calls: bool,
     output: Path | None,
 ) -> None:
     """Lower fsm-stage µhIR to µglIR and optionally apply wrapper composition."""
     design = _load_hls_exchange_design(input_path)
+    if buffer_calls and (design.stage != "fsm" or design.schedule is None or design.schedule.kind != "modular"):
+        raise CLIError("'glue --buffer-calls' requires modular fsm-stage µhIR input")
     component_library, _library_root = _resolve_component_library_for_design(
         design,
         explicit_path=resources_path,
         artifact_path=input_path,
     )
     if design.stage == "fsm":
-        lowered = lower_fsm_to_uglir(design, component_library=component_library)
+        lowered = lower_fsm_to_uglir(design, component_library=component_library, buffer_calls=buffer_calls)
     elif design.stage == "uglir":
         lowered = design
     else:
@@ -1592,7 +1596,7 @@ def glue_cmd(
         if design.stage != "fsm" or design.schedule is None or design.schedule.kind != "modular":
             raise CLIError("'glue --link-report' requires modular fsm-stage µhIR input")
         from uhls.backend.hls.uglir.composition import callable_link_report
-        report = callable_link_report(design, component_library)
+        report = callable_link_report(design, component_library, buffer_calls=buffer_calls)
     try:
         lowered = wrap_uglir_design(
             lowered,

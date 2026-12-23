@@ -210,6 +210,12 @@ signatures, the capacity-one invocation contract, memory effects and endpoints,
 external service declarations, region provenance, and copied HDL dependencies.
 Explicit imports are opaque through scheduling and binding; the final composition
 owns their instances and routing. A link report records the selected implementations.
+`glue --buffer-calls` optionally inserts registered request and response storage
+between each non-root callable's router and its callee. This applies to source
+and imported functions without changing their implementations or public ABI.
+Each adapter reserves one complete invocation until its upstream response retires;
+buffering does not increase invocation capacity. Top-level and addressed-memory
+channels retain their existing interfaces and behavior.
 Regression coverage includes repeated and diamond calls, live values across
 calls, multicycle arithmetic, response stalls, reset aborts, and both controller
 encodings, including executable RTL simulation. Branch coverage additionally
@@ -678,6 +684,33 @@ The invocation semantics are specified separately above. <<ref-axi>>
   of a new request when capacity permits; each edge updates occupancy by
   `req_fire - resp_fire`. The no-stall initiation interval is a performance
   capability with stated assumptions, never an alternative to `req_ready`.
+
+The optional production call buffers are selected during composition with
+`glue --buffer-calls`, or `lower_fsm_to_uglir(..., buffer_calls=True)`. The default
+remains direct routing. Selection requires a modular FSM artifact; it does not
+rewrite an already composed µglIR artifact. One generated buffer instance sits
+between the router and each non-root callable, including shared and imported
+callees. All callers still share the same callee and its buffer.
+
+The adapter captures the entire argument bundle, including memory-object
+selectors, before offering the downstream request. It captures the downstream
+result or void completion before offering the upstream response. Each direction
+therefore adds one registered stage, with no combinational bypass and no
+same-edge turnover. Its capacity remains one across execution and response hold:
+even if the callee has become idle, a second request cannot enter until the prior
+upstream response has retired. Reset aborts buffered work and clears its ownership;
+it does not undo memory effects already accepted by an external device.
+
+Buffer modules and instances are explicit in saved µglIR and emitted RTL. The
+original function definitions, imported HDL, and top-level ports are unchanged.
+The link report adds `call_buffer` metadata to each buffered unit, recording its
+module, instance, capacity, and registered request/response channels. It reports
+`composed_timing.kind=unknown` with reason `registered_call_buffers`: the input
+FSM's unbuffered composition bounds are not performance guarantees for this link.
+Addressed-memory service channels are outside these call buffers, so their
+same-edge request/response capability remains available. This is a transport
+option for the existing capacity-one callable profile, not a source-visible FIFO,
+an ordered-stream interface, or pipelined invocation.
 
 The synthesized module determines its initiation behavior, internal storage,
 and capacity; an integrator does not choose an arbitrary capacity independently
@@ -1460,8 +1493,14 @@ Include same-edge request/response and verify that dependent effects still wait
 for recorded completion.
 |A21 |Legal channel buffering and incompatible external component profiles
 |Inserting request/response holding buffers preserves transaction traces and
-correlation. Reject unsupported unstable-payload profiles, hidden live sideband
-dependencies, and invalid signal omissions; require a validated adapter.
+correlation. Exercise the production `glue --buffer-calls` path with wide and
+signed arguments, memory-object selectors, scalar and void responses, request
+and response holds, and reset while either buffer or the callee is occupied.
+No second invocation is admitted while the first upstream response is held,
+even after the callee becomes idle. Compare buffered and direct compositions
+using unchanged function implementations. Reject unsupported unstable-payload
+profiles, hidden live sideband dependencies, and invalid signal omissions;
+require a validated adapter.
 |A22 |Opaque imported graph under internal handshake stress
 |Independently packaged loop-containing parents repeatedly contend with direct
 top-level calls for one imported helper. Monitor six call-site boundaries and
@@ -1472,8 +1511,11 @@ eventual progress after stalls release. Exercise reset and repeated invocations.
 Build the imported packages themselves with all four binary/one-hot and
 ASAP/ALAP combinations; use ALAP slack two. Substitute native, fixed-long, and
 data-dependent-latency registered helper implementations under the same contract
-without changing caller HDL. This gate covers scalar callable composition;
-it does not establish FIFO/ordered-stream semantics or pipelined invocation.
+without changing caller HDL. Repeat with direct routing and production call
+buffers; compare completed invocation traces and account for requests and
+responses held between each router and callee. This gate covers scalar callable
+composition; it does not establish FIFO/ordered-stream semantics or pipelined
+invocation.
 |===
 
 The timing-aware scheduling revision additionally requires:
@@ -1560,7 +1602,19 @@ remain registered. The targeted regression command is
 `PYTHONPATH=src .venv/bin/python -m unittest -v test.backend.test_callable_stress`.
 It defaults to 100 seeds; replay a reported seed with
 `UHLS_STRESS_SEED=<seed> UHLS_STRESS_SEEDS=1` before the command. These scoped
-checks do not replace the memory/effect, buffering, or pipelined-profile gates.
+checks run both direct and buffered compositions, including latency substitution
+under the same ABI. A buffered boundary uses transaction conservation across its
+registered stages; transfer edges on its two sides need not coincide.
+
+The focused A21 buffer checks are run with
+`PYTHONPATH=src .venv/bin/python -m unittest -v test.backend.test_callable_buffers`.
+They verify payload bits, void completion, response-held capacity, reset at each
+occupied stage, µglIR round trips, and unchanged function definitions. The
+imported loop-and-memory regression in `test_callable_linking` also runs both
+composition modes against the same ordered effect trace, including immediate
+memory responses and resets before store acceptance and while acknowledgement
+is pending. These checks do not establish FIFO/ordered-stream semantics or
+pipelined invocation.
 
 Structural checks count generated definitions/instances after elaboration and
 inspect loop/control topology. Functional tests alone cannot detect accidental

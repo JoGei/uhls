@@ -30,6 +30,13 @@ struct Score {
     uint32_t argument = 0;
     unsigned requests = 0, responses = 0;
 };
+struct Transaction { uint32_t argument = 0, result = 0; bool complete = false; };
+struct Route {
+    bool pending = false, admitted = false, returned = false;
+    int owner = -1;
+    uint32_t argument = 0, result = 0;
+    unsigned accepted = 0, admissions = 0, returns = 0, retired = 0;
+};
 struct Coverage { uint64_t request_stalls = 0, response_stalls = 0; };
 struct Random {
     uint64_t state = 1;
@@ -70,6 +77,7 @@ struct Endpoint {
     Channel source, down;
     std::array<Monitor, 2> monitors{};
     Score score{};
+    std::vector<Transaction> trace;
     Coverage coverage{};
     RandomGate request_gate{}, response_gate{};
     Endpoint(const char *n, Kind k, CData *rq, CData *rs, Channel s, Channel d)
@@ -83,19 +91,21 @@ class Bench {
                 &dut.x_0, &dut.result};
     Monitor top_monitor{};
     Score top_score{};
-    Random random{};
+    Random random{}, workload{};
+    std::array<Route, 3> routes{};
+    std::vector<Transaction> top_trace;
     uint64_t seed = 0, cycle = 0, completed = 0, contention = 0, competitors = 0;
     uint64_t top_stalls = 0, random_zero = 0, random_maximum = 0;
     uint64_t left_waits = 0, right_waits = 0, parent_overlap = 0;
     std::string phase = "startup";
-    bool active = false;
+    bool active = false, buffered = false;
     int32_t input = 0;
-    int helper_owner = -1;
     std::array<unsigned, 4> waiting_completions{};
 
     [[noreturn]] void fail(const std::string &name, const std::string &reason) const {
         throw std::runtime_error("seed=" + std::to_string(seed) + " cycle=" +
-            std::to_string(cycle) + " phase=" + phase + " endpoint=" + name + ": " + reason);
+            std::to_string(cycle) + " phase=" + phase + " buffered=" +
+            std::to_string(buffered) + " endpoint=" + name + ": " + reason);
     }
     void require(bool condition, const std::string &name, const std::string &reason) const {
         if (!condition) fail(name, reason);
@@ -156,51 +166,103 @@ class Bench {
         else if (name == "rh") wanted += 200 + endpoint.score.requests;
         require(now.arg0 == uint32_t(wanted), name, "wrong_argument_or_loop_iteration");
     }
+    void route(Route &state, const std::string &callee, const std::vector<Sample> &samples,
+               std::initializer_list<size_t> callers) {
+        const Sample &down = samples[index(callee)];
+        unsigned accepted = 0, retired = 0;
+        int accepted_owner = -1, retired_owner = -1;
+        for (size_t owner : callers) {
+            if (samples[owner].request()) { ++accepted; accepted_owner = int(owner); }
+            if (samples[owner].response()) { ++retired; retired_owner = int(owner); }
+        }
+        require(accepted <= 1, callee, "multiple_upstream_accepts");
+        require(retired <= 1, callee, "multicast_response");
+        if (!buffered) {
+            require(accepted == unsigned(down.request()), callee, "request_owner_conservation");
+            require(retired == unsigned(down.response()), callee, "response_owner_conservation");
+        }
+        const Route before = state;
+        if (accepted) {
+            require(!before.pending, callee, "buffer_capacity_one_duplicate_acceptance");
+            state.pending = true; state.owner = accepted_owner;
+            state.argument = samples[accepted_owner].arg0; ++state.accepted;
+        }
+        if (down.request()) {
+            require((buffered ? before.pending : state.pending), callee,
+                    "downstream_request_without_accepted_owner");
+            require(!before.admitted, callee, "duplicate_downstream_admission");
+            require(down.arg0 == state.argument, callee, "buffer_argument_mismatch");
+            state.admitted = true; ++state.admissions;
+        }
+        if (down.response()) {
+            require(before.pending && before.admitted, callee, "downstream_response_without_admission");
+            require(!before.returned, callee, "duplicate_downstream_response");
+            state.returned = true; state.result = down.result; ++state.returns;
+        }
+        if (retired) {
+            require(before.pending && before.owner == retired_owner, callee,
+                    callee == "helper" ? "wrong_helper_owner" : "wrong_callee_owner");
+            require((buffered ? before.returned : state.returned), callee, "upstream_response_before_capture");
+            require(samples[retired_owner].result == state.result, callee, "buffer_result_mismatch");
+            state.pending = state.admitted = state.returned = false;
+            state.owner = -1; ++state.retired;
+        }
+        require(state.retired <= state.returns && state.returns <= state.admissions &&
+                state.admissions <= state.accepted && state.accepted - state.retired <= 1,
+                callee, "buffer_phase_conservation");
+    }
     void routing(const std::vector<Sample> &samples) {
-        auto match = [&](const char *caller, const char *callee) {
-            const auto &a = samples[index(caller)], &b = samples[index(callee)];
-            require(a.request() == b.request() && a.response() == b.response(),
-                    caller, "callee_transfer_mismatch");
-            if (a.request()) require(a.arg0 == b.arg0, caller, "callee_argument_mismatch");
-            if (a.response()) require(a.result == b.result, caller, "callee_result_mismatch");
-        };
-        match("tl", "left"); match("tr", "right");
         std::array<size_t, 4> callers{index("td0"), index("td1"), index("lh"), index("rh")};
-        const Sample &helper = samples[index("helper")];
-        unsigned accepted = 0, retired = 0, visible = 0;
-        int accepted_owner = -1;
+        unsigned retired = 0, visible = 0;
+        for (size_t owner : callers) retired += samples[owner].response();
         for (unsigned i = 0; i < callers.size(); ++i) {
             size_t owner = callers[i];
-            const Sample &call = samples[owner];
             const Sample downstream = endpoints[owner].down.sample();
             visible += downstream.req_valid;
-            if (call.request()) {
-                ++accepted; accepted_owner = int(owner);
-                require(call.arg0 == helper.arg0, endpoints[owner].name, "helper_argument_mismatch");
-            }
-            if (call.response()) {
-                ++retired;
-                require(helper_owner == int(owner), endpoints[owner].name, "wrong_helper_owner");
-                require(call.result == helper.result, endpoints[owner].name, "helper_result_mismatch");
-            }
             if (downstream.req_valid && !downstream.request()) {
-                if (helper_owner >= 0 && helper_owner != int(owner)) {
+                if (routes[2].owner >= 0 && routes[2].owner != int(owner)) {
                     ++competitors;
                     left_waits += endpoints[owner].name == "lh";
                     right_waits += endpoints[owner].name == "rh";
                 }
-                if (helper.response()) ++waiting_completions[i];
+                waiting_completions[i] += retired;
                 require(waiting_completions[i] <= 4, endpoints[owner].name, "visible_request_starved");
             } else waiting_completions[i] = 0;
         }
         if (visible > 1) ++contention;
-        require(accepted == unsigned(helper.request()), "helper", "request_owner_conservation");
-        require(retired == unsigned(helper.response()), "helper", "response_owner_conservation");
-        if (helper.response()) helper_owner = -1;
-        if (helper.request()) {
-            require(helper_owner < 0, "helper", "owner_replaced_before_retirement");
-            helper_owner = accepted_owner;
+        route(routes[0], "left", samples, {index("tl")});
+        route(routes[1], "right", samples, {index("tr")});
+        route(routes[2], "helper", samples, {callers[0], callers[1], callers[2], callers[3]});
+    }
+    void record(std::vector<Transaction> &trace, const Sample &sample, const std::string &name) {
+        if (sample.request()) trace.push_back({sample.arg0, 0, false});
+        if (sample.response()) {
+            require(!trace.empty() && !trace.back().complete, name, "trace_response_without_request");
+            trace.back().result = sample.result; trace.back().complete = true;
         }
+    }
+    void print_trace() const {
+        auto print = [&](const std::vector<Transaction> &trace) {
+            std::cout << '[';
+            bool first = true;
+            for (const auto &transaction : trace) {
+                require(transaction.complete, "trace", "unfinished_transaction");
+                if (!first) std::cout << ',';
+                first = false;
+                std::cout << '[' << int32_t(transaction.argument) << ',' << int32_t(transaction.result) << ']';
+            }
+            std::cout << ']';
+        };
+        std::cout << "TRACE {\"case\":\"" << phase << "\",\"seed\":" << seed
+                  << ",\"x\":" << input << ",\"calls\":{";
+        bool first = true;
+        for (const char *name : {"tl", "tr", "td0", "td1", "lh", "rh"}) {
+            if (!first) std::cout << ',';
+            first = false;
+            std::cout << '\"' << name << "\":";
+            print(endpoints[index(name)].trace);
+        }
+        std::cout << "},\"top\":"; print(top_trace); std::cout << "}\n";
     }
     void boundary(Endpoint &endpoint, const Sample &source, const Sample &down) {
         stability(endpoint.monitors[0], source, endpoint.name + "/source");
@@ -242,6 +304,7 @@ class Bench {
             for (size_t i = 0; i < endpoints.size(); ++i) {
                 auto &endpoint = endpoints[i];
                 score(endpoint.score, endpoint.kind, samples[i], endpoint.name);
+                record(endpoint.trace, samples[i], endpoint.name);
                 if (samples[i].request()) endpoint.request_gate = {};
                 if (samples[i].response()) endpoint.response_gate = {};
                 require(endpoint.score.requests <= count(endpoint.name), endpoint.name, "extra_request");
@@ -250,6 +313,7 @@ class Bench {
             if (top_score.pending)
                 require(!top_now.req_ready, "top", "request_ready_while_busy");
             score(top_score, Kind::Top, top_now, "top");
+            record(top_trace, top_now, "top");
             top_stalls += top_now.resp_valid && !top_now.resp_ready;
         }
         dut.clk = 1; dut.eval(); ++cycle;
@@ -260,9 +324,10 @@ class Bench {
         for (auto &endpoint : endpoints) *endpoint.permit_req = *endpoint.permit_resp = value;
     }
     void clear_epoch() {
-        top_monitor = {}; top_score = {}; helper_owner = -1; waiting_completions = {};
+        top_monitor = {}; top_score = {}; routes = {}; waiting_completions = {}; top_trace.clear();
         for (auto &endpoint : endpoints) {
             endpoint.monitors = {}; endpoint.score = {};
+            endpoint.trace.clear();
             endpoint.request_gate = {}; endpoint.response_gate = {};
         }
     }
@@ -273,7 +338,9 @@ class Bench {
         for (int i = 0; i < 4; ++i) step();
     }
     void begin(int32_t value) {
-        require(!top_score.pending && helper_owner < 0, "top", "previous_invocation_not_drained");
+        require(!top_score.pending, "top", "previous_invocation_not_drained");
+        for (const auto &state : routes)
+            require(!state.pending, "routing", "previous_invocation_not_drained");
         clear_epoch(); input = value; active = true;
         dut.x_0 = uint32_t(value); dut.req_valid = 1; dut.resp_ready = 0;
     }
@@ -307,6 +374,12 @@ class Bench {
             for (const auto &endpoint : endpoints)
                 require(!endpoint.score.pending && endpoint.score.requests == count(endpoint.name) &&
                         endpoint.score.responses == count(endpoint.name), endpoint.name, "exactly_once_count_mismatch");
+            for (size_t i = 0; i < routes.size(); ++i) {
+                const auto &state = routes[i];
+                unsigned wanted = i == 2 ? 9 : 1;
+                require(!state.pending && state.accepted == wanted && state.admissions == wanted &&
+                        state.returns == wanted && state.retired == wanted, "routing", "route_count_mismatch");
+            }
             require(top_stalls - previous_top_stalls >= hold_cycles, "top", "missing_directed_response_hold");
             if (held_endpoint >= 0) {
                 const auto &endpoint = endpoints[held_endpoint];
@@ -316,6 +389,7 @@ class Bench {
             }
             active = false; permits(true); dut.resp_ready = 1;
             for (int i = 0; i < 8; ++i) step();
+            print_trace();
             ++completed;
             return;
         }
@@ -325,15 +399,36 @@ class Bench {
         phase = "reset/" + std::to_string(point);
         begin(int32_t(point) - 7);
         auto &helper = endpoints[index("helper")];
+        auto helper_callers = {index("td0"), index("td1"), index("lh"), index("rh")};
         unsigned held = 0;
         for (unsigned elapsed = 0; elapsed < 4000; ++elapsed) {
             permits(true); dut.resp_ready = 0;
-            if (point == 0) *helper.permit_req = 0;
+            if (point == 0 && buffered)
+                for (size_t owner : helper_callers) *endpoints[owner].permit_req = 0;
+            else if (point == 0 || point == 4) *helper.permit_req = 0;
             if (point == 2) *helper.permit_resp = 0;
+            if (point == 5)
+                for (size_t owner : helper_callers) *endpoints[owner].permit_resp = 0;
             Sample sample = step(); poison_after_accept(sample);
-            bool reached = point == 0 ? helper.source.sample().req_valid && !helper.score.requests :
-                           point == 1 ? helper.score.pending :
-                           point == 2 ? helper.down.sample().resp_valid : bool(dut.resp_valid);
+            bool caller_offer = false, caller_response = false;
+            for (size_t owner : helper_callers) {
+                caller_offer |= endpoints[owner].source.sample().req_valid;
+                caller_response |= endpoints[owner].down.sample().resp_valid;
+            }
+            const auto &route = routes[2];
+            bool reached = false;
+            if (point == 0)
+                reached = buffered ? caller_offer && !route.pending :
+                          helper.source.sample().req_valid && !helper.score.requests;
+            if (point == 1) reached = helper.score.pending;
+            if (point == 2) reached = helper.down.sample().resp_valid;
+            if (point == 3) reached = dut.resp_valid;
+            if (point == 4)
+                reached = helper.source.sample().req_valid && !helper.score.requests &&
+                          (!buffered || (route.pending && !route.admitted));
+            if (point == 5)
+                reached = caller_response && route.pending &&
+                          (!buffered || (route.returned && !helper.score.pending && helper.score.responses > 0));
             if (reached && ++held >= (point == 1 ? 1u : 32u)) {
                 reset(); phase = "reset_restart/" + std::to_string(point);
                 invoke(13 - int32_t(point)); return;
@@ -342,8 +437,9 @@ class Bench {
         fail("reset", "reset_scenario_not_reached point=" + std::to_string(point));
     }
 public:
+    explicit Bench(bool buffered_mode = false) : buffered(buffered_mode) {}
     void check_monitors() {
-        phase = "monitor_self_test"; active = true;
+        phase = "monitor_self_test"; active = true; buffered = false;
         unsigned checks = 0;
         auto rejects = [&](const std::string &label, auto operation) {
             try { operation(); }
@@ -401,11 +497,60 @@ public:
         rejects("wrong_helper_owner", [&] {
             std::vector<Sample> samples(endpoints.size());
             samples[index("helper")] = samples[index("lh")] = response;
-            helper_owner = int(index("rh")); routing(samples);
+            routes[2] = {true, true, false, int(index("rh")), 7, 0, 1, 1, 0, 0};
+            routing(samples);
         });
         clear_epoch();
         rejects("registered_response_without_prior_request", [&] {
             score(top_score, Kind::Top, response, "post_reset");
+        });
+        auto transfer = [&](Route &state, const Sample &up, const Sample &down) {
+            std::vector<Sample> samples(endpoints.size());
+            samples[index("td0")] = up; samples[index("helper")] = down;
+            route(state, "helper", samples, {index("td0"), index("rh")});
+        };
+        Route direct{};
+        transfer(direct, request, request); transfer(direct, response, response);
+        require(!direct.pending && direct.retired == 1, "monitor", "legal_direct_route_rejected");
+        buffered = true;
+        Route queued{};
+        transfer(queued, request, {}); transfer(queued, {}, request);
+        transfer(queued, {}, response); transfer(queued, response, {});
+        require(!queued.pending && queued.retired == 1, "monitor", "legal_buffered_route_rejected");
+        const Route accepted{true, false, false, int(index("td0")), 7, 0, 1, 0, 0, 0};
+        const Route admitted{true, true, false, int(index("td0")), 7, 0, 1, 1, 0, 0};
+        const Route returned{true, true, true, int(index("td0")), 7, 22, 1, 1, 1, 0};
+        rejects("downstream_request_without_accepted_owner", [&] {
+            Route empty{}; transfer(empty, {}, request);
+        });
+        rejects("downstream_request_without_accepted_owner", [&] {
+            Route empty{}; transfer(empty, request, request);
+        });
+        rejects("buffer_capacity_one_duplicate_acceptance", [&] {
+            Route occupied = accepted; transfer(occupied, request, {});
+        });
+        rejects("buffer_argument_mismatch", [&] {
+            Route occupied = accepted;
+            transfer(occupied, {}, {true, true, false, false, 8, 0});
+        });
+        rejects("downstream_response_without_admission", [&] {
+            Route occupied = accepted; transfer(occupied, {}, response);
+        });
+        rejects("duplicate_downstream_admission", [&] {
+            Route occupied = admitted; transfer(occupied, {}, request);
+        });
+        rejects("upstream_response_before_capture", [&] {
+            Route occupied = admitted; transfer(occupied, response, {});
+        });
+        rejects("upstream_response_before_capture", [&] {
+            Route occupied = admitted; transfer(occupied, response, response);
+        });
+        rejects("buffer_result_mismatch", [&] {
+            Route occupied = returned;
+            transfer(occupied, {false, false, true, true, 0, 23}, {});
+        });
+        rejects("duplicate_downstream_response", [&] {
+            Route occupied = returned; transfer(occupied, {}, response);
         });
         std::cout << "callable monitor checks passed rejected=" << checks << '\n';
     }
@@ -419,14 +564,16 @@ public:
                 phase = "directed/" + endpoints[i].name + "/" + std::to_string(duration);
                 invoke(int32_t(i) - 4, int(i), false, duration);
             }
-        for (unsigned point = 0; point < 4; ++point) abort_at(point);
+        for (unsigned point = 0; point < 6; ++point) abort_at(point);
         for (unsigned i = 0; i < seeds; ++i) {
             seed = first_seed + i; random.state = seed + 0x9e3779b97f4a7c15ULL;
+            workload.state = seed + 0xd1b54a32d192ed03ULL;
             if (!random.state) random.state = 1;
+            if (!workload.state) workload.state = 1;
             phase = "random_reset"; reset();
             for (unsigned repeat = 0; repeat < 2; ++repeat) {
                 phase = "random/" + std::to_string(repeat);
-                invoke(int32_t(random.next() % 64) - 32, -1, true);
+                invoke(int32_t(workload.next() % 64) - 32, -1, true);
             }
         }
         for (const auto &endpoint : endpoints)
@@ -434,7 +581,7 @@ public:
                     endpoint.name, "missing_boundary_stall_coverage");
         require(contention && competitors, "helper", "missing_contention_or_waiting_competitor_coverage");
         std::cout << "callable stress checks passed seeds=" << seeds << " completed=" << completed
-                  << " cycles=" << cycle << " contention=" << contention
+                  << " buffered=" << buffered << " cycles=" << cycle << " contention=" << contention
                   << " random_delay_0=" << random_zero << " random_delay_31=" << random_maximum << '\n';
         dut.final();
     }
@@ -442,17 +589,18 @@ public:
 
 int main(int argc, char **argv) {
     Verilated::commandArgs(argc, argv);
-    uint64_t seed = 0; unsigned seeds = 100; bool check_monitors = false;
+    uint64_t seed = 0; unsigned seeds = 100; bool check_monitors = false, buffered = false;
     try {
         for (int i = 1; i < argc; ++i) {
             std::string flag = argv[i];
             if (flag == "--check-monitors") check_monitors = true;
+            else if (flag == "--buffered") buffered = true;
             else if ((flag == "--seed" || flag == "--seeds") && i + 1 < argc) {
                 uint64_t value = std::stoull(argv[++i]);
                 if (flag == "--seed") seed = value; else seeds = unsigned(value);
-            } else throw std::runtime_error("expected --seed N --seeds COUNT or --check-monitors");
+            } else throw std::runtime_error("expected --seed N --seeds COUNT, --buffered or --check-monitors");
         }
-        Bench bench;
+        Bench bench(buffered);
         if (check_monitors) bench.check_monitors(); else bench.run(seed, seeds);
         return 0;
     } catch (const std::exception &error) {

@@ -155,6 +155,38 @@ block entry:
                 self.assertTrue(all(path.is_file() for path in assets.sources))
                 self.assertTrue(any(moved in path.parents for path in assets.sources))
 
+                # Buffering is a composition choice; saved function HDL and
+                # imported dependencies remain usable through wrapper emission.
+                buffered_glue = artifact("caller", "buffered", "uglir")
+                buffered_report = buffered_glue.parent / "link.json"
+                invoke("glue", caller_fsm, "--buffer-calls", "--link-report", buffered_report,
+                       "-o", buffered_glue)
+                buffered = parse_uglir(buffered_glue.read_text(encoding="utf-8"))
+                buffered_selection = json.loads(buffered_report.read_text(encoding="utf-8"))
+                units = {unit["symbol"]: unit for unit in buffered_selection["units"]}
+                self.assertNotIn("call_buffer", units["caller"])
+                self.assertEqual(units["helper"]["call_buffer"], {
+                    "module": "uhls_call_buffer_helper", "instance": "u_buffer_proc_helper",
+                    "capacity": 1, "request_registered": True, "response_registered": True,
+                })
+                self.assertEqual(buffered_selection["composed_timing"], {
+                    "kind": "unknown", "reason": "registered_call_buffers",
+                })
+                self.assertEqual([local for local in buffered.modules if local.name.startswith("uhls_fn_")],
+                                 design.modules)
+                self.assertTrue(any(resource.value == "uhls_call_buffer_helper" for resource in buffered.resources))
+                buffered_rtl = artifact("caller", "buffered_rtl", "v")
+                invoke("rtl", buffered_glue, "--hdl", "verilog", "-o", buffered_rtl)
+                self.assertIn("module uhls_call_buffer_helper (", buffered_rtl.read_text(encoding="utf-8"))
+                wrapped = artifact("caller", "buffered_obi", "uglir")
+                invoke("glue", buffered_glue, "--wrap", "slave", "--protocol", "obi", "-o", wrapped)
+                invoke("rtl", wrapped, "--hdl", "verilog", "-o", artifact("caller", "buffered_obi_rtl", "v"))
+                diagnostics = io.StringIO()
+                with redirect_stdout(diagnostics), redirect_stderr(diagnostics):
+                    result = main(["glue", str(buffered_glue), "--buffer-calls"])
+                self.assertNotEqual(result, 0)
+                self.assertIn("requires modular fsm-stage", diagnostics.getvalue())
+
 
 @unittest.skipUnless(shutil.which("verilator"), "Verilator is required for callable linking acceptance")
 class CallableLinkingTests(unittest.TestCase):
@@ -212,12 +244,17 @@ class CallableLinkingTests(unittest.TestCase):
                     _simulate(self, design, library, bench)
 
             # The same independent golden vectors, holds, and reset sequences
-            # also exercise automatic whole-source hierarchy construction.
+            # also exercise automatic whole-source hierarchy construction and
+            # known local timing with optional transport latency.
             whole = _compile(self, module, "modular_rtl_case", generic)
-            whole_design = _glue(self, whole, generic)
-            self.assertCountEqual([resource.value for resource in whole_design.resources if resource.kind == "inst"],
-                                  [f"uhls_fn_{symbol}" for symbol in ("modular_rtl_case", "helper", "left", "right")])
-            _simulate(self, whole_design, generic, bench)
+            for buffered in (False, True):
+                with self.subTest(whole_source=True, buffered=buffered):
+                    whole_design = parse_uglir(format_uglir(lower_fsm_to_uglir(
+                        whole, component_library=generic, buffer_calls=buffered)))
+                    self.assertCountEqual([resource.value for resource in whole_design.resources
+                                           if resource.kind == "inst" and resource.value.startswith("uhls_fn_")],
+                                          [f"uhls_fn_{symbol}" for symbol in ("modular_rtl_case", "helper", "left", "right")])
+                    _simulate(self, whole_design, generic, bench)
 
     def test_bodyless_import_keeps_loop_memory_alias_and_zero_latency_response_semantics(self):
         source = _MEMORY_SOURCE.replace("int32_t memory_case(", "int32_t memory_body(") + """
@@ -238,15 +275,18 @@ int32_t memory_case(int32_t x, int32_t A[8], int32_t B[8]) {
             self.assertEqual([function.name for function in caller.functions], ["memory_case"])
             fsm = _compile(self, caller, "memory_case", library, {"memory_body": "callable_memory_body"})
             self.assertEqual(len(fsm.controllers), 1, "opaque loop/function bodies must not be regenerated")
-            design = _glue(self, fsm, library)
-            instances = [resource.value for resource in design.resources if resource.kind == "inst"]
-            for symbol in ("memory_body", "forward", "leaf"):
-                self.assertEqual(instances.count(f"uhls_fn_{symbol}"), 1)
-            # Shared with the whole-source regression: verifies exact ordered
-            # effects, P/Q aliasing, final-false header reads, random 0..31-cycle
-            # responses, request stalls, repeated invocations, and reset while
-            # a read/write response or the top response is outstanding.
-            _simulate(self, design, library, _MEMORY_BENCH)
+            for buffered in (False, True):
+                with self.subTest(buffered=buffered):
+                    design = parse_uglir(format_uglir(lower_fsm_to_uglir(
+                        fsm, component_library=library, buffer_calls=buffered)))
+                    instances = [resource.value for resource in design.resources if resource.kind == "inst"]
+                    for symbol in ("memory_body", "forward", "leaf"):
+                        self.assertEqual(instances.count(f"uhls_fn_{symbol}"), 1)
+                        self.assertEqual(instances.count(f"uhls_call_buffer_{symbol}"), int(buffered))
+                    # The same independent golden effect trace exercises captured
+                    # array selectors, aliasing, final-false header reads, zero-
+                    # latency memory responses, stalls and store reset/replay.
+                    _simulate(self, design, library, _MEMORY_BENCH)
 
 
 if __name__ == "__main__":

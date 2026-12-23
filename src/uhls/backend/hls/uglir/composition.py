@@ -130,7 +130,7 @@ def _routing_regions(owned_regions, signatures):
     return routing
 
 
-def callable_link_report(design: UHIRDesign, component_library=None) -> dict:
+def callable_link_report(design: UHIRDesign, component_library=None, *, buffer_calls: bool = False) -> dict:
     """Report implementation selection and composition-owned physical instances."""
     groups = procedure_regions(design)
     units = []
@@ -141,20 +141,34 @@ def callable_link_report(design: UHIRDesign, component_library=None) -> dict:
             module_name = _imported_interface(members[0], component_library).name
         else:
             module_name = f"uhls_fn_{signature['symbol']}"
-        units.append({
+        unit = {
             "symbol": signature["symbol"], "procedure": proc,
             "implementation": "imported" if contract is not None else "source",
             "component": signature.get("import_component"), "module": module_name,
             "instance": f"u_{proc}", "owner": design.name,
             "regions": contract["provenance"]["regions"] if contract is not None else [region.id for region in members],
-        })
-    return {"version": 1, "design": design.name, "units": units}
+        }
+        if buffer_calls and signature.get("entry") is not True:
+            unit["call_buffer"] = {
+                "module": f"uhls_call_buffer_{signature['symbol']}",
+                "instance": f"u_buffer_{proc}", "capacity": 1,
+                "request_registered": True, "response_registered": True,
+            }
+        units.append(unit)
+    report = {"version": 1, "design": design.name, "units": units}
+    if any("call_buffer" in unit for unit in units):
+        # Saved µhIR validates local scheduling and the original unbuffered
+        # composition. Its composed bounds do not describe these new adapters.
+        report["composed_timing"] = {"kind": "unknown", "reason": "registered_call_buffers"}
+    return report
 
 
-def lower_modular_fsm(design: UHIRDesign, component_library=None) -> UGLIRDesign:
+def lower_modular_fsm(design: UHIRDesign, component_library=None, *, buffer_calls: bool = False) -> UGLIRDesign:
     """Link source and opaque callable implementations with one instance per symbol."""
     from .lower import _apply_signal_naming_convention
 
+    if buffer_calls and (design.stage != "fsm" or design.schedule is None or design.schedule.kind != "modular"):
+        raise ValueError("call buffering requires modular fsm-stage µhIR input")
     definitions = lower_function_definitions(design, component_library)
     owned_regions = procedure_regions(design)
     signatures = {name: _signature(owned[0]) for name, owned in owned_regions.items()}
@@ -166,7 +180,19 @@ def lower_modular_fsm(design: UHIRDesign, component_library=None) -> UGLIRDesign
     for proc, members in owned_regions.items():
         if imported_contract(members[0]) is not None:
             interfaces[proc] = _imported_interface(members[0], component_library)
-    module_names = [design.name, *(interface.name for interface in interfaces.values())]
+    buffers = {}
+    if buffer_calls:
+        from .call_buffer import build_call_buffer
+
+        buffers = {
+            proc: build_call_buffer(
+                signature["symbol"], zip(signature["params"], signature["param_types"], strict=True),
+                signature.get("return_type", "void"),
+            )
+            for proc, signature in signatures.items() if proc != root_id
+        }
+    module_names = [design.name, *(interface.name for interface in interfaces.values()),
+                    *(buffer.name for buffer in buffers.values())]
     if len(set(module_names)) != len(module_names):
         raise ValueError("callable linking requires distinct HDL module names for selected implementations")
     routing_regions = _routing_regions(owned_regions, signatures)
@@ -183,7 +209,7 @@ def lower_modular_fsm(design: UHIRDesign, component_library=None) -> UGLIRDesign
     composition = UGLIRDesign(name=design.name, component_libraries=list(design.component_libraries))
     composition.inputs = [port for port in root_definition.inputs if port.name in public]
     composition.outputs = [port for port in root_definition.outputs if port.name in public]
-    composition.modules = list(definitions.values())
+    composition.modules = [*definitions.values(), *buffers.values()]
     signals = {}
     for region_id, definition in interfaces.items():
         instance = f"u_{region_id}"
@@ -206,6 +232,26 @@ def lower_modular_fsm(design: UHIRDesign, component_library=None) -> UGLIRDesign
             signals[region_id, port.name] = signal
             composition.attachments.append(UGLIRAttach(instance, port.name, signal))
 
+    # Routers see adapter upstream ports. Memory routing still uses the actual
+    # function interfaces and captured selectors, not those transport inputs.
+    call_signals = dict(signals)
+    for callee, buffer in buffers.items():
+        instance = f"u_buffer_{callee}"
+        composition.resources.append(UGLIRResource("inst", instance, buffer.name, f"buffer_{callee}"))
+        arguments = {f"arg{index}": parameter for index, parameter in enumerate(signatures[callee]["params"])}
+        upstream = {"req_valid", "req_ready", "resp_valid", "resp_ready", "result", *arguments}
+        for port in (*buffer.inputs, *buffer.outputs):
+            if port.name in {"clk", "rst"}:
+                signal = port.name
+            elif port.name in upstream:
+                signal = f"buffer_{callee}_{port.name}"
+                composition.resources.append(UGLIRResource("net", signal, port.type))
+                call_signals[callee, arguments.get(port.name, port.name)] = signal
+            else:
+                original_port = port.name.removeprefix("callee_")
+                signal = signals[callee, arguments.get(original_port, original_port)]
+            composition.attachments.append(UGLIRAttach(instance, port.name, signal))
+
     for callee, callsites in callers.items():
         if callee == root_id:
             if callsites:
@@ -213,7 +259,7 @@ def lower_modular_fsm(design: UHIRDesign, component_library=None) -> UGLIRDesign
             continue
         if not callsites:
             raise ValueError(f"unreachable procedure '{callee}' has no invocation source")
-        _route_calls(composition, callee, callsites, signatures[callee], signals)
+        _route_calls(composition, callee, callsites, signatures[callee], call_signals)
     from .memory import compose_memory
     compose_memory(composition, routing_regions, signatures, root_id, signals)
     return _apply_signal_naming_convention(composition)

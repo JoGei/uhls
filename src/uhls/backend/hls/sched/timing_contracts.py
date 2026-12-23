@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from uhls.backend.hls.lib import resolve_component_definition
 from uhls.backend.hls.callable_imports import imported_contract, validate_imported_procedures
+from uhls.backend.hls.streams import is_stream_operation
 from uhls.backend.hls.memory import is_memory_operation
 from uhls.backend.hls.uhir.model import UHIRDesign, UHIRNode, UHIRRegion
 from .regions import ensure_modular_value_dependencies, procedure_regions
@@ -97,7 +98,8 @@ def infer_modular_timing(design: UHIRDesign, *, validate: bool = False) -> dict[
         children = {node_id: visit(node.attributes["child"]) for node_id, node in calls.items()}
 
         has_memory = any(is_memory_operation(node) for member in members for node in member.nodes)
-        unknown = has_memory or any(node.opcode == "loop" for member in members for node in member.nodes) or any(
+        has_streams = any(is_stream_operation(node) for member in members for node in member.nodes)
+        unknown = has_memory or has_streams or any(node.opcode == "loop" for member in members for node in member.nodes) or any(
             child.kind == "unknown" for child in children.values()
         )
 
@@ -148,7 +150,7 @@ def infer_modular_timing(design: UHIRDesign, *, validate: bool = False) -> dict[
                         if upper:
                             service *= counts[node.attributes["child"]]
                         result = base + service
-                    elif is_memory_operation(node):
+                    elif is_memory_operation(node) or is_stream_operation(node):
                         # Traverse dependencies for validation, without inventing
                         # a bounded external memory service time.
                         result = max((finish(pred) for pred in predecessors[node_id]), default=0)
@@ -193,7 +195,7 @@ def infer_modular_timing(design: UHIRDesign, *, validate: bool = False) -> dict[
             "composed_no_stall_ii_kind": timing.kind,
         }
         if unknown:
-            attrs.update(unknown_reason="external_memory_service" if has_memory else "unproved_loop_or_callee_service", uncontended_estimate_kind="unknown")
+            attrs.update(unknown_reason="stream_backpressure" if has_streams else "external_memory_service" if has_memory else "unproved_loop_or_callee_service", uncontended_estimate_kind="unknown")
         else:
             attrs.update(
                 composed_response_lower=timing.lower, composed_response_upper=timing.upper,

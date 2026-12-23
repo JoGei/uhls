@@ -8,7 +8,7 @@ preceding write through the other formal.
 
 The top then runs nested loops with branch-selected writes. Its outer condition
 reads `A[0]` on every test, including the final false test. Each loop has one
-active iteration. The example uses limits from -1 through 3, keeping every
+active iteration. The regression case uses limits from -1 through 3, keeping every
 address within the eight-element arrays. The software `main` checks eight
 fixed result vectors and weighted checksums of both modified arrays.
 
@@ -18,7 +18,7 @@ From the repository root, build the existing stages with the generic library:
 ----
 export UHLS_ROOT="$PWD"
 mkdir -p modular_memory_build
-./uhls parse examples/modular_memory/modular_memory.c -o modular_memory_build/input.uir
+./uhls parse test/regression/modular_memory/modular_memory.c -o modular_memory_build/input.uir
 ./uhls run modular_memory_build/input.uir --function main
 ./uhls seq modular_memory_build/input.uir --top modular_memory -o modular_memory_build/seq.uhir
 ./uhls alloc modular_memory_build/seq.uhir -exg src/uhls/backend/hls/impl/generic/gen.uhlslib.json -o modular_memory_build/alloc.uhir
@@ -45,7 +45,7 @@ remains locally scheduled; memory completion controls dependent operations.
 
 To execute the same software testbench against the generated RTL, add the OBI
 slave adapter. It provides array storage and the existing host address windows.
-This example uses 32-bit elements, matching the adapter's array-window width.
+This regression case uses 32-bit elements, matching the adapter's array-window width.
 Verilator and a C++ compiler are required:
 
 [source,bash]
@@ -85,9 +85,9 @@ writes. Each scheduler/encoding combination runs 100 reproducible seeds with
 across both memory ports. Accepted writes remain committed across reset; reset does not roll back
 the external memory.
 
-This example uses whole-array parameters, full-element accesses, structured
+This regression case uses whole-array parameters, full-element accesses, structured
 loops and branches, and one final return. Local synthesized arrays, pointer
 arithmetic or subviews, early exits, pipelined invocations or iterations, and
-FIFO/ordered-stream interfaces are outside this example's supported profile.
+FIFO/ordered-stream interfaces are outside this regression case's supported profile.
 The bare memory ports require an external responder; the OBI adapter supplies
 one for the software testbench.

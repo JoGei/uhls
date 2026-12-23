@@ -36,6 +36,7 @@ from uhls.middleend.uir import (
     type_name,
 )
 from uhls.utils.graph import breadth_first_walk
+from .streams import is_stream_operation
 from .seq_loops import LoopSummary, detect_top_level_loops, loop_defined_names, lower_loop_body_unit, lower_loop_empty_unit
 from .seq_control import is_structured_control, lower_structured_control_function
 
@@ -375,7 +376,7 @@ class _SeqLowerer:
         for unit in units:
             source = next(node for node in unit.nodes if node.attributes.get("role") == "source")
             source.attributes["effect_order"] = tuple(
-                node.id for node in unit.nodes if node.opcode in {"load", "store", "call", "branch", "loop"}
+                node.id for node in unit.nodes if node.opcode in {"load", "store", "call", "branch", "loop", "pop", "push"}
             )
         for callee in self.external_callees:
             units.append(self._external_stub_unit(callee))
@@ -1107,6 +1108,8 @@ def _instruction_uses(instruction: object) -> list[str]:
 
 
 def _instruction_operands(instruction: object) -> list[str]:
+    if is_stream_operation(instruction):
+        return [instruction.endpoint] + ([_format_operand_name(instruction.value)] if instruction.opcode == "push" else [])
     if isinstance(instruction, ConstOp):
         return [str(instruction.value)]
     if isinstance(instruction, UnaryOp):

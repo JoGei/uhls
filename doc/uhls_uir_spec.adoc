@@ -7,7 +7,7 @@
 .tldr:
 [quote]
 ____
-µIR is the single canonical IR of µhLS: typed, block-based, scalar-SSA, with explicit control flow and explicit memory via `load` / `store`. Frontends lower directly to `.uir`; modular HLS retains supported direct calls, while the frontend/testbench subset additionally permits function-local arrays and `print`.
+µIR is the single canonical IR of µhLS: typed, block-based, scalar-SSA, with explicit control flow, addressed memory via `load` / `store`, and blocking stream transfers via `pop` / `push`. Frontends lower directly to `.uir`; modular HLS retains supported direct calls, while the frontend/testbench subset additionally permits function-local arrays and `print`.
 ____
 
 == Overview
@@ -52,6 +52,7 @@ Its role is to provide one explicit, typed, SSA-based compiler IR for µhLS:
 * named basic blocks
 * explicit control flow
 * explicit memory operations via `load` and `store`
+* directional stream endpoints and explicit blocking token transfers
 
 µhLS uses a single canonical intermediate representation:
 
@@ -118,6 +119,20 @@ Supported memory object types:
 
 * `T[]` for unsized array parameters of scalar element type `T`
 * `T[N]` for fixed-size arrays of scalar element type `T` and positive extent `N`
+
+Supported stream endpoint types:
+
+* `istream<T>` for a reader parameter
+* `ostream<T>` for a writer parameter
+
+`T` is a supported scalar type, for example `istream<u8>` or `ostream<i32>`.
+The Python representation is `StreamType("in", "u8")` or
+`StreamType("out", "i32")`. Stream endpoints are parameter identities, not
+scalar SSA values, memory references, or FIFO storage declarations. They cannot
+be instruction results, local objects, arrays, function results, scalar operands,
+or indexed memory objects. Scalar results read from a stream obey normal SSA.
+The endpoint type specifies direction and token type only; blocking behavior
+belongs to the operation contract, not the endpoint type.
 
 Function return types may additionally use `void`.
 
@@ -190,6 +205,58 @@ where:
 * `idx` is an integer scalar
 * `v` has type `T`
 
+=== Blocking stream instructions
+
+* `x:T = pop endpoint`
+* `push endpoint, value`
+
+A `pop` requires a named `istream<T>` parameter, consumes one token, and
+produces one scalar of type `T`. A `push` requires a named `ostream<T>`
+parameter and a scalar value of exactly type `T`; it produces no scalar result.
+Widths and signedness must match; an explicit scalar conversion must precede
+a write when needed. Neither operation has an address operand.
+
+The Python instruction objects are `PopOp(dest, type, endpoint)` and
+`PushOp(endpoint, value)`. Their text forms round-trip through the
+canonical parser and formatter.
+
+[source,text]
+----
+func relay(input:istream<u8>, output:ostream<u8>) -> u8
+
+block entry:
+    value_0:u8 = pop input
+    push output, value_0
+    ret value_0
+----
+
+Both instructions MUST be blocking effects. A `pop` completes only when one
+input token is accepted; a `push` completes only when one output token is
+accepted. Otherwise the operation remains pending. A blocked `push` retains
+its offered value. A completed `pop`'s scalar result remains available to its
+consumers. Endpoint types MUST NOT implicitly change these completion rules.
+
+*Deferred:* nonblocking `try_pop` / `try_push` would make one transfer attempt
+and return a success status. A popped value would be usable only on success;
+failure would transfer no token. These are distinct effectful operations that
+require their own typing, control lowering, and communication-model semantics.
+They are not implemented; no result representation or accepted syntax is defined
+here.
+
+The instruction sequence records joint access order across all stream ports,
+including operations on different endpoints. DCE must retain an unused read;
+CSE must not merge repeated reads or writes; scalar rewrites must preserve the
+values consumed by writes. Scheduling must preserve this joint effect order,
+rather than deriving independent orders for each port. Endpoint identity is
+unchanged by scalar SSA renaming.
+
+Finite FIFO storage, connection ownership, and concurrent stage launch belong
+to the explicit composition, not to these operations. The initial connection
+and launch description is an external Python descriptor; a sequence of ordinary
+`call` instructions does not imply concurrent launch. See
+xref:uhls_stream_io_spec.adoc[the stream I/O specification] for composition and
+proof obligations.
+
 === Function-local arrays
 
 Function-local arrays are declared before the first basic block:
@@ -225,9 +292,11 @@ Extended µIR may include direct calls:
 
 Semantics:
 
-* arguments may be scalar SSA values or array objects
+* arguments may be scalar SSA values, array objects, or named directional stream endpoints
 * scalar arguments are evaluated before the call
 * array arguments name an existing array parameter or `local` array object
+* stream arguments name endpoint parameters of exactly matching direction and
+  element type; one call cannot alias an endpoint across multiple formals
 * `f` is a statically named function
 * the call returns zero or one scalar value
 * the call may have side effects unless otherwise specified
@@ -305,6 +374,8 @@ A µIR function is well-formed iff:
 * `local` declarations, if present, appear before the first basic block
 * array-valued call operands refer to array parameters or `local` arrays
 * direct call targets refer to valid function symbols or declared externals
+* stream reads and writes refer to endpoint parameters of the required
+  direction and exact element type, and do not treat endpoints as scalar values
 * canonical µIR contains no `param` instructions
 
 === Intended use
@@ -345,6 +416,24 @@ artifacts remain readable through
 their existing stage contracts. See
 xref:uhls_modular_synth_spec.adoc[the modular synthesis revision] for the complete
 target and later implementation gates.
+
+=== First stream synthesis profile
+
+The first implemented stream profile accepts a straight-line stage with typed
+endpoint parameters, blocking stream operations, supported scalar computation,
+and one final scalar return. It rejects retained calls, branches, loops,
+addressed memory, and imported implementations in that stage. The canonical IR
+can represent broader structured stream uses and typed forwarding calls; this
+does not imply that the initial stream backend can synthesize them.
+
+Explicit composition launches the connected stages independently and joins
+their completion. Sequential calls retain their ordinary meaning; the compiler
+does not silently reinterpret them as concurrent producer/consumer launch.
+The first profile and its verification limits are specified in
+xref:uhls_stream_io_spec.adoc[the stream I/O specification].
+
+The reference µIR and µhIR interpreters reject stream endpoints and operations
+explicitly. A reference stream runtime has not been implemented.
 
 === Software backend subset
 

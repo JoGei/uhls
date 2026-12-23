@@ -10,7 +10,7 @@ This directory collects design notes, specifications, cookbook material, generat
 * xref:uhls_uglir_spec.adoc[µglIR hardware glue IR specification]
 * xref:uhls_rtl_spec.adoc[RTL lowering and wrapper specification]
 * xref:uhls_modular_synth_spec.adoc[Modular synthesis revision specification (draft)]
-* xref:uhls_stream_io_spec.adoc[Stream I/O and concurrent-region extension (draft; verification prototype)]
+* xref:uhls_stream_io_spec.adoc[Stream I/O and concurrent-region extension (draft; finite C-to-SPIN profile)]
 
 == Directories
 

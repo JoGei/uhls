@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from uhls.backend.hls.alloc import _looks_like_literal_operand
 from uhls.backend.hls.callable_imports import imported_contract, validate_imported_procedures
+from uhls.backend.hls.streams import is_stream_operation
 from uhls.backend.hls.memory import is_memory_operation
 from uhls.backend.hls.uhir.model import UHIREdge, UHIRDesign, UHIRNode, UHIRRegion
 
@@ -110,7 +111,7 @@ def ensure_modular_effect_dependencies(
         return effectful[region_id]
 
     def node_has_effects(node: UHIRNode) -> bool:
-        if is_memory_operation(node):
+        if is_memory_operation(node) or is_stream_operation(node):
             return True
         if node.opcode == "call":
             return region_has_effects(node.attributes.get("child"))
@@ -124,7 +125,7 @@ def ensure_modular_effect_dependencies(
                 continue
             source = next(node for node in region.nodes if node.attributes.get("role") == "source")
             candidates = {node.id: node for node in region.nodes
-                          if node.opcode in {"load", "store", "call", "branch", "loop"}}
+                          if node.opcode in {"load", "store", "call", "branch", "loop", "pop", "push"}}
             order = source.attributes.get("effect_order")
             if (not isinstance(order, tuple) or any(not isinstance(value, str) for value in order)
                     or len(order) != len(set(order)) or set(order) != set(candidates)):

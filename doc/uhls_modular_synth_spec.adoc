@@ -10,9 +10,11 @@ Repository baseline inspected: `4203a92`.
 Research reviewed: 2026-12-22.
 Revision: incorporates timing-abstract module composition, bottom-up timing
 contracts, future pipelining, and random/addressed I/O without FIFO semantics.
-The next source-visible stream extension is drafted separately in
-xref:uhls_stream_io_spec.adoc[Stream I/O and concurrent regions]; its operations
-and control representation are not yet implemented.
+The source-visible stream extension is specified separately in
+xref:uhls_stream_io_spec.adoc[Stream I/O and concurrent regions]. A finite
+straight-line subset now implements typed operations, explicit Python FIFO
+composition, and controller-derived SPIN checks; the broader profile remains
+incomplete.
 
 == Purpose and decision status
 
@@ -201,14 +203,15 @@ copyback preserves the supplied array length.
 
 The implementation includes µhIR/µglIR text round trips, generated-module RTL
 emission, simulation dependency collection, and existing outer bus adapters.
-`examples/modular_calls/README.adoc` gives the existing CLI stage workflow.
-`examples/modular_branches/README.adoc` adds nested and sequential branches,
+The modular regression cases document the supported CLI workflows:
+`test/regression/modular_calls/README.adoc` gives the existing CLI stage workflow.
+`test/regression/modular_branches/README.adoc` adds nested and sequential branches,
 empty arms, scalar merges, and branch-local calls to a shared helper.
-`examples/modular_loops/README.adoc` adds nested loops, simultaneous carried-value
-updates, and repeated use of shared helpers.
-`examples/modular_memory/README.adoc` adds shared and aliased arrays, nested
+`test/regression/modular_loops/README.adoc` adds nested loops, simultaneous
+carried-value updates, and repeated use of shared helpers.
+`test/regression/modular_memory/README.adoc` adds shared and aliased arrays, nested
 loops with memory-dependent conditions, and handshaked loads/stores.
-`examples/modular_library/README.adoc` exports a loop-and-memory helper, builds
+`test/regression/modular_library/README.adoc` exports a loop-and-memory helper, builds
 two callers independently without that helper's body, and links both callers
 to one shared helper instance. Generated Verilog callable packages include typed
 signatures, the capacity-one invocation contract, memory effects and endpoints,
@@ -800,9 +803,10 @@ issue, acceptance, and completion semantics.
 The current scope is random/addressed memory and exposed handshaked ports.
 "Unordered" describes selection of an address/port rather than consumption
 of the next FIFO element. It does not relax alias dependencies or imply
-out-of-order responses. FIFO/ordered-stream access is a future language and
-scheduling extension, separate from internal response/owner storage.
-Its proposed token, concurrent-control, and FIFO lifetime contracts are in
+out-of-order responses. FIFO/ordered-stream access is a separately specified
+extension, with an implemented finite straight-line subset and further planned
+profiles, separate from internal response/owner storage.
+Its token, concurrent-control, and FIFO lifetime contracts are in
 xref:uhls_stream_io_spec.adoc[the stream-I/O draft]. Those rules do not relax
 the addressed-memory ordering contract below.
 
@@ -1470,7 +1474,7 @@ ambiguous call implementation, insufficient interface capacity, and stale IR for
 |Specific early diagnostics; no silent flattening, replication, dropped effects,
 or successful emission of an invalid modular design. Negative control cases
 include loop-body exits, additional latches, and early/multiple returns.
-|A16 |Existing representative examples and OBI/Wishbone wrapper flows
+|A16 |Representative regression cases, examples, and OBI/Wishbone wrapper flows
 |Same defined results and final memory contents, RTL elaborates, driver-visible
 address/control semantics preserved or explicitly migrated and tested.
 |A17 |Timing-independent replacement in the default composition
@@ -1594,8 +1598,8 @@ random seeds with independent request and response delays in the range 0..31
 cycles. Keep a drain phase with eventual readiness. These are regression
 coverage targets, not a mathematical proof of unbounded-stall correctness.
 For memory, zero response delay explicitly includes transfer on the request's
-acceptance edge. Run a canonical nested-loop load/compute/store example with
-shared helpers, aliased arguments, repeated invocations, and reset, combining
+acceptance edge. Run a canonical nested-loop load/compute/store regression case
+with shared helpers, aliased arguments, repeated invocations, and reset, combining
 immediate responses with independently randomized request/response stalls.
 
 For A22, each unbuffered stall gate masks valid and ready together and remains
@@ -1630,7 +1634,7 @@ hardware duplication. Existing tests that require cloned callees or unrolled
 controller timelines must be revised rather than retained as target behavior.
 
 Record compile time, generated IR/RTL size, state/register/FU counts, and
-no-stall latency on the same examples before and after the revision. If PPA
+no-stall latency on the same regression cases before and after the revision. If PPA
 is measured, pin the library, clock constraint, tool version, and synthesis
 options. No area percentage, frequency improvement, or throughput parity is
 claimed without measurements and an agreed budget.
@@ -1659,8 +1663,8 @@ claimed without measurements and an agreed budget.
 . *Complete memory and integration.* Array routing/aliasing, transactional
   adapters and exposed ports, wrapper ownership/reset behavior, generated-unit
   export/import, timing-independent replacement, and A1-A22.
-. *Consolidate.* Remove superseded special cases, update the existing specs
-  and examples, and document measured tradeoffs.
+. *Consolidate.* Remove superseded special cases, update the existing specs,
+  examples, and regression cases, and document measured tradeoffs.
 . *Specify and implement the first stream profile.* Follow
   xref:uhls_stream_io_spec.adoc[the stream-I/O draft]: explicit concurrent
   dispatch/join, multi-port blocking token effects, finite point-to-point FIFOs,

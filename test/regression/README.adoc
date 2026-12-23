@@ -1,0 +1,39 @@
+= Toolchain regressions
+
+These cases exercise complete µhLS workflows across parsing, IR transformations,
+synthesis, linking, HDL generation, and execution. Each case documents its
+coverage and the commands to run from the repository root.
+
+[cols="1,3",options="header"]
+|===
+|Case |Coverage
+|xref:modular_calls/README.adoc[Modular calls]
+|Independent callers sharing one helper instance.
+|xref:modular_branches/README.adoc[Modular branches]
+|Nested and sequential branches, scalar merges, and conditional calls.
+|xref:modular_loops/README.adoc[Modular loops]
+|Retained nested loops, loop-carried values, and shared calls.
+|xref:modular_memory/README.adoc[Modular memory]
+|Addressed loads and stores, shared and aliased arrays, and nested control flow.
+|xref:modular_library/README.adoc[Modular library]
+|Separate callable compilation, package imports, shared dependencies, and memory routing.
+|xref:stream_ordering/README.adoc[Stream ordering]
+|C-derived SPIN deadlock detection, depth/order repairs, and matching RTL FIFO transfers.
+|===
+
+The modular library case provides a runner that builds its artifacts and checks
+both interpreter and Verilator results:
+
+[source,bash]
+----
+./test/regression/modular_library/run.sh
+----
+
+The other modular cases provide step-by-step commands in their READMEs. Generated
+outputs remain in ignored `modular_*_build/` directories at the repository root.
+Those modular cases are run explicitly; `unittest discover` does not execute
+their manual workflows automatically.
+
+The stream ordering case includes a retained-artifact runner and a discoverable
+`test_stream_ordering.py` regression. See its README for SPIN and RTL tool
+requirements and skipped-check behavior.

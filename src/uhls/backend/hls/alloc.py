@@ -8,6 +8,7 @@ import re
 
 from uhls.backend.hls.impl import MemoryPolicy, select_memory_implementation
 from uhls.backend.hls.lib import format_component_spec, parse_component_spec
+from uhls.backend.hls.streams import is_stream_operation, stream_type
 from uhls.backend.hls.memory import is_memory_operation, memory_byte_count, memory_element_type
 from uhls.backend.hls.uhir.model import (
     UHIRConstant,
@@ -39,6 +40,8 @@ _FIXED_ALLOCATIONS = {
     "loop": (_CONTROL_FU, 0, 0),
     "CALL": (_CONTROL_FU, 0, 0),
     "call": (_CONTROL_FU, 0, 0),
+    "pop": (_CONTROL_FU, 0, 0),
+    "push": (_CONTROL_FU, 0, 0),
     "PHI": (_CONTROL_FU, 0, 0),
     "phi": (_CONTROL_FU, 0, 0),
     "PRINT": (_CONTROL_FU, 0, 0),
@@ -55,9 +58,9 @@ _FIXED_ALLOCATIONS = {
 }
 _ALLOCATION_ALGORITHMS = frozenset({"min_delay", "min_ii"})
 _STRUCTURAL_EXECUTABILITY_OPS = frozenset(
-    {"nop", "branch", "loop", "call", "phi", "print", "const", "param", "sel", "ret"}
+    {"nop", "branch", "loop", "call", "phi", "print", "const", "param", "sel", "ret", "pop", "push"}
 ) | _ADAPTER_OPS
-_IMPLICIT_EXECUTABILITY_OPS = frozenset({"br", "cbr", "call", "const", "param", "phi", "print", "ret"})
+_IMPLICIT_EXECUTABILITY_OPS = frozenset({"br", "cbr", "call", "const", "param", "phi", "print", "ret", "pop", "push"})
 
 
 def dummy_executability_graph() -> ExecutabilityGraph:
@@ -466,7 +469,7 @@ def _used_executability_operations(regions: list[UHIRRegion]) -> set[str]:
         if region.kind == "executability":
             continue
         for node in region.nodes:
-            if is_memory_operation(node) and node.attributes.get("class") == _CONTROL_FU:
+            if (is_memory_operation(node) or is_stream_operation(node)) and node.attributes.get("class") == _CONTROL_FU:
                 continue  # Transaction ports do not require a physical memory FU.
             operation = _embedded_executability_opcode(node.opcode)
             if operation is not None:
@@ -524,7 +527,15 @@ def _allocate_region(
     for node in region.nodes:
         rewritten_operands = tuple(value_rewrites.get(operand, operand) for operand in node.operands)
         working_node = UHIRNode(node.id, node.opcode, rewritten_operands, node.result_type, dict(node.attributes))
-        if modular and is_memory_operation(working_node):
+        if is_stream_operation(working_node):
+            if not modular:
+                raise ValueError("blocking streams require modular synthesis")
+            endpoint_type = stream_type(local_value_types.get(working_node.operands[0])) if working_node.operands else None
+            if endpoint_type is None:
+                raise ValueError(f"stream operation '{working_node.id}' requires a directional endpoint parameter")
+            working_node.attributes.update({"class": _CONTROL_FU, "ii": 0, "delay": 0, "stream_type": endpoint_type[1]})
+            allocated_node, adapters = working_node, ()
+        elif modular and is_memory_operation(working_node):
             element = memory_element_type(local_value_types.get(working_node.operands[0])) if working_node.operands else None
             if element is None:
                 raise ValueError(f"modular memory '{working_node.id}' requires a whole-array memref parameter")

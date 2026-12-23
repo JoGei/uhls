@@ -17,6 +17,8 @@ from uhls.middleend.uir import (
     PrintOp,
     ReturnOp,
     StoreOp,
+    PopOp,
+    PushOp,
     UnaryOp,
     format_instruction,
 )
@@ -383,6 +385,10 @@ def _operation_input_names(operation: object) -> tuple[tuple[str, str], ...]:
         for operand in operation.operands:
             if isinstance(operand, str):
                 names.append((operand, "value"))
+    elif isinstance(operation, (PopOp, PushOp)):
+        names.append((operation.endpoint, "stream"))
+        if isinstance(operation, PushOp) and isinstance(operation.value, str):
+            names.append((operation.value, "value"))
     elif isinstance(operation, CondBranchOp):
         if isinstance(operation.cond, str):
             names.append((operation.cond, "value"))

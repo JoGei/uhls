@@ -1,0 +1,90 @@
+= C-derived stream deadlock regression
+
+This case starts with C functions, synthesizes their blocking stream operations
+through the normal µIR, sequencing, allocation, scheduling, binding, and FSM
+passes, then extracts a Promela communication model from the generated
+controllers. It uses no handwritten access sequence in place of those controllers.
+
+`stream_ordering.c` defines a producer that writes `A,A,B,B` and a consumer that
+reads `B,B,A,A`. Both transfer two `u8` tokens on each channel. `A` carries 10 and
+11; `B` carries 20 and 21. The consumer returns their sum, 62.
+
+The stages have typed `uhls_stream_writer_u8` / `uhls_stream_reader_u8` parameters
+and blocking `uhls_stream_write` / `uhls_stream_read` operations. The Python
+runner explicitly connects and concurrently invokes these two distinct stages.
+Ordinary sequential C calls do not imply this concurrent region.
+The µC names remain unchanged; their canonical µIR forms use `ostream<u8>` /
+`istream<u8>` endpoint types and `push` / `pop` operations. Direction and token
+type belong to the endpoint type; blocking until transfer belongs to the
+operation contract. Nonblocking operations remain deferred.
+
+[cols="2,1,1,2",options="header"]
+|===
+|Source |FIFO depth |Safety |Completion
+|`stream_ordering.c` |1 |Proved
+|Counterexample: A is full while the consumer waits for B.
+|Same synthesized stages |2 |Proved
+|Proved: the producer can finish its A burst and reach B.
+|`reordered.c` |1 |Proved
+|Proved: the producer now writes `B,B,A,A`, matching consumer order.
+|===
+
+The negative regression succeeds only when SPIN finds and replays the expected
+failure. A watchdog timeout in simulation is separate supporting evidence, not
+the deadlock proof. The clocked model keeps taking edges in the blocked state,
+so completion is checked with LTL in addition to safety.
+
+== Run and inspect
+
+From the repository root, with SPIN 6.5.2 or newer supported 6.x and a C compiler:
+
+[source,bash]
+----
+.venv/bin/python test/regression/stream_ordering/run.py
+----
+
+The runner uses `spin` and `cc` from `PATH`. Select explicit executables with
+`UHLS_SPIN` / `UHLS_CC` or `--spin` / `--cc`; `--output` changes the default
+`stream_ordering_build/` output directory. Missing tools, unknown results, or
+unexpected proof outcomes fail the command.
+
+Saved artifacts include each stage's µIR/µhIR, the generated `model.pml`, and
+`composition.json` with FSM identities, function/node mappings, counts, FIFO
+depths, assumptions, and model digest. Each SPIN run also retains its report,
+commands, logs, and any counterexample trail and replay. Only passing compositions
+receive `design.uglir` and `design.v` from this runner.
+
+To run the discoverable end-to-end tests, including Verilator when installed:
+
+[source,bash]
+----
+PYTHONPATH=src .venv/bin/python -m unittest -v test.regression.test_stream_ordering
+----
+
+The SPIN checks exercise ASAP/binary and ALAP/one-hot synthesis. The RTL tests
+check the original deadlock and both repairs, token contents/order, completion
+results, held responses, repeated invocations, and reset with a queued token.
+When SPIN is available, its generated-model simulation and RTL must agree on
+FIFO occupancy and transfers at every edge from the first to last token transfer,
+including idle edges. Tests needing unavailable external tools are skipped.
+
+== Scope
+
+This first composition profile has endpoint-only parameters, straight-line
+stages, fixed finite operation counts, and no calls, loops, branches, addressed
+memory, imports, or overlapping invocations. FIFO storage is registered, with no
+empty bypass or same-edge replacement into a full FIFO. The ordinary reference
+interpreter does not yet execute stream effects and reports this explicitly.
+
+The model retains actual control and scheduled progress. It omits datapath values
+after checking they cannot affect communication. Its proof covers one reset-free
+activation with eager stage dispatch and response retirement; payload arithmetic
+and unrestricted RTL equivalence are outside that proof. RTL simulation covers
+additional reset and payload behavior. Automatic counterexample-to-stimulus
+generation remains deferred.
+
+The structural `compose_stream_region` API itself does not run SPIN. The RTL
+regression deliberately uses it for the failing case too. Production verification
+gating, source-level concurrent syntax, runtime stream loops, and stream-capable
+callable packages remain further work. See
+xref:../../../doc/uhls_stream_io_spec.adoc[the stream I/O specification].

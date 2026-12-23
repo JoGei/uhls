@@ -21,6 +21,8 @@ from .ops import (
     PrintOp,
     ReturnOp,
     StoreOp,
+    PopOp,
+    PushOp,
     UnaryOp,
 )
 from .types import type_name
@@ -62,6 +64,10 @@ def format_instruction(instruction: Any) -> str:
         )
     if isinstance(instruction, StoreOp):
         return f"store {instruction.array}[{format_operand(instruction.index)}], {format_operand(instruction.value)}"
+    if isinstance(instruction, PopOp):
+        return f"{instruction.dest}:{type_name(instruction.type)} = pop {instruction.endpoint}"
+    if isinstance(instruction, PushOp):
+        return f"push {instruction.endpoint}, {format_operand(instruction.value)}"
     if isinstance(instruction, PhiOp):
         incoming = ", ".join(
             f"{item.pred}: {format_operand(item.value)}"

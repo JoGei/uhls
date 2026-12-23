@@ -6,6 +6,7 @@ from math import ceil, log2
 import re
 from typing import Any
 
+from uhls.backend.hls.streams import is_stream_operation, stream_endpoint, stream_type
 from uhls.backend.hls.memory import (
     MEM_ADDRESS_TYPE, MEM_CONTEXT_TYPE, is_memory_operation, memory_byte_count,
     memory_endpoint,
@@ -477,6 +478,7 @@ def _add_callable_ports(lowered: UGLIRDesign, design: UHIRDesign, controller) ->
     for port in controller.outputs:
         if port.name not in {"req_ready", "resp_valid"}:
             lowered.outputs.append(UGLIRPort("output", port.name, port.type))
+    _add_callable_stream_ports(lowered, design, controller)
     for region in design.regions:
         for node in region.nodes:
             if is_memory_operation(node):
@@ -499,6 +501,34 @@ def _add_callable_ports(lowered: UGLIRDesign, design: UHIRDesign, controller) ->
     names = [port.name for port in [*lowered.inputs, *lowered.outputs]]
     if len(names) != len(set(names)):
         raise ValueError(f"callable '{design.name}' has colliding data and handshake port names")
+
+
+def _add_callable_stream_ports(lowered, design, controller) -> None:
+    source = next(node for region in design.regions for node in region.nodes if node.attributes.get("role") == "source")
+    codes = {state.name: state.attributes["code"] for state in controller.states}
+    nodes = {node.id: (region, node) for region in design.regions for node in region.nodes}
+    for parameter, type_name in zip(source.attributes.get("params", ()), source.attributes.get("param_types", ()), strict=True):
+        endpoint_type = stream_type(type_name)
+        if endpoint_type is None:
+            continue
+        direction, element = endpoint_type
+        name = f"{stream_endpoint(parameter)}_data"
+        if direction == "in":
+            lowered.inputs.append(UGLIRPort("input", name, element))
+            continue
+        lowered.outputs.append(UGLIRPort("output", name, element))
+        expression = f"0:{element}"
+        for emit in reversed(controller.emits):
+            node_id = emit.attributes.get("stream_node")
+            if node_id not in nodes:
+                continue
+            region, node = nodes[node_id]
+            if node.opcode != "push" or node.operands[0] != parameter:
+                continue
+            condition = _controller_emit_condition(controller, emit, codes, controller)
+            value = _resolve_value_signal(design, node.operands[1], None, region=region)
+            expression = f"({condition}) ? ({value}) : ({expression})"
+        lowered.assigns.append(UGLIRAssign(name, expression))
 
 
 def _add_callable_memory_ports(lowered, design, region, node) -> None:
@@ -1016,7 +1046,10 @@ def _controller_output_expr(controller, port_name: str, state_code: dict[str, in
     ]
     if not active_states:
         return "false"
-    expr = " | ".join(active_states)
+    # Each offer is a complete conjunction. Verilog bitwise OR binds more
+    # tightly than logical AND, so repeated uses of one stream port must keep
+    # their independent guards grouped.
+    expr = active_states[0] if len(active_states) == 1 else " | ".join(f"({condition})" for condition in active_states)
     if controller.attributes.get("capacity") == 1:
         return f"!rst & ({expr})"
     return expr
@@ -3574,6 +3607,8 @@ def _node_value_expr(
     consumer_start: int | None = None,
     region=None,
 ) -> str | None:
+    if _is_modular_local(design) and node.opcode == "pop":
+        return f"{stream_endpoint(node.operands[0])}_data"
     if _is_modular_local(design) and node.opcode == "load":
         return f"{memory_endpoint(node)}_rdata"
     if _is_modular_local(design) and node.opcode in {"branch", "loop"}:

@@ -24,6 +24,8 @@ from uhls.middleend.uir.ops import (
     PrintOp,
     ReturnOp,
     StoreOp,
+    PopOp,
+    PushOp,
     UnaryOp,
 )
 from uhls.middleend.uir.values import IncomingValue, Literal, Parameter
@@ -32,7 +34,7 @@ _FUNC_RE = re.compile(r"^func\s+([A-Za-z_]\w*)\((.*)\)\s*->\s*([A-Za-z0-9_\[\]]+
 _LOCAL_RE = re.compile(r"^local\s+([A-Za-z_][\w$]*)\[(\d+)\]:([A-Za-z0-9_\[\]]+)$")
 _BLOCK_RE = re.compile(r"^block\s+([A-Za-z_]\w*):$")
 _ASSIGN_RE = re.compile(r"^([A-Za-z_]\w*):([A-Za-z0-9_\[\]]+)\s*=\s*(.+)$")
-_PARAM_RE = re.compile(r"^([A-Za-z_]\w*):([A-Za-z0-9_\[\]]+)$")
+_PARAM_RE = re.compile(r"^([A-Za-z_]\w*):([A-Za-z0-9_\[\]]+|[io]stream<\s*[A-Za-z0-9_]+\s*>)$")
 _ARRAY_REF_RE = re.compile(r"^([A-Za-z_][\w$]*)\[(.+)\]$")
 _CALL_RE = re.compile(r"^call\s+([A-Za-z_]\w*)\((.*)\)$")
 _LOWERED_CALL_RE = re.compile(r"^call\s+([A-Za-z_]\w*)\s*,\s*(\d+)$")
@@ -178,6 +180,11 @@ def _parse_operation(text: str, line_number: int) -> object:
         ref_text, value_text = _split_once_top_level(text[6:], ",")
         array, index = _parse_array_ref(ref_text.strip(), line_number)
         return StoreOp(array, _parse_operand(index), _parse_operand(value_text))
+    if text.startswith("push "):
+        parts = _split_top_level(text[len("push "):])
+        if len(parts) != 2 or not re.fullmatch(r"[A-Za-z_]\w*", parts[0].strip()):
+            raise IRParseError(f"invalid push syntax at line {line_number}")
+        return PushOp(parts[0].strip(), _parse_operand(parts[1]))
     if text.startswith("param "):
         parts = _split_top_level(text[6:])
         if len(parts) != 2:
@@ -194,6 +201,11 @@ def _parse_operation(text: str, line_number: int) -> object:
         raise IRParseError(f"unsupported IR syntax at line {line_number}: {text!r}")
 
     dest, type_hint, expr = match.groups()
+    if expr.startswith("pop "):
+        endpoint = expr[len("pop "):].strip()
+        if not re.fullmatch(r"[A-Za-z_]\w*", endpoint):
+            raise IRParseError(f"invalid pop endpoint at line {line_number}")
+        return PopOp(dest, type_hint, endpoint)
     if expr.startswith("const "):
         operand = _parse_operand(expr[6:])
         if isinstance(operand, Literal):

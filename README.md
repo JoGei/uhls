@@ -170,13 +170,13 @@ The fastest way to explore the tool is to run the repository-local CLI:
 ```
 
 A minimal C-to-RTL flow now preserves callable function units. The
-[modular_calls example](examples/modular_calls/README.adoc) has two different
-callers sharing one `helper` instance. Run this from the repository root:
+[modular_calls regression case](test/regression/modular_calls/README.adoc)
+has two different callers sharing one `helper` instance. Run this from the repository root:
 
 ```bash
 export UHLS_ROOT="$PWD"
 mkdir -p modular_calls_build
-./uhls parse examples/modular_calls/modular_calls.c -o modular_calls_build/input.uir
+./uhls parse test/regression/modular_calls/modular_calls.c -o modular_calls_build/input.uir
 ./uhls run modular_calls_build/input.uir --function modular_calls --arg x_0=3
 ./uhls seq modular_calls_build/input.uir --top modular_calls -o modular_calls_build/seq.uhir
 ./uhls alloc modular_calls_build/seq.uhir -exg src/uhls/backend/hls/impl/generic/gen.uhlslib.json -o modular_calls_build/alloc.uhir
@@ -196,22 +196,30 @@ component library supplies the arithmetic HDL dependencies.
 The current executable increment supports scalar procedures with nested and
 sequential branches and loops, scalar merges, and acyclic direct calls. Each branch runs
 only its selected arm, including calls to shared helpers. See the runnable
-[modular branches example](examples/modular_branches/README.adoc).
-The [modular loops example](examples/modular_loops/README.adoc) adds retained
-loops with atomic carried-value updates and one active iteration at a time.
+[modular branches regression case](test/regression/modular_branches/README.adoc).
+The [modular loops regression case](test/regression/modular_loops/README.adoc)
+adds retained loops with atomic carried-value updates and one active iteration at a time.
 Canonical control is required: loops exit through their header condition and
 functions have one final return. Early returns and other noncanonical control
-are rejected. The [modular memory example](examples/modular_memory/README.adoc)
+are rejected. The [modular memory regression case](test/regression/modular_memory/README.adoc)
 adds addressed loads/stores, aliased array arguments, and shared helpers with
 separate memory request/response handshakes, including same-cycle completion.
-The [modular library example](examples/modular_library/README.adoc) exports a
-loop-and-memory helper, compiles callers without its body, and links independently
+The [modular library regression case](test/regression/modular_library/README.adoc)
+exports a loop-and-memory helper, compiles callers without its body, and links independently
 exported callers to one shared helper. Run its build and software/RTL checks with
-`./examples/modular_library/run.sh`. Local arrays and pipelined invocation
+`./test/regression/modular_library/run.sh`. Local arrays and pipelined invocation
 remain subsequent increments. Scheduling diagnoses unsupported constructs. Inlining and unrolling
 are explicit source transformations, and `bind --flatten` is reserved for old
 static artifacts. See the [modular synthesis specification](doc/uhls_modular_synth_spec.adoc)
 for the broader requirements and acceptance goals.
+
+The [stream ordering regression](test/regression/stream_ordering/README.adoc)
+synthesizes straight-line C stages with typed blocking stream ports, connects
+them through registered FIFOs, and extracts their controller behavior for SPIN.
+It detects an ordering deadlock and verifies repairs by FIFO depth or source
+access order. Its runner saves the generated models, reports, and passing RTL;
+the tests also compare model and RTL transfers. See the
+[stream I/O specification](doc/uhls_stream_io_spec.adoc) for the current limits.
 
 Optional outer bus adapters use the existing commands:
 

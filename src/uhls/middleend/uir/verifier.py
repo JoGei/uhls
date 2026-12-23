@@ -7,7 +7,7 @@ from typing import Any
 
 from .function import Function
 from .module import Module
-from .types import ArrayType, coerce_scalar_type, normalize_type
+from .types import ArrayType, StreamType, coerce_scalar_type, normalize_type
 from .types import type_name
 from .values import IncomingValue, Literal, Parameter, Variable
 
@@ -35,6 +35,7 @@ _VALUE_OPS = frozenset(
         "gt",
         "ge",
         "load",
+        "pop",
         "phi",
         "call",
     }
@@ -92,6 +93,9 @@ def verify_function(
             f"function '{function.name}' entry block '{function.entry}' does not exist"
         )
 
+    if isinstance(normalize_type(function.return_type), StreamType):
+        raise IRVerificationError("stream endpoints cannot be function results")
+
     symbol_types: dict[str, Any] = {}
     param_names: set[str] = set()
     for parameter in function.params:
@@ -118,7 +122,7 @@ def verify_function(
             raise IRVerificationError(
                 f"function '{function.name}' local array '{local_name}' is missing an element type"
             )
-        if isinstance(element_type, ArrayType):
+        if isinstance(element_type, (ArrayType, StreamType)):
             raise IRVerificationError(
                 f"function '{function.name}' local array '{local_name}' must use a scalar element type"
             )
@@ -240,7 +244,7 @@ def _verify_instruction(
     if opcode == "call" and not allow_calls:
         raise IRVerificationError(f"function '{function_name}' uses disallowed 'call' in block '{block_label}'")
 
-    if opcode not in _VALUE_OPS and opcode not in {"store", "param", "print"}:
+    if opcode not in _VALUE_OPS and opcode not in {"store", "push", "param", "print"}:
         raise IRVerificationError(f"block '{block_label}' uses unsupported opcode '{opcode}'")
 
     if opcode in _VALUE_OPS:
@@ -253,9 +257,28 @@ def _verify_instruction(
                 raise IRVerificationError(f"opcode '{opcode}' in block '{block_label}' is missing a result type")
         if ssa_mode and dest in defined_names:
             raise IRVerificationError(f"SSA value '{dest}' is defined more than once")
+        if isinstance(symbol_types.get(dest), StreamType):
+            raise IRVerificationError(f"stream endpoint '{dest}' cannot be assigned a scalar result")
+        if isinstance(normalize_type(result_type), StreamType):
+            raise IRVerificationError("stream endpoints must be function parameters, not instruction results")
         defined_names.add(dest)
         if result_type is not None:
             symbol_types[dest] = result_type
+
+    if opcode in {"pop", "push"}:
+        endpoint = getattr(instruction, "endpoint", None)
+        endpoint_type = symbol_types.get(endpoint) if isinstance(endpoint, str) else None
+        direction = "in" if opcode == "pop" else "out"
+        if not isinstance(endpoint_type, StreamType) or endpoint_type.direction != direction:
+            required_type = "istream<T>" if direction == "in" else "ostream<T>"
+            raise IRVerificationError(f"{opcode} requires a named {required_type} endpoint in block '{block_label}'")
+        if opcode == "pop":
+            value_type = getattr(instruction, "type", None)
+        else:
+            value_type = _require_operand(getattr(instruction, "value", None), symbol_types, block_label, opcode)
+        if value_type is None or type_name(value_type) != type_name(endpoint_type.element_type):
+            raise IRVerificationError(f"{opcode} element type mismatch in block '{block_label}'; use an explicit scalar cast")
+        return
 
     if opcode == "const":
         return
@@ -308,9 +331,13 @@ def _verify_instruction(
             )
         return
     if opcode == "load":
+        if isinstance(symbol_types.get(getattr(instruction, "array", None)), StreamType):
+            raise IRVerificationError("stream endpoints cannot be indexed as memory")
         _require_operand(getattr(instruction, "index", None), symbol_types, block_label, opcode)
         return
     if opcode == "store":
+        if isinstance(symbol_types.get(getattr(instruction, "array", None)), StreamType):
+            raise IRVerificationError("stream endpoints cannot be indexed as memory")
         _require_operand(getattr(instruction, "index", None), symbol_types, block_label, opcode)
         _require_operand(getattr(instruction, "value", None), symbol_types, block_label, opcode)
         return
@@ -344,13 +371,21 @@ def _verify_return(terminator: Any, return_type: Any, symbol_types: dict[str, An
 def _require_operand(operand: Any, symbol_types: dict[str, Any], block_label: str, opcode: str) -> Any:
     if operand is None:
         raise IRVerificationError(f"opcode '{opcode}' in block '{block_label}' is missing an operand")
-    return _operand_type(operand, symbol_types)
+    operand_type = _operand_type(operand, symbol_types)
+    if isinstance(operand_type, StreamType) and opcode != "call":
+        raise IRVerificationError(f"opcode '{opcode}' cannot use a stream endpoint as a scalar")
+    return operand_type
 
 
 def _operand_type(operand: Any, symbol_types: dict[str, Any]) -> Any | None:
     if isinstance(operand, Literal):
         return operand.type
     if isinstance(operand, (Parameter, Variable)):
+        declared_type = symbol_types.get(operand.name)
+        if isinstance(declared_type, StreamType):
+            if operand.type is not None and type_name(operand.type) != type_name(declared_type):
+                raise IRVerificationError(f"stream endpoint '{operand.name}' has a mismatched operand type")
+            return declared_type
         if operand.type is not None:
             return operand.type
         return symbol_types.get(operand.name)

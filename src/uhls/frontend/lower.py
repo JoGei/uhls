@@ -21,6 +21,9 @@ from uhls.middleend.uir import (
     PrintOp,
     ReturnOp,
     StoreOp,
+    PopOp,
+    StreamType,
+    PushOp,
     UnaryOp,
     Variable,
     type_name,
@@ -128,6 +131,11 @@ class _FunctionLowerer:
             return None
 
         if isinstance(statement, ast.ExprStmt):
+            if isinstance(statement.expr, ast.CallExpr) and statement.expr.callee == "uhls_stream_write":
+                endpoint, value = statement.expr.args
+                assert isinstance(endpoint, ast.VarRef)
+                current.instructions.append(PushOp(endpoint.name, self.lower_expr(value, current)))
+                return current
             if isinstance(statement.expr, ast.CallExpr) and statement.expr.callee == "uhls_printf":
                 self.lower_printf(statement.expr, current)
                 return current
@@ -201,9 +209,20 @@ class _FunctionLowerer:
             current.instructions.append(LoadOp(temp, target_type, self.resolve_array_name(expr.name), index))
             return Variable(temp, target_type)
         if isinstance(expr, ast.CallExpr):
+            if expr.callee == "uhls_stream_read":
+                endpoint = expr.args[0]
+                assert isinstance(endpoint, ast.VarRef)
+                result_type = self.info.expr_types[id(expr)]
+                temp = self.new_temp()
+                current.instructions.append(PopOp(temp, result_type, endpoint.name))
+                return Variable(temp, result_type)
             operands: list[object] = []
             signature = self.info.signatures[expr.callee]
             for arg, param_type in zip(expr.args, signature.param_types, strict=True):
+                if isinstance(param_type, StreamType):
+                    assert isinstance(arg, ast.VarRef)
+                    operands.append(Variable(arg.name, param_type))
+                    continue
                 if isinstance(param_type, ArrayType):
                     assert isinstance(arg, ast.VarRef)
                     operands.append(Variable(self.resolve_array_name(arg.name), param_type))

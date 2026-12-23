@@ -23,7 +23,7 @@ From the repository root, build the existing stages with the generic library:
 ----
 export UHLS_ROOT="$PWD"
 mkdir -p modular_loops_build
-./uhls parse examples/modular_loops/modular_loops.c -o modular_loops_build/input.uir
+./uhls parse test/regression/modular_loops/modular_loops.c -o modular_loops_build/input.uir
 ./uhls run modular_loops_build/input.uir --function main
 ./uhls seq modular_loops_build/input.uir --top modular_loops -o modular_loops_build/seq.uhir
 ./uhls alloc modular_loops_build/seq.uhir -exg src/uhls/backend/hls/impl/generic/gen.uhlslib.json -o modular_loops_build/alloc.uhir

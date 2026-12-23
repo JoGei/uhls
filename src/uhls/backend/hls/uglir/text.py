@@ -23,6 +23,7 @@ from .model import (
 )
 
 _IDENT_RE = r"[A-Za-z_][\w$]*"
+_TYPED_INT_RE = re.compile(r"(?<![\w$])(-?\d+):(i|u)(\d+)\b")
 _RESOURCE_VALUE_RE = r"[A-Za-z_][\w$]*(?:<[^>\n]+>)?"
 _DESIGN_RE = re.compile(rf"^design\s+({_IDENT_RE})$")
 _MODULE_RE = re.compile(rf"^module\s+({_IDENT_RE})\s*\{{$")
@@ -609,7 +610,8 @@ def _split_seq_target(target: str) -> tuple[str, str | None]:
 
 def _validate_uglir_expr_identifiers(expr: str, signal_names: set[str], prefix: str) -> None:
     allowed = signal_names | {"true", "false"}
-    for ident in _UGLIR_EXPR_IDENT_RE.findall(expr):
+    # Literal type suffixes are not signal references (including in enables).
+    for ident in _UGLIR_EXPR_IDENT_RE.findall(_TYPED_INT_RE.sub("", expr)):
         if ident not in allowed:
             raise UGLIRParseError(f"{prefix} references unknown signal")
 

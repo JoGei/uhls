@@ -20,6 +20,8 @@ from uhls.middleend.uir import (
     PrintOp,
     ReturnOp,
     StoreOp,
+    PopOp,
+    PushOp,
     UnaryOp,
     Variable,
 )
@@ -83,7 +85,8 @@ def DCEPass():
 
 
 def _has_side_effects(instruction: object) -> bool:
-    return isinstance(instruction, (CallOp, PrintOp, StoreOp, ParamOp))
+    # A blocking read consumes a token even when its scalar result is unused.
+    return isinstance(instruction, (CallOp, PrintOp, StoreOp, ParamOp, PopOp, PushOp))
 
 
 def _instruction_uses(instruction: object) -> set[str]:
@@ -97,6 +100,8 @@ def _instruction_uses(instruction: object) -> set[str]:
         return _operand_names(instruction.index)
     if isinstance(instruction, StoreOp):
         return _operand_names(instruction.index) | _operand_names(instruction.value)
+    if isinstance(instruction, PushOp):
+        return _operand_names(instruction.value)
     if isinstance(instruction, CallOp):
         used: set[str] = set()
         for operand in instruction.operands:

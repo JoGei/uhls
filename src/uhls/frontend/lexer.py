@@ -22,6 +22,12 @@ KEYWORDS = {
     "uint32_t",
     "void",
 }
+STREAM_TYPE_KEYWORDS = {
+    f"uhls_stream_{direction}_{element}"
+    for direction in ("reader", "writer")
+    for element in ("i1", "i8", "i16", "i32", "u8", "u16", "u32")
+}
+KEYWORDS.update(STREAM_TYPE_KEYWORDS)
 
 _TWO_CHAR_TOKENS = {"<=", ">=", "==", "!=", "<<", ">>", "++", "--"}
 _ONE_CHAR_TOKENS = set("(){}[];,=+-*/%~!&|^<>")

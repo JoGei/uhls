@@ -21,7 +21,7 @@ output directory for these artifacts:
 ----
 export UHLS_ROOT="$PWD"
 mkdir -p modular_calls_build
-./uhls parse examples/modular_calls/modular_calls.c -o modular_calls_build/input.uir
+./uhls parse test/regression/modular_calls/modular_calls.c -o modular_calls_build/input.uir
 ./uhls run modular_calls_build/input.uir --function main
 ./uhls seq modular_calls_build/input.uir --top modular_calls -o modular_calls_build/seq.uhir
 ./uhls alloc modular_calls_build/seq.uhir -exg src/uhls/backend/hls/impl/generic/gen.uhlslib.json -o modular_calls_build/alloc.uhir
@@ -73,12 +73,12 @@ for each invocation. Continuous handshake, stall, and reset checks live in
 `test/backend/test_modular_rtl.py`, `test_modular_concurrency.py`, and
 `test_modular_timing.py`.
 
-The xref:../modular_branches/README.adoc[modular branches example] additionally
+The xref:../modular_branches/README.adoc[modular branches regression] additionally
 exercises nested and sequential branches with calls to a shared helper.
-The xref:../modular_loops/README.adoc[modular loops example] adds nested loops
+The xref:../modular_loops/README.adoc[modular loops regression] adds nested loops
 with carried values and shared-helper calls. The
-xref:../modular_memory/README.adoc[modular memory example] adds handshaked
+xref:../modular_memory/README.adoc[modular memory regression] adds handshaked
 loads/stores and aliased array arguments. The
-xref:../modular_library/README.adoc[modular library example] exports and imports
+xref:../modular_library/README.adoc[modular library regression] exports and imports
 callable packages while retaining one helper shared by independent callers.
 Pipelined invocation remains a further increment.

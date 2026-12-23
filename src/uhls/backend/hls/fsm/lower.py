@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 from uhls.utils.graph import topological_sort
+from uhls.backend.hls.streams import is_stream_operation, stream_endpoint, stream_type
 from uhls.backend.hls.memory import is_memory_operation, memory_endpoint
 from uhls.backend.hls.uhir.timing import TimingExpr
 from uhls.backend.hls.uhir.model import (
@@ -102,7 +103,23 @@ def _validate_modular_bind_timing(design: UHIRDesign) -> None:
                     raise ValueError(f"modular node '{node.id}' must declare a non-negative integer {name}")
             if node.attributes["end"] < node.attributes["start"]:
                 raise ValueError(f"modular node '{node.id}' has end < start")
-            if is_memory_operation(node):
+            if is_stream_operation(node):
+                endpoint = stream_endpoint(node.operands[0])
+                if not dependency_control or node.attributes.get("timing") != "stream" or node.attributes.get("handshake") != "ready_valid":
+                    raise ValueError(f"stream operation '{node.id}' requires dependency control and ready_valid timing")
+                if node.attributes.get("capacity") != 1 or node.attributes.get("completion") != f"fire_{endpoint}":
+                    raise ValueError(f"stream operation '{node.id}' has a stale completion contract")
+                for name in ("delay", "ii"):
+                    value = node.attributes.get(name)
+                    if not isinstance(value, TimingExpr) or str(value) != f"symb_{name}_{node.id}":
+                        raise ValueError(f"stream operation '{node.id}' has stale {name}; rerun scheduling")
+                if node.attributes["start"] != 0 or node.attributes["end"] != 0 or "bind" in node.attributes or "capture_step" in node.attributes:
+                    raise ValueError(f"stream operation '{node.id}' must be an event without a fixed capture step")
+                if node.opcode == "pop" and not isinstance(node.attributes.get("result_register"), str):
+                    raise ValueError(f"stream read '{node.id}' requires owned result storage")
+                if node.opcode == "push" and "result_register" in node.attributes:
+                    raise ValueError(f"stream write '{node.id}' cannot declare result storage")
+            elif is_memory_operation(node):
                 if not dependency_control:
                     raise ValueError(f"modular memory operation '{node.id}' requires dependency control")
                 if node.attributes.get("timing") != "memory" or node.attributes.get("handshake") != "req_resp":
@@ -153,7 +170,7 @@ def _validate_modular_bind_timing(design: UHIRDesign) -> None:
             register = node.attributes.get("result_register")
             if register is not None and not isinstance(register, str):
                 raise ValueError(f"modular node '{node.id}' has an invalid result_register")
-            if register is not None and node.opcode not in {"call", "branch", "loop"} and not is_memory_operation(node) and not is_loop_carry(node):
+            if register is not None and node.opcode not in {"call", "branch", "loop"} and not is_memory_operation(node) and not is_stream_operation(node) and not is_loop_carry(node):
                 capture_step = node.attributes.get("capture_step")
                 if type(capture_step) is not int or capture_step < node.attributes["start"]:
                     raise ValueError(f"modular node '{node.id}' must declare capture_step >= start")
@@ -169,12 +186,12 @@ def _validate_modular_bind_timing(design: UHIRDesign) -> None:
                 phases[consumer.attributes["phase"]].append(consumer)
                 for predecessor in predecessors:
                     producer = nodes[predecessor]
-                    if producer.attributes["phase"] != consumer.attributes["phase"] or producer.opcode in {"call", "branch", "loop"} or is_memory_operation(producer):
+                    if producer.attributes["phase"] != consumer.attributes["phase"] or producer.opcode in {"call", "branch", "loop"} or is_memory_operation(producer) or is_stream_operation(producer):
                         continue
                     if consumer.attributes["start"] < producer.attributes["start"] + producer.attributes["delay"]:
                         raise ValueError(f"modular schedule violates dependency '{region.id}/{predecessor} -> {node_id}'")
             for phase, members in phases.items():
-                if any(node.opcode in {"call", "branch", "loop"} or is_memory_operation(node) for node in members) and len(members) != 1:
+                if any(node.opcode in {"call", "branch", "loop"} or is_memory_operation(node) or is_stream_operation(node) for node in members) and len(members) != 1:
                     raise ValueError(f"modular region '{region.id}' phase {phase} must isolate one call, branch, loop or memory operation")
 
 
@@ -250,7 +267,7 @@ def _build_dependency_modular_controller(region: UHIRRegion, encoding: str, *, r
         for key in phases
     }
     issued_names = {node.id: allocate(f"issued_{node.id}") for node in ordered_nodes if node.opcode == "call" or is_memory_operation(node)}
-    done_names = {node.id: allocate(f"completed_{node.id}") for node in ordered_nodes if node.opcode in {"call", "branch"} or is_memory_operation(node)}
+    done_names = {node.id: allocate(f"completed_{node.id}") for node in ordered_nodes if node.opcode in {"call", "branch"} or is_memory_operation(node) or is_stream_operation(node)}
     branches = [node for node in ordered_nodes if node.opcode == "branch"]
     loops = [node for node in ordered_nodes if node.opcode == "loop"]
     started_names = {node.id: allocate(f"started_{node.id}") for node in branches}
@@ -276,6 +293,8 @@ def _build_dependency_modular_controller(region: UHIRRegion, encoding: str, *, r
     for node in ordered_nodes:
         if node.opcode == "call" or is_memory_operation(node):
             progress_by_region[node_regions[node.id]].extend((issued_names[node.id], done_names[node.id]))
+        elif is_stream_operation(node):
+            progress_by_region[node_regions[node.id]].append(done_names[node.id])
         elif node.opcode == "branch":
             progress_by_region[node_regions[node.id]].extend((started_names[node.id], selector_names[node.id], done_names[node.id]))
         elif node.opcode == "loop":
@@ -290,7 +309,7 @@ def _build_dependency_modular_controller(region: UHIRRegion, encoding: str, *, r
             return f"{loop_states[node.id]} == 4"
         if is_loop_carry(node):
             return "true"  # Entry/commit installed this iteration's carry value.
-        if node.opcode in {"call", "branch"} or is_memory_operation(node):
+        if node.opcode in {"call", "branch"} or is_memory_operation(node) or is_stream_operation(node):
             return done_names[node.id]
         step = node.attributes.get("capture_step", node.attributes["end"])
         return f"{counter_names[node_regions[node_id], node.attributes['phase']]} >= {step + 2}"
@@ -353,6 +372,32 @@ def _build_dependency_modular_controller(region: UHIRRegion, encoding: str, *, r
         emits.append(UHIRControllerEmit("RUN", response))
         inputs.extend((UHIRPort("input", f"{endpoint}_req_ready", "i1"), UHIRPort("input", f"{endpoint}_resp_valid", "i1")))
         outputs.extend((UHIRPort("output", f"{endpoint}_req_valid", "i1"), UHIRPort("output", f"{endpoint}_resp_ready", "i1")))
+    for parameter, type_name in zip(source.attributes.get("params", ()), source.attributes.get("param_types", ()), strict=True):
+        endpoint_type = stream_type(type_name)
+        if endpoint_type is None:
+            continue
+        endpoint = stream_endpoint(parameter)
+        incoming, outgoing = ("valid", "ready") if endpoint_type[0] == "in" else ("ready", "valid")
+        inputs.append(UHIRPort("input", f"{endpoint}_{incoming}", "i1"))
+        outputs.append(UHIRPort("output", f"{endpoint}_{outgoing}", "i1"))
+    for node in ordered_nodes:
+        if not is_stream_operation(node):
+            continue
+        done = done_names[node.id]
+        registers.append(f"{done}:i1")
+        completed[node_regions[node.id]].append(done)
+        deps = conjoin(available(node_id) for node_id in predecessors[node.id])
+        endpoint = stream_endpoint(node.operands[0])
+        offer = f"!{done} && ({deps})"
+        signal = "ready" if node.opcode == "pop" else "valid"
+        emits.append(UHIRControllerEmit("RUN", {
+            "when": offer, f"{endpoint}_{signal}": True, "stream_node": node.id,
+        }))
+        transfer = {"when": f"({offer}) && {endpoint}_valid && {endpoint}_ready", "update": (f"{done}<-1",)}
+        register = node.attributes.get("result_register")
+        if isinstance(register, str):
+            transfer.update(capture=(f"{register}<-{node.id}",), latch=(register,))
+        emits.append(UHIRControllerEmit("RUN", transfer))
     for node in branches:
         completed[node_regions[node.id]].append(done_names[node.id])
     for node in loops:

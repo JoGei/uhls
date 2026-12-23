@@ -7,7 +7,7 @@
 .tldr:
 [quote]
 ____
-µC is a small, structured C subset for µhLS. Kernel code uses fixed-width integers, fixed-size arrays, declarations, assignments, `if` / `else`, `return`, and canonical `for` loops, and lowers deterministically to scalar-SSA µIR with explicit branches and `load` / `store`. The integrated testbench form additionally allows `main(void) -> int32_t`, local arrays, direct kernel calls, and `uhls_printf(...)` lowering to `print`.
+µC is a small, structured C subset for µhLS. Kernel code uses fixed-width integers, fixed-size arrays, declarations, assignments, `if` / `else`, `return`, and canonical `for` loops, and lowers deterministically to scalar-SSA µIR with explicit branches and `load` / `store`. Typed stream endpoint parameters and blocking read/write builtins lower to dedicated stream operations. The integrated testbench form additionally allows `main(void) -> int32_t`, local arrays, direct kernel calls, and `uhls_printf(...)` lowering to `print`.
 ____
 
 µC is the restricted source language of µhLS.
@@ -65,7 +65,7 @@ xref:uhls_modular_synth_spec.adoc[the modular synthesis specification].
 
 == Types
 
-µC supports only a small set of scalar integer and array types.
+µC supports a small set of scalar integer, array, and directional stream endpoint types.
 
 Supported scalar types:
 
@@ -77,6 +77,20 @@ Supported aggregate-like types:
 
 * fixed-size local arrays, for example `int32_t A[16];`
 * array parameters, for example `int32_t A[16]`
+
+Stream endpoint parameter types:
+
+* `uhls_stream_reader_T` for an input endpoint
+* `uhls_stream_writer_T` for an output endpoint
+
+Here `T` is one of `i1`, `i8`, `i16`, `i32`, `u8`, `u16`, or `u32`;
+for example, `uhls_stream_reader_u8 input`. These are built-in µC spellings,
+not user-defined typedefs. Endpoints are not scalar values or addressed memory.
+They cannot be local variables, arrays, function results, indexed objects, or
+operands of scalar arithmetic or casts. An endpoint has a fixed direction and
+element type throughout its lifetime. These map to µIR `istream<T>` and
+`ostream<T>` respectively. The types specify direction and token type; the
+access builtins define blocking behavior.
 
 Not supported:
 
@@ -94,6 +108,7 @@ Not supported:
 
 * scalar function parameters
 * array function parameters
+* directional stream endpoint function parameters
 * scalar local variables
 * fixed-size local arrays
 
@@ -109,13 +124,12 @@ These restrictions ensure that memory can be lowered cleanly into explicit array
 
 == Expressions
 
-µC expressions are side-effect free.
-
-This means that expressions may compute values, but they may not:
+Scalar arithmetic expressions compute values. Statically named function calls
+and the explicit blocking `uhls_stream_read(endpoint)` builtin may also appear
+in expressions; their effects remain explicit after lowering. Expressions may not:
 
 * assign to variables
 * modify arrays
-* perform function calls
 * contain hidden sequencing effects
 
 === Allowed expression forms
@@ -130,6 +144,52 @@ Allowed expression forms include:
 * unary operations
 * binary operations
 * comparisons
+* statically named function calls
+* `uhls_stream_read(endpoint)` on a reader endpoint
+
+=== Blocking stream access
+
+`uhls_stream_read(endpoint)` consumes exactly one token and produces a scalar
+of the endpoint's element type. It blocks until that transfer completes.
+`uhls_stream_write(endpoint, value)` produces exactly one token and blocks until
+the receiver accepts it. A write is a statement and has no scalar result.
+These builtins lower to the blocking µIR `pop` and `push` operations. Their
+blocking semantics belong to those operation contracts, not to the endpoint
+types. Nonblocking access forms are deferred and have no implemented µC spelling.
+
+The endpoint argument must name a parameter of the required direction. A write
+value must have exactly the endpoint's element type; use an explicit scalar
+cast to change width or signedness. Integer literals used directly as write
+values are typed by the endpoint.
+
+[source,c]
+----
+uint8_t relay(uhls_stream_reader_u8 input, uhls_stream_writer_u8 output) {
+    uint8_t value = uhls_stream_read(input);
+    uhls_stream_write(output, value);
+    return value;
+}
+----
+
+Reads and writes are observable effects, including reads whose results are
+unused. Their source order is joint across all endpoints of the stage: accesses
+to different ports are not independent merely because the ports have different
+names. Scalar optimization may not remove, merge, or reorder these transfers.
+
+The first implemented stream synthesis profile accepts straight-line stages
+with one final scalar return and no retained calls, branches, loops, addressed
+memory, or imported implementations. The frontend can represent stream uses in
+structured control and typed direct calls, but those shapes are rejected by this
+initial synthesis profile unless an explicit transform produces a supported
+stage. Forwarding an endpoint to a function requires matching direction and
+element type; a call cannot pass the same endpoint to multiple formals.
+
+Concurrent stage launch and finite FIFO connections are initially specified by
+an explicit external Python composition descriptor. Ordinary C calls do not
+implicitly launch producer and consumer stages concurrently. The reference
+interpreter does not yet execute stream endpoints or operations and rejects
+them explicitly. See xref:uhls_stream_io_spec.adoc[the stream I/O specification]
+for composition semantics, verification scope, and broader planned behavior.
 
 === Allowed unary operators
 
@@ -175,6 +235,7 @@ Allowed expression forms include:
 * canonical `for` loop
 * `return`
 * nested compound blocks
+* blocking `uhls_stream_write(endpoint, value)` statements
 
 Examples:
 
@@ -219,7 +280,8 @@ Restrictions:
 * no recursion
 * no multiple return values
 * synthesized kernels require one final return after their structured regions
-* no user-defined calls inside kernel functions
+* direct calls must name declared functions; the first stream synthesis profile
+  requires stages without retained calls
 
 Example:
 
@@ -301,6 +363,8 @@ In particular:
 
 * complex expressions are decomposed into three-address steps
 * all array accesses become explicit `load` or `store`
+* stream accesses become explicit `pop` or `push`, preserving
+  their joint port order and endpoint identities
 * all conditionals become explicit branch blocks
 * all loops become explicit headers, bodies, latches, and exits as needed
 * no hidden control transfers remain
@@ -333,7 +397,6 @@ For simplicity, assume:
 
 The following are not part of base µC:
 
-* user-defined function calls
 * recursion
 * pointers
 * pointer arithmetic
@@ -341,7 +404,8 @@ The following are not part of base µC:
 * structs, unions, and floating point
 * `while`, `do while`, `switch`, `goto`
 * `break`, `continue`
-* side-effecting expressions
+* assignment expressions and hidden side effects beyond the explicit calls and
+  stream operations described above
 * function pointers
 * indirect memory access through pointers
 
@@ -375,7 +439,9 @@ The current restrictions are:
 
 * `main` returns `int32_t`
 * `main` takes no arguments
-* the only supported pseudo-standard-library side effect is `uhls_printf(...)` for debugging with the interpreter or later lowering to SystemVerilog print statements.
+* `uhls_printf(...)` is the supported debugging pseudo-standard-library effect
+  for interpretation or later lowering to SystemVerilog print statements;
+  stream execution requires the separate synthesis/composition flow described above.
 
 When lowered to µIR, this introduces two extra surface forms:
 

@@ -18,7 +18,7 @@ From the repository root, build the existing stages with the generic library:
 ----
 export UHLS_ROOT="$PWD"
 mkdir -p modular_branches_build
-./uhls parse examples/modular_branches/modular_branches.c -o modular_branches_build/input.uir
+./uhls parse test/regression/modular_branches/modular_branches.c -o modular_branches_build/input.uir
 ./uhls run modular_branches_build/input.uir --function main
 ./uhls seq modular_branches_build/input.uir --top modular_branches -o modular_branches_build/seq.uhir
 ./uhls alloc modular_branches_build/seq.uhir -exg src/uhls/backend/hls/impl/generic/gen.uhlslib.json -o modular_branches_build/alloc.uhir
@@ -79,7 +79,7 @@ stalls, output backpressure, inactive-arm checks, and reset during pending work
 are exercised separately by `test/backend/test_modular_branches.py` in both
 controller encodings.
 
-This example uses acyclic scalar control with one final return, direct calls,
+This regression case uses acyclic scalar control with one final return, direct calls,
 and capacity-one function interfaces. See xref:../modular_loops/README.adoc[modular
 loops] for retained nested loops with carried values. Early/multiple returns
 are rejected as noncanonical control. See

@@ -11,7 +11,7 @@ from uhls.backend.hls.uhir.gopt import project_to_seq_design
 from uhls.backend.hls.uhir.gopt.loops import collect_explicit_loops, collect_loop_candidates
 from uhls.backend.hls.uhir.pretty import _order_region_nodes
 from uhls.interpreter.eval import eval_binary, eval_compare, eval_unary, normalize_int, truthy
-from uhls.middleend.uir import ArrayType, normalize_type
+from uhls.middleend.uir import ArrayType, StreamType, normalize_type
 
 from .runtime import ExecutionResult, ExecutionState, InterpreterError
 
@@ -108,6 +108,10 @@ class UHIRInterpreter:
         return ExecutionResult(return_value=outcome.return_value, state=execution_state)
 
     def _prepare(self, design: UHIRDesign) -> None:
+        if any(node.opcode in {"pop", "push"} for region in design.regions for node in region.nodes):
+            raise InterpreterError(
+                "stream interpretation is unsupported: no reference stream runtime is implemented"
+            )
         self.design = design
         self.region_by_id = {region.id: region for region in design.regions}
         self.node_by_region = {
@@ -843,7 +847,12 @@ class UHIRInterpreter:
     def _port_param_kind(self, type_text: str) -> tuple[str, Any | None]:
         match = _MEMREF_RE.fullmatch(type_text.strip())
         if match is None:
-            return "scalar", normalize_type(type_text)
+            type_hint = normalize_type(type_text)
+            if isinstance(type_hint, StreamType):
+                raise InterpreterError(
+                    "stream interpretation is unsupported: no reference stream runtime is implemented"
+                )
+            return "scalar", type_hint
         element_type, extent_text = match.groups()
         extent = None if extent_text is None else int(extent_text)
         return "array", ArrayType(normalize_type(element_type), extent)

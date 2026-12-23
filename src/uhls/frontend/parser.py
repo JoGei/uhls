@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from . import ast
-from .lexer import Token, tokenize
+from .lexer import STREAM_TYPE_KEYWORDS, Token, tokenize
 
 _TYPE_KEYWORDS = {
     "bool",
@@ -16,6 +16,7 @@ _TYPE_KEYWORDS = {
     "uint16_t",
     "uint32_t",
 }
+_TYPE_KEYWORDS.update(STREAM_TYPE_KEYWORDS)
 
 _UNARY_OPS = {"-", "~", "!"}
 _BINARY_PRECEDENCE = [

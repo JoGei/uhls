@@ -7,6 +7,7 @@ import re
 
 from uhls.backend.hls.alloc import _operand_type
 from uhls.backend.hls.callable_imports import imported_contract, validate_imported_procedures
+from uhls.backend.hls.streams import is_stream_operation, stream_endpoint, stream_type
 from uhls.backend.hls.memory import is_memory_operation, memory_byte_count, memory_element_type, memory_endpoint
 from uhls.backend.hls.uhir.model import UHIRDesign, UHIREdge, UHIRNode, UHIRRegion
 from uhls.backend.hls.uhir.timing import TimingVar
@@ -16,10 +17,10 @@ from .regions import ensure_modular_value_dependencies, is_loop_carry, procedure
 
 
 _SCALAR_OPS = frozenset({
-    "nop", "const", "ret", "call", "branch", "loop", "load", "store", "phi", "mov", "neg", "not", "add", "sub", "mul", "div", "mod",
+    "nop", "const", "ret", "call", "branch", "loop", "load", "store", "pop", "push", "phi", "mov", "neg", "not", "add", "sub", "mul", "div", "mod",
     "and", "or", "xor", "shl", "shr", "eq", "ne", "lt", "le", "gt", "ge", "sext", "zext", "trunc",
 })
-_DYNAMIC_OPS = frozenset({"call", "branch", "loop", "load", "store"})
+_DYNAMIC_OPS = frozenset({"call", "branch", "loop", "load", "store", "pop", "push"})
 
 
 def is_modular_design(design: UHIRDesign) -> bool:
@@ -79,8 +80,8 @@ def validate_modular_profile(design: UHIRDesign) -> None:
             raise ValueError(f"modular procedure '{region.id}' requires matching params and param_types tuples")
         if len(set(params)) != len(params):
             raise ValueError(f"modular procedure '{region.id}' has duplicate parameter names")
-        if any(not _scalar_type(value) and memory_element_type(value) is None for value in param_types):
-            raise ValueError(f"modular scheduling requires scalar or whole-array memref parameters in '{region.id}'")
+        if any(not _scalar_type(value) and memory_element_type(value) is None and stream_type(value) is None for value in param_types):
+            raise ValueError(f"modular scheduling requires scalar, whole-array memref, or directional stream parameters in '{region.id}'")
         for value in param_types:
             if (element := memory_element_type(value)) is not None:
                 memory_byte_count(element)
@@ -121,6 +122,16 @@ def validate_modular_profile(design: UHIRDesign) -> None:
                     operand = node.attributes.get(f"{arm}_operand")
                     if operand is None or choices.get(branch.attributes.get(f"{arm}_input_label")) != operand:
                         raise ValueError(f"modular phi '{node.id}' has inconsistent {arm} predecessor selection")
+    has_streams = any(stream_type(value) is not None for source in sources.values() for value in source.attributes["param_types"]) or any(
+        is_stream_operation(node) for region in design.regions for node in region.nodes
+    )
+    if has_streams:
+        if len(groups) != 1 or len(design.regions) != 1 or imports:
+            raise ValueError("first stream synthesis profile requires one source procedure without nested control or imports")
+        if any(node.opcode in {"call", "branch", "loop", "load", "store", "phi"} for region in design.regions for node in region.nodes):
+            raise ValueError("first stream synthesis profile supports straight-line stages without calls, branches, loops, or memory")
+        if any(memory_element_type(value) is not None for source in sources.values() for value in source.attributes["param_types"]):
+            raise ValueError("first stream synthesis profile cannot mix addressed memory and stream endpoints")
     entries = [region_id for region_id, source in sources.items() if source.attributes.get("entry") is True]
     if len(entries) != 1:
         raise ValueError("modular scheduling requires exactly one entry procedure")
@@ -133,6 +144,10 @@ def validate_modular_profile(design: UHIRDesign) -> None:
         region = members[0]
         value_types = _procedure_value_types(design, members, sources[region_id])
         for node in (node for member in members for node in member.nodes):
+            if is_stream_operation(node):
+                _validate_stream_operation(node, sources[region_id], value_types)
+            elif any(stream_type(_operand_type(value, node, value_types)) is not None for value in node.operands):
+                raise ValueError(f"stream endpoint cannot be used as a scalar value in '{node.id}'")
             if is_memory_operation(node):
                 _validate_memory_operation(node, sources[region_id], value_types)
             elif node.opcode != "call" and any(memory_element_type(_operand_type(value, node, value_types)) is not None for value in node.operands):
@@ -214,6 +229,25 @@ def _argument_types_match(actual: str, expected: str) -> bool:
     # Unsized formals accept whole arrays of the same element type. A fixed
     # formal retains its shape contract and cannot silently narrow an object.
     return actual_element == expected_element and ("," not in expected or actual.replace(" ", "") == expected.replace(" ", ""))
+
+
+def _validate_stream_operation(node: UHIRNode, source: UHIRNode, value_types: dict[str, str]) -> None:
+    expected_operands = 1 if node.opcode == "pop" else 2
+    if len(node.operands) != expected_operands:
+        raise ValueError(f"stream operation '{node.id}' requires {expected_operands} operands")
+    parameters = dict(zip(source.attributes["params"], source.attributes["param_types"], strict=True))
+    endpoint = stream_type(parameters.get(node.operands[0]))
+    direction = "in" if node.opcode == "pop" else "out"
+    if endpoint is None or endpoint[0] != direction:
+        raise ValueError(f"stream operation '{node.id}' requires a matching directional endpoint parameter")
+    element = endpoint[1]
+    if node.opcode == "pop":
+        if node.result_type != element:
+            raise ValueError(f"stream read '{node.id}' must return its endpoint element type '{element}'")
+    elif node.result_type is not None or _operand_type(node.operands[1], node, value_types) != element:
+        raise ValueError(f"stream write '{node.id}' requires exactly element type '{element}' and no result")
+    if node.attributes.get("stream_type") != element or node.attributes.get("class") != "CTRL" or "bind" in node.attributes:
+        raise ValueError(f"stream operation '{node.id}' has a stale allocation contract; rerun allocation")
 
 
 def _validate_memory_operation(node: UHIRNode, source: UHIRNode, value_types: dict[str, str]) -> None:
@@ -303,6 +337,10 @@ def _schedule_procedure(
             if node.opcode in {"branch", "loop"}:
                 node.attributes.update(timing=node.opcode, completion=f"completed_{node.id}")
                 node.attributes.pop("handshake", None)
+                node.attributes.pop("ready", None)
+            elif is_stream_operation(node):
+                endpoint = stream_endpoint(node.operands[0])
+                node.attributes.update(timing="stream", handshake="ready_valid", completion=f"fire_{endpoint}")
                 node.attributes.pop("ready", None)
             elif is_memory_operation(node):
                 node.attributes.update(timing="memory", completion=f"resp_fire_{memory_endpoint(node)}", ready=f"req_ready_{memory_endpoint(node)}")

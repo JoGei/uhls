@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from uhls.backend.hls.streams import is_stream_operation, stream_endpoint, stream_type
 from uhls.backend.hls.memory import is_memory_operation, memory_endpoint
 from pathlib import Path
 
@@ -961,7 +962,7 @@ def _validate_design(design: UHIRDesign) -> None:
     if design.stage == "alloc" and exg_operations:
         if any(node.attributes.get("interface") == "req_resp" for region in design.regions for node in region.nodes):
             used_canonical_operations -= {node.opcode for region in design.regions for node in region.nodes
-                                          if is_memory_operation(node) and node.attributes.get("class") == "CTRL"}
+                                          if (is_memory_operation(node) or is_stream_operation(node)) and node.attributes.get("class") == "CTRL"}
         missing_embedded_ops = sorted(operation for operation in used_canonical_operations if operation not in exg_connected_operations)
         if missing_embedded_ops:
             names = ", ".join(missing_embedded_ops)
@@ -1031,6 +1032,7 @@ def _validate_node_for_stage(node: UHIRNode, stage: str, *, modular: bool = Fals
         or (node.opcode == "branch" and node.attributes.get("timing") == "branch")
         or (node.opcode == "loop" and node.attributes.get("timing") == "loop")
         or (is_memory_operation(node) and node.attributes.get("timing") == "memory")
+        or (is_stream_operation(node) and node.attributes.get("timing") == "stream")
     )
     if stage in {"sched", "bind"} or (stage == "fsm" and modular_call):
         for name in ("ii", "delay", "start", "end", "iter_latency", "iter_initiation_interval", "iter_ramp_down"):
@@ -1087,7 +1089,12 @@ def _validate_node_for_stage(node: UHIRNode, stage: str, *, modular: bool = Fals
             value = node.attributes.get(name)
             if type(value) is not int or value < 0:
                 raise UHIRParseError(f"modular node '{node.id}' must declare a non-negative integer {name}")
-        if node.opcode == "call" or is_memory_operation(node):
+        if is_stream_operation(node):
+            if not modular_call or node.attributes.get("handshake") != "ready_valid" or node.attributes.get("capacity") != 1:
+                raise UHIRParseError(f"stream event '{node.id}' must declare timing=stream handshake=ready_valid capacity=1")
+            if not isinstance(delay, TimingExpr) or not isinstance(initiation_interval, TimingExpr):
+                raise UHIRParseError(f"stream event '{node.id}' requires symbolic delay and ii")
+        elif node.opcode == "call" or is_memory_operation(node):
             if not modular_call or node.attributes.get("handshake") != "req_resp" or node.attributes.get("capacity") != 1:
                 raise UHIRParseError(f"modular transaction '{node.id}' must declare matching event timing, handshake=req_resp capacity=1")
             if not isinstance(delay, (int, TimingExpr)) or not isinstance(initiation_interval, (int, TimingExpr)):
@@ -1204,6 +1211,15 @@ def _validate_controller(
                 endpoint = memory_endpoint(node)
                 expected_inputs.extend(((f"{endpoint}_req_ready", "i1"), (f"{endpoint}_resp_valid", "i1")))
                 expected_outputs.extend(((f"{endpoint}_req_valid", "i1"), (f"{endpoint}_resp_ready", "i1")))
+        source = next(node for node in region.nodes if node.attributes.get("role") == "source")
+        for parameter, type_name in zip(source.attributes.get("params", ()), source.attributes.get("param_types", ()), strict=True):
+            endpoint_type = stream_type(type_name)
+            if endpoint_type is None:
+                continue
+            endpoint = stream_endpoint(parameter)
+            incoming, outgoing = ("valid", "ready") if endpoint_type[0] == "in" else ("ready", "valid")
+            expected_inputs.append((f"{endpoint}_{incoming}", "i1"))
+            expected_outputs.append((f"{endpoint}_{outgoing}", "i1"))
         input_error = f"modular controller '{controller.name}' must declare the req_resp inputs and each call's ready/valid inputs"
         output_error = f"modular controller '{controller.name}' must declare the req_resp outputs and each call's valid/ready outputs"
     if [(port.name, port.type) for port in controller.inputs] != expected_inputs:

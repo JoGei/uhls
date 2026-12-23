@@ -25,6 +25,9 @@ from uhls.middleend.uir import (
     PrintOp,
     ReturnOp,
     StoreOp,
+    PopOp,
+    StreamType,
+    PushOp,
     UnaryOp,
     Variable,
     normalize_type,
@@ -165,7 +168,7 @@ def _inline_call_site(
     name_map: dict[str, str] = {}
     array_map: dict[str, str] = {}
     for param in callee.params:
-        if isinstance(normalize_type(param.type), ArrayType):
+        if isinstance(normalize_type(param.type), (ArrayType, StreamType)):
             continue
         name_map[param.name] = f"{prefix}_{param.name}"
     for local_name, spec in callee.local_arrays.items():
@@ -185,7 +188,7 @@ def _inline_call_site(
         if callee_block.label == callee.entry:
             for param, operand in zip(callee.params, call.operands, strict=True):
                 param_type = normalize_type(param.type)
-                if isinstance(param_type, ArrayType):
+                if isinstance(param_type, (ArrayType, StreamType)):
                     array_map[param.name] = _operand_name(operand)
                     continue
                 target = name_map[param.name]
@@ -261,6 +264,16 @@ def _clone_instruction(
         return StoreOp(
             array_map.get(instruction.array, instruction.array),
             _rewrite_operand(instruction.index, name_map, array_map),
+            _rewrite_operand(instruction.value, name_map, array_map),
+        )
+    if isinstance(instruction, PopOp):
+        return PopOp(
+            name_map[instruction.dest], instruction.type,
+            array_map.get(instruction.endpoint, instruction.endpoint),
+        )
+    if isinstance(instruction, PushOp):
+        return PushOp(
+            array_map.get(instruction.endpoint, instruction.endpoint),
             _rewrite_operand(instruction.value, name_map, array_map),
         )
     if isinstance(instruction, PhiOp):

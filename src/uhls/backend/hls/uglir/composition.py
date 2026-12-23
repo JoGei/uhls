@@ -9,6 +9,7 @@ from math import ceil, log2
 
 from uhls.backend.hls.callable_imports import imported_contract
 
+from uhls.backend.hls.streams import stream_endpoint, stream_type
 from uhls.backend.hls.memory import MEM_CONTEXT_TYPE, memory_element_type
 from uhls.backend.hls.sched.hierarchy import validate_modular_profile
 from uhls.backend.hls.sched.regions import procedure_regions
@@ -49,6 +50,7 @@ def lower_function_definitions(design: UHIRDesign, component_library=None) -> di
         local.inputs = [
             UHIRPort("input", name, MEM_CONTEXT_TYPE if memory_element_type(type_name) else type_name)
             for name, type_name in zip(signature.get("params", ()), signature.get("param_types", ()), strict=True)
+            if stream_type(type_name) is None
         ]
         return_type = signature.get("return_type", "void")
         if return_type != "void":
@@ -206,6 +208,9 @@ def lower_modular_fsm(design: UHIRDesign, component_library=None, *, buffer_call
         name for name, type_name in zip(signatures[root_id].get("params", ()), signatures[root_id].get("param_types", ()), strict=True)
         if not memory_element_type(type_name)
     )
+    for parameter, type_name in zip(signatures[root_id].get("params", ()), signatures[root_id].get("param_types", ()), strict=True):
+        if stream_type(type_name) is not None:
+            public.update(f"{stream_endpoint(parameter)}_{suffix}" for suffix in ("valid", "ready", "data"))
     composition = UGLIRDesign(name=design.name, component_libraries=list(design.component_libraries))
     composition.inputs = [port for port in root_definition.inputs if port.name in public]
     composition.outputs = [port for port in root_definition.outputs if port.name in public]

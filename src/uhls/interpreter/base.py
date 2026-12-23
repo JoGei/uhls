@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from uhls.middleend.uir import ArrayType, IncomingValue, Literal, Parameter, Variable, normalize_type
+from uhls.middleend.uir import ArrayType, IncomingValue, Literal, Parameter, StreamType, Variable, normalize_type
 
 from .eval import eval_binary, eval_compare, eval_unary, normalize_int, truthy
 from .runtime import CallHookResult, ExecutionResult, ExecutionState, InterpreterError
@@ -502,6 +502,20 @@ class InterpreterBase:
         Returns:
             An :class:`ExecutionResult` containing the return value and final state.
         """
+        blocks = self.adapter.blocks(function)
+        has_stream_parameter = any(
+            isinstance(normalize_type(self.adapter.parameter_type(parameter)), StreamType)
+            for parameter in self.adapter.parameters(function)
+        )
+        has_stream_operation = any(
+            self.adapter.opcode(instruction) in {"pop", "push"}
+            for block in blocks.values() for instruction in self.adapter.body_instructions(block)
+        )
+        if has_stream_parameter or has_stream_operation:
+            raise InterpreterError(
+                "stream interpretation is unsupported: no reference stream runtime is implemented"
+            )
+
         execution_state = state or ExecutionState(trace_enabled=trace)
         execution_state.trace_enabled = trace or execution_state.trace_enabled
         execution_state.pending_params.clear()
@@ -513,7 +527,6 @@ class InterpreterBase:
 
         self._bind_arguments(function, arguments, execution_state)
 
-        blocks = self.adapter.blocks(function)
         current_label = self.adapter.entry_label(function, blocks)
         predecessor = None
 

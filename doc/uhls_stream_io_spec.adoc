@@ -3,17 +3,18 @@
 :toclevels: 2
 :sectnums:
 
-Status: *Draft; agreed direction, first verification prototype implemented.*
+Status: *Draft; finite straight-line C-to-SPIN regression profile implemented.*
 Date: 2026-12-23.
 
 This extends xref:uhls_modular_synth_spec.adoc[modular synthesis] with
-source-visible, ordered stream effects. Stream source syntax, CLI switches, and
-callable-library fields remain proposals. The existing compiler supports
-addressed memory and optional call buffers; stream operations, concurrent
-regions, model extraction, and hardware streaming remain unimplemented. The
-current increment implements a small Python SPIN adapter and explicit prototype
-models to test the verification semantics. *MUST* states a requirement for this
-extension, not a claim that the complete flow is implemented.
+source-visible, ordered stream effects. The compiler now supports typed stream
+endpoints and blocking operations in straight-line C stages, explicit Python
+composition with registered FIFOs, and extraction of communication models from
+their generated controllers. The C-to-SPIN regression checks a deliberate
+deadlock and two repairs, alongside RTL simulation. Source-level concurrent
+regions, stream-capable callable packages, runtime stream loops, and the complete
+S1-S8 profile remain unimplemented. *MUST* states a requirement for this extension,
+not a claim that the complete flow is implemented.
 
 == Scope and decisions
 
@@ -28,8 +29,8 @@ The compiler derives each module's joint communication behavior and checks the
 assembled design for deadlock and progress under explicit assumptions.
 SPIN is the selected verifier. The communication model and its generated Promela
 target SPIN directly. Integration uses a small Python adapter with `subprocess`.
-The adapter and explicit Promela fixtures are the first implementation increment;
-deriving those models from source or IR is a subsequent increment.
+The adapter and explicit Promela fixtures established the verifier boundary.
+The compiler-connected increment below derives models from supported FSM µhIR.
 
 The following limits are proposed for the first implementation, rather than
 additional confirmed user requirements:
@@ -56,6 +57,79 @@ not establish progress: two channels between otherwise acyclic stages can still
 deadlock when their operation orders disagree. Data-dependent token rates,
 external stream ports, persistent processes, mixed stream/memory stages, and
 pipelined calls need later profiles. Noncanonical control remains unsupported.
+
+== Implemented C-to-controller regression profile
+
+The current executable subset uses one straight-line procedure per stage,
+directional endpoint parameters, scalar local arithmetic and a scalar result.
+The source spellings are `uhls_stream_reader_u8` and `uhls_stream_writer_u8`, with
+the corresponding suffixes for the other supported scalar types. Blocking
+`uhls_stream_read(endpoint)` returns one token; the statement
+`uhls_stream_write(endpoint, value)` accepts one token of exactly the endpoint's
+element type. µIR uses `istream<u8>` / `ostream<u8>` and dedicated
+`pop` / `push` operations. Endpoint identities are separate from
+scalar SSA values and addressed memory. See xref:uhls_uc_spec.adoc[µC] and
+xref:uhls_uir_spec.adoc[µIR] for grammar and validation.
+
+Unused reads remain effectful. Source order across all stream ports is retained
+through sequencing, scheduling and saved-artifact validation. Each event completes
+on one ready/valid transfer; no request/response pair or latency timer replaces
+that transfer. A read captures dedicated result storage. Repeated accesses to
+one port select the offered write payload using the same controller guards.
+
+Both ASAP and ALAP retain these event dependencies. Stream waits make timing
+unknown. Generated binary and one-hot controllers use the existing modular
+capacity-one request/response interface, plus `stream_<parameter>_valid`,
+`stream_<parameter>_ready`, and `stream_<parameter>_data` ports.
+
+Composition is explicit through the Python `StreamConnection` descriptor and
+`compose_stream_region` API. It independently dispatches each stage, retains
+each returned result, and joins after all responses retire and every FIFO is
+empty. Changing depth reuses the same stage FSMs. It does not reinterpret
+ordinary sequential C calls as concurrent work. The initial checker requires
+endpoint-only parameters, no branches, loops, helper calls, addressed-memory
+operations, or imports. Every endpoint has exactly one peer, connected element
+types match, and the stage graph is acyclic. Transfer counts are inferred from
+the retained operations and must match per channel; no user-supplied count is
+substituted for the implementation. Zero-operation endpoints are permitted.
+
+`src/uhls/backend/hls/verify/streams.py` validates the saved FSM and translates its
+actual guarded emits, progress registers, transitions, and update priority into
+Promela. FIFO transfers use pre-edge occupancy and all updates commit together.
+No handwritten access list replaces the generated controller. Datapath values
+are omitted only because this profile rejects any influence on communication
+control; payload arithmetic and result correctness are outside this model proof.
+The modeled activation starts immediately after region request acceptance, with
+eager member dispatch and response retirement and no subsequent reset or external
+token stalls. Completion denotes all member responses retired and FIFOs drained;
+the RTL registers its outer response one additional edge later.
+
+Each exported model has JSON metadata identifying its FSMs, controller and node
+names, endpoint bindings, depths, inferred counts, assumptions, and model digest.
+Mappings identify functions and µhIR operations, not C line numbers. Per-edge
+`STREAM_EDGE` records support comparison with RTL simulation. They do not generate
+testbench stimuli from a counterexample.
+
+The xref:../test/regression/stream_ordering/README.adoc[stream ordering regression]
+starts from C, round-trips the normal synthesis artifacts, and verifies:
+
+* Producer `A,A,B,B` and consumer `B,B,A,A`, depth one: safety passes and
+  completion yields a replayable counterexample.
+* The same synthesized stages, depth two: safety and completion pass.
+* Producer source revised to `B,B,A,A`, depth one: safety and completion pass.
+
+Independent Verilator checks cover the blocked state, transferred payloads,
+completion, repeated activation, held results, and reset/restart. When SPIN is
+available, generated-model simulation and RTL must agree on every FIFO edge
+between the first and last token transfers, including intervening idle edges.
+These are correspondence regressions, not a formal RTL equivalence proof.
+
+The regression runner emits a composed RTL artifact only after both required
+properties pass. The structural Python builder deliberately remains available
+for negative RTL tests and does not itself run or enforce SPIN. A production
+CLI proof gate, source-level region syntax, reference-interpreter streaming,
+and stream-aware `.uhlslib` import/export remain subsequent work; this increment
+does not claim the full S1-S8 acceptance criteria.
 
 == Three independent contracts
 
@@ -140,14 +214,22 @@ for such a helper.
 
 == Types, effects, and scheduling
 
-µIR needs typed, directional endpoint references and explicit blocking
-`stream_read` / `stream_write` operations. These are semantic names in this
-draft; exact source and text serialization are to be defined together with
-parser, formatter, and reference-execution changes. Endpoint references cannot
+µIR has typed, directional `istream<T>` / `ostream<T>` endpoint references and
+explicit blocking `pop` / `push` operations in the implemented subset above.
+Reference-interpreter streaming remains unsupported and is diagnosed explicitly.
+Endpoint references cannot
 be indexed, used in arithmetic, returned as ordinary scalar values, or mistaken
 for memrefs. A read produces one scalar SSA value; a write consumes one value
 of exactly the endpoint's element type. Initially use already supported scalar
 integer types, with no implicit width or signedness conversion.
+
+Endpoint types MUST describe direction and token type only. The µIR operation
+contract MUST define blocking or nonblocking behavior. Current `pop` and `push`
+operations remain pending until their accepted transfer; the endpoint type
+cannot change that rule. A future nonblocking `try_pop` or `try_push` would make
+one attempt and return success status, with a popped value usable only on
+success. *These forms are deferred*: they require distinct effect/control and
+model semantics, and have no implemented syntax or result API.
 
 The read/write operations MUST be effectful, even if a read result is unused.
 Calls with transitive stream effects and the concurrent region itself are also
@@ -448,6 +530,8 @@ The first prototype is implemented in
 `test/backend/fixtures/streams/`. These fixtures exercise small communication
 models independently of the compiler. They are not extracted from source or IR,
 and a successful fixture check is not a proof of synthesized streaming RTL.
+The separate compiler-connected exporter and C regression described above now
+exercise generated controllers as well.
 
 The Python entry point accepts a self-contained Promela string, a parent output
 directory, and an optional named LTL claim. Run safety and completion separately:
@@ -478,8 +562,9 @@ sources and executable when available, per-command stdout/stderr logs, and
 status and reason. A detected violation retains its trail and textual replay.
 The result statuses are `proved`, `counterexample`, `unknown`, and `error`.
 `proved` applies only to the supplied finite model and selected property.
-`counterexample` requires a successfully replayed model-level witness;
-mapping it to source or validating it against RTL is subsequent work.
+`counterexample` requires a successfully replayed model-level witness. The new
+exporter records function/node mappings separately; automatic C-line mapping
+and translation of trails into RTL stimuli remain subsequent work.
 
 Run the prototype tests with:
 
@@ -500,8 +585,8 @@ keeps generated files in a separate directory for each verification run. Missing
 tools, generation/compilation failures, timeouts and incomplete searches must
 remain distinguishable from a completed proof. A successful process exit alone
 is insufficient: inspect completion and coverage diagnostics for each required
-property. The prototype establishes this tool boundary first; automatic model
-extraction, source mappings, and enforcement before stream RTL emission remain
+property. The compiler-connected subset adds FSM model extraction and operation
+mappings. Automatic enforcement at a production stream-RTL CLI boundary remains
 subsequent integration work.
 
 The synchronous reference encoding must preserve every permitted nondeterministic
@@ -665,11 +750,12 @@ passing traces nor a model-only proof establishes unrestricted RTL correctness.
 . Version callable metadata and link independently exported stages using the
   same representation. Complete S1-S8 before claiming the stream profile works.
 
-This draft does not choose a C pragma, builtin spelling, serialized contract
-version number, or CLI option prematurely. Those are the remaining representation
-decisions for the next implementation increment. The existing source/IR specs
-must be revised alongside that implementation, with executable examples replacing
-the semantic pseudocode here.
+The current increment implements source/IR spellings, retained stream events,
+FIFO composition, and FSM extraction for the finite straight-line subset above.
+The source and IR specifications document these spellings. Source-level region
+syntax, reference execution, stream callable-contract versioning and production
+CLI verification remain representation and integration decisions for later
+increments. The broader steps and S1-S8 coverage are not yet complete.
 
 [[stream-related-work]]
 == Related work and rationale

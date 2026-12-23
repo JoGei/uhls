@@ -30,6 +30,8 @@ COMPACT_OPCODE_LABELS = {
     "const": "const",
     "load": "ld",
     "store": "st",
+    "pop": "pop",
+    "push": "push",
     "phi": "phi",
     "call": "call",
     "print": "print",
@@ -138,6 +140,36 @@ class StoreOp:
 
 
 @dataclass(slots=True)
+class PopOp:
+    """A blocking, effectful read from one named input endpoint."""
+
+    dest: str
+    type: ScalarType | str
+    endpoint: str
+    opcode: str = field(default="pop", init=False)
+
+    def __post_init__(self) -> None:
+        self.type = normalize_scalar_type(self.type)
+
+    @property
+    def operands(self) -> list[object]:
+        return [self.endpoint]
+
+
+@dataclass(slots=True)
+class PushOp:
+    """A blocking, effectful write to one named output endpoint."""
+
+    endpoint: str
+    value: object
+    opcode: str = field(default="push", init=False)
+
+    @property
+    def operands(self) -> list[object]:
+        return [self.endpoint, self.value]
+
+
+@dataclass(slots=True)
 class PhiOp:
     """``x:T = phi(pred1: v1, ..., predN: vN)``."""
 
@@ -231,6 +263,8 @@ Instruction = (
     | CompareOp
     | LoadOp
     | StoreOp
+    | PopOp
+    | PushOp
     | PhiOp
     | CallOp
     | PrintOp

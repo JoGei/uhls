@@ -23,6 +23,8 @@ from uhls.middleend.uir import (
     PhiOp,
     PrintOp,
     StoreOp,
+    PopOp,
+    PushOp,
     UnaryOp,
     Variable,
 )
@@ -304,6 +306,12 @@ def _clone_instruction_once(
             _remap_operand(instruction.index, mapping),
             _remap_operand(instruction.value, mapping),
         )
+    if isinstance(instruction, PopOp):
+        dest = _fresh_name(f"{instruction.dest}{suffix}", used_symbols)
+        mapping[instruction.dest] = dest
+        return PopOp(dest, instruction.type, instruction.endpoint)
+    if isinstance(instruction, PushOp):
+        return PushOp(instruction.endpoint, _remap_operand(instruction.value, mapping))
     if isinstance(instruction, CallOp):
         dest = instruction.dest
         if dest is not None:

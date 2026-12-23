@@ -22,6 +22,7 @@ from uhls.middleend.uir import (
     PrintOp,
     ReturnOp,
     StoreOp,
+    PushOp,
     UnaryOp,
     Variable,
 )
@@ -146,6 +147,8 @@ def _rewrite_instruction_operands(instruction: object, replacements: dict[str, s
             _rewrite_operand(instruction.index, replacements),
             _rewrite_operand(instruction.value, replacements),
         )
+    if isinstance(instruction, PushOp):
+        return PushOp(instruction.endpoint, _rewrite_operand(instruction.value, replacements))
     if isinstance(instruction, PhiOp):
         return PhiOp(
             instruction.dest,

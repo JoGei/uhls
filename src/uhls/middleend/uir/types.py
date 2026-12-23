@@ -50,7 +50,24 @@ class ArrayType:
         return f"{self.element_type}[{self.extent}]"
 
 
-Type = ScalarType | ArrayType
+@dataclass(frozen=True)
+class StreamType:
+    """One directional stream endpoint, distinct from scalar and memory values."""
+
+    direction: str
+    element_type: ScalarType | str
+
+    def __post_init__(self) -> None:
+        if self.direction not in {"in", "out"}:
+            raise ValueError("stream direction must be 'in' or 'out'")
+        object.__setattr__(self, "element_type", normalize_scalar_type(self.element_type))
+
+    def __str__(self) -> str:
+        prefix = "istream" if self.direction == "in" else "ostream"
+        return f"{prefix}<{self.element_type}>"
+
+
+Type = ScalarType | ArrayType | StreamType
 TypeLike = Type | str
 
 
@@ -72,7 +89,7 @@ def coerce_scalar_type(type_hint: Any | None) -> ScalarType | None:
         return None
     if isinstance(type_hint, ScalarType):
         return type_hint
-    if isinstance(type_hint, ArrayType):
+    if isinstance(type_hint, (ArrayType, StreamType)):
         return None
 
     if isinstance(type_hint, str):
@@ -98,10 +115,14 @@ def normalize_type(type_hint: TypeLike | None) -> Type | None:
     """Convert a type spelling or object into a canonical type object."""
     if type_hint is None:
         return None
-    if isinstance(type_hint, (ScalarType, ArrayType)):
+    if isinstance(type_hint, (ScalarType, ArrayType, StreamType)):
         return type_hint
 
     text = str(type_hint).strip()
+    stream_match = re.fullmatch(r"(istream|ostream)<\s*(i1|i8|i16|i32|u8|u16|u32)\s*>", text)
+    if stream_match is not None:
+        prefix, element = stream_match.groups()
+        return StreamType("in" if prefix == "istream" else "out", element)
     array_match = re.fullmatch(r"(.+)\[(\d*)\]", text)
     if array_match is not None:
         element_text, extent_text = array_match.groups()

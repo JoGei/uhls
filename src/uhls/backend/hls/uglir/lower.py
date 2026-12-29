@@ -591,6 +591,14 @@ def _add_callable_storage(lowered, design, controller, seq_block, component_libr
         seq_block.reset_updates.append(UGLIRSeqUpdate(register, "0"))
     captures: dict[str, list[tuple[str, str]]] = {}
     stored_values = {resource.id for resource in design.resources if resource.kind == "reg"}
+    # Conditions are communication-relevant state. Give their retained data
+    # cone defined reset values instead of relying on simulator initialization.
+    # Invocation/iteration capture rules still decide when these values may be
+    # used; payload-only storage needs no new reset fanout.
+    reset_targets = {update.target for update in seq_block.reset_updates}
+    for register, type_name in _control_value_registers(design).items():
+        if register in stored_values and register not in reset_targets:
+            seq_block.reset_updates.append(UGLIRSeqUpdate(register, _default_net_expr(type_name)))
     for emit in controller.emits:
         condition = _controller_emit_condition(controller, emit, codes, controller)
         for update in emit.attributes.get("update", ()):
@@ -639,6 +647,25 @@ def _add_callable_storage(lowered, design, controller, seq_block, component_libr
             source_expr = f"({condition}) ? {source} : ({source_expr})"
         enable = " | ".join(f"({condition})" for condition, _ in choices)
         seq_block.updates.append(UGLIRSeqUpdate(register, source_expr, enable))
+
+
+def _control_value_registers(design: UHIRDesign) -> dict[str, str]:
+    """Find stored producers of branch/loop predicates, including carry cycles."""
+    producers = _producer_node_map(design)
+    pending = [node.operands[0] if node.opcode == "branch" else node.attributes["condition"]
+               for region in design.regions for node in region.nodes if node.opcode in {"branch", "loop"}]
+    visited: set[str] = set()
+    registers: dict[str, str] = {}
+    while pending:
+        node = producers.get(pending.pop())
+        if node is None or node.id in visited:
+            continue
+        visited.add(node.id)
+        register = node.attributes.get("result_register")
+        if isinstance(register, str) and node.result_type is not None:
+            registers[register] = node.result_type
+        pending.extend(node.operands[1:] if node.opcode == "call" else node.operands)
+    return dict(sorted(registers.items()))
 
 
 def _callable_argument_registers(design: UHIRDesign) -> dict[str, str]:

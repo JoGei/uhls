@@ -388,6 +388,8 @@ def _build_dependency_modular_controller(region: UHIRRegion, encoding: str, *, r
         completed[node_regions[node.id]].append(done)
         deps = conjoin(available(node_id) for node_id in predecessors[node.id])
         endpoint = stream_endpoint(node.operands[0])
+        if node_regions[node.id] != region.id:
+            deps = conjoin((active[node_regions[node.id]], deps))
         offer = f"!{done} && ({deps})"
         signal = "ready" if node.opcode == "pop" else "valid"
         emits.append(UHIRControllerEmit("RUN", {

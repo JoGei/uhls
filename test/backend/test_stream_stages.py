@@ -188,7 +188,7 @@ class StreamStageTests(unittest.TestCase):
             for (i = 0; i < 2; i = i + 1) { x = uhls_stream_read(A); }
             return x;
         }"""
-        with self.assertRaisesRegex(ValueError, "first stream synthesis profile"):
+        with self.assertRaisesRegex(ValueError, "requires a zero initial induction value and a typed literal bound"):
             _lower(source)
 
     def test_saved_endpoint_direction_and_payload_types_are_validated(self):

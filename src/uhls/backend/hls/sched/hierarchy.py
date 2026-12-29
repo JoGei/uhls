@@ -7,7 +7,7 @@ import re
 
 from uhls.backend.hls.alloc import _operand_type
 from uhls.backend.hls.callable_imports import imported_contract, validate_imported_procedures
-from uhls.backend.hls.streams import endpoint_types, is_stream_operation, resolve_stream_bindings, stream_endpoint, stream_type
+from uhls.backend.hls.streams import bounded_stream_loop_contracts, endpoint_types, is_stream_operation, resolve_stream_bindings, stream_endpoint, stream_type
 from uhls.backend.hls.memory import is_memory_operation, memory_byte_count, memory_element_type, memory_endpoint
 from uhls.backend.hls.uhir.model import UHIRDesign, UHIREdge, UHIRNode, UHIRRegion
 from uhls.backend.hls.uhir.timing import TimingVar
@@ -129,9 +129,13 @@ def validate_modular_profile(design: UHIRDesign) -> None:
     if has_streams:
         if imports:
             raise ValueError("stream synthesis requires source-owned procedures without imports")
-        if (any(len(members) != 1 for members in groups.values())
-                or any(node.opcode in {"branch", "loop", "phi"} for region in design.regions for node in region.nodes)):
-            raise ValueError("first stream synthesis profile supports straight-line procedures without branches or loops")
+        stream_loops = bounded_stream_loop_contracts(design, groups)
+        if not stream_loops and (any(len(members) != 1 for members in groups.values())
+                                or any(node.opcode in {"branch", "phi"} for region in design.regions for node in region.nodes)):
+            raise ValueError("stream synthesis supports straight-line procedures without branches or loops")
+    else:
+        stream_loops = {}
+    loop_consumers = {contract.procedure_id for contract in stream_loops.values()}
     entries = [region_id for region_id, source in sources.items() if source.attributes.get("entry") is True]
     if len(entries) != 1:
         raise ValueError("modular scheduling requires exactly one entry procedure")
@@ -237,8 +241,8 @@ def validate_modular_profile(design: UHIRDesign) -> None:
             if descendant in checked:
                 continue
             checked.add(descendant)
-            if descendant in imports or len(groups[descendant]) != 1:
-                raise ValueError(f"fork '{fork.id}' requires straight-line source callees")
+            if descendant in imports or (len(groups[descendant]) != 1 and descendant not in loop_consumers):
+                raise ValueError(f"fork '{fork.id}' requires straight-line source callees or a bounded stream consumer")
             # A shared descendant could receive the same delegated endpoint
             # from an unrelated caller while the task is active. Static wiring
             # alone would hide that alias behind one physical stream actor.

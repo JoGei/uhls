@@ -526,7 +526,14 @@ def _allocate_region(
 
     for node in region.nodes:
         rewritten_operands = tuple(value_rewrites.get(operand, operand) for operand in node.operands)
-        working_node = UHIRNode(node.id, node.opcode, rewritten_operands, node.result_type, dict(node.attributes))
+        attributes = dict(node.attributes)
+        # Control selections mirror scalar operands and must follow the same
+        # return adapters. Keep region/owner IDs and predecessor labels intact.
+        for key in ("true_operand", "false_operand", "initial_operand", "backedge_operand"):
+            operand = attributes.get(key)
+            if isinstance(operand, str):
+                attributes[key] = value_rewrites.get(operand, operand)
+        working_node = UHIRNode(node.id, node.opcode, rewritten_operands, node.result_type, attributes)
         if is_stream_operation(working_node):
             if not modular:
                 raise ValueError("blocking streams require modular synthesis")

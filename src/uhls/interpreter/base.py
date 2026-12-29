@@ -511,10 +511,13 @@ class InterpreterBase:
             self.adapter.opcode(instruction) in {"pop", "push"}
             for block in blocks.values() for instruction in self.adapter.body_instructions(block)
         )
-        if has_stream_parameter or has_stream_operation:
+        if getattr(function, "local_streams", None) or has_stream_parameter or has_stream_operation:
             raise InterpreterError(
-                "stream interpretation is unsupported: no reference stream runtime is implemented"
+                "stream interpretation is unsupported by this interpreter; use the µIR reference runtime"
             )
+        if any(self.adapter.opcode(instruction) in {"fork", "join"}
+               for block in blocks.values() for instruction in self.adapter.body_instructions(block)):
+            raise InterpreterError("task interpretation is unsupported: fork/join require concurrent execution")
 
         execution_state = state or ExecutionState(trace_enabled=trace)
         execution_state.trace_enabled = trace or execution_state.trace_enabled

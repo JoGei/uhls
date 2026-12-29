@@ -4,6 +4,7 @@ from .base import InterpreterBase, InterpreterError
 from .runtime import CallHookResult, ExecutionResult, ExecutionState, TraceEvent
 from .uhir_interp import UHIRInterpreter, run_uhir
 from .uir_interp import UIRInterpreter, run_uir
+from .uir_streams import StreamEndpoint, StreamFIFO
 
 __all__ = [
     "ExecutionResult",
@@ -16,4 +17,6 @@ __all__ = [
     "UIRInterpreter",
     "run_uhir",
     "run_uir",
+    "StreamEndpoint",
+    "StreamFIFO",
 ]

@@ -93,6 +93,17 @@ class UIRInterpreter(InterpreterBase):
         """Create a µIR interpreter using the SSA-aware adapter."""
         super().__init__(adapter=UIRAdapter(), call_hook=call_hook)
 
+    def run(self, function: Any, arguments=None, arrays=None, module=None, *,
+            trace=False, step_limit=100_000, state=None) -> ExecutionResult:
+        from .uir_streams import CooperativeUIR, requires_cooperation
+
+        if requires_cooperation(self, function, module):
+            return CooperativeUIR(self, module, step_limit).run(
+                function, arguments, arrays, trace=trace, state=state,
+            )
+        return super().run(function, arguments, arrays, module,
+                           trace=trace, step_limit=step_limit, state=state)
+
     def _assign_phi_value(self, value: int, type_hint: Any | None) -> int:
         """Normalize a selected phi incoming value to the phi result type."""
         from .eval import normalize_int

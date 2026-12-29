@@ -108,10 +108,14 @@ class UHIRInterpreter:
         return ExecutionResult(return_value=outcome.return_value, state=execution_state)
 
     def _prepare(self, design: UHIRDesign) -> None:
-        if any(node.opcode in {"pop", "push"} for region in design.regions for node in region.nodes):
+        if any(node.opcode in {"pop", "push"} or node.attributes.get("local_streams") not in (None, "", "{}", (), {})
+               for region in design.regions for node in region.nodes):
             raise InterpreterError(
-                "stream interpretation is unsupported: no reference stream runtime is implemented"
+                "stream interpretation is unsupported by this interpreter; use the µIR reference runtime"
             )
+        if any(node.opcode in {"fork", "join"} or node.attributes.get("async_fork") or node.attributes.get("async_join")
+               for region in design.regions for node in region.nodes):
+            raise InterpreterError("task interpretation is unsupported: fork/join require concurrent execution")
         self.design = design
         self.region_by_id = {region.id: region for region in design.regions}
         self.node_by_region = {
@@ -850,7 +854,7 @@ class UHIRInterpreter:
             type_hint = normalize_type(type_text)
             if isinstance(type_hint, StreamType):
                 raise InterpreterError(
-                    "stream interpretation is unsupported: no reference stream runtime is implemented"
+                    "stream interpretation is unsupported by this interpreter; use the µIR reference runtime"
                 )
             return "scalar", type_hint
         element_type, extent_text = match.groups()

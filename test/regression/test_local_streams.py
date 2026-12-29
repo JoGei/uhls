@@ -10,16 +10,29 @@ import unittest
 
 from uhls.backend.hls.rtl import lower_uglir_to_rtl
 from uhls.backend.hls.rtl.verilator import _collect_verilog_support_assets
+from uhls.interpreter import InterpreterError, run_uir
+from uhls.middleend.uir import parse_module, verify_module
 
 from test.regression.local_streams.run import ROOT, synthesize
 
 
 FIXTURES = Path(__file__).with_name("local_streams")
 
+REFERENCE_WRAPPER = """
+
+func reference(memory:u32[8], bias:u32) -> u32
+local go:stream<u8> depth=1
+
+block entry:
+    push go, 1:u8
+    result:u32 = call memory_stream(memory, go, bias)
+    ret result
+"""
+
 
 def memory_vectors():
     # Match the harness's input generator; expected outputs are computed
-    # independently by Python arithmetic and the C++ arithmetic reference.
+    # independently by the interpreter and the C++ arithmetic reference.
     for seed in (1, 2, 7, 19, 31415, 0xdeadbeef, 124, 128, 129):
         state = seed
         values = []
@@ -62,6 +75,36 @@ class LocalStreamRegressionTests(unittest.TestCase):
         self.assertIn("checks passed", result.stdout)
         return result.stdout
 
+    def _memory_reference(self, source=None):
+        module = verify_module(parse_module((source or (FIXTURES / "memory_to_child.uir").read_text())
+                                            + REFERENCE_WRAPPER), require_ssa=True)
+        return module, module.functions[-1]
+
+    def test_interpreter_local_fifo_and_fork_pair(self):
+        for fixture, scale, offset in (("local_fifo", 18, 51), ("fork_pair", 11, 23)):
+            module = verify_module(parse_module((FIXTURES / f"{fixture}.uir").read_text()), require_ssa=True)
+            for value in (0, 7, 251, 255, 19, 83):
+                with self.subTest(fixture=fixture, value=value):
+                    result = run_uir(module.functions[0], {"value": value}, module=module, trace=True)
+                    self.assertEqual(result.return_value, (scale * value + offset) & 255)
+
+    def test_interpreter_memory_to_child_and_deadlock_diagnostics(self):
+        module, entry = self._memory_reference()
+        for values, bias in memory_vectors():
+            original = list(values)
+            result = run_uir(entry, {"bias": bias}, arrays={"memory": values}, module=module, trace=True)
+            self.assertEqual(result.return_value, (values[3] + 2 * values[0] + 3 * values[6] + 5 * values[2] + bias) & 0xffffffff)
+            self.assertEqual(values, original, "the streaming feeder must not mutate memory")
+            self.assertEqual(result.state.memory.snapshot()["memory"], original)
+        source = (FIXTURES / "memory_to_child.uir").read_text()
+        sequential = source.replace("    worker:task<u32> = fork consume(tokens, start, bias)\n", "")
+        sequential = sequential.replace("result:u32 = join worker", "result:u32 = call consume(tokens, start, bias)")
+        early_join = source.replace("    result:u32 = join worker\n", "")
+        early_join = early_join.replace("    a:u32 = load memory", "    result:u32 = join worker\n    a:u32 = load memory", 1)
+        for case in (sequential, early_join):
+            module, entry = self._memory_reference(case)
+            with self.assertRaisesRegex(InterpreterError, "deadlock"):
+                run_uir(entry, {"bias": 0}, arrays={"memory": list(range(8))}, module=module)
 
     @unittest.skipUnless(shutil.which("verilator") and shutil.which("c++"), "Verilator and C++ compiler required")
     def test_local_fifo_wraparound_reset_and_repeated_invocations(self):
@@ -87,6 +130,10 @@ block entry:
     ret result
 
 """ + nested
+        module = verify_module(parse_module(source), require_ssa=True)
+        for value in (0, 7, 251, 255, 19, 83):
+            self.assertEqual(run_uir(module.functions[0], {"value": value}, module=module).return_value,
+                             (11 * value + 23) & 255)
         fixture = self.output / "nested.uir"
         fixture.write_text(source)
         _, design, library = synthesize(fixture, self.output)
@@ -104,10 +151,11 @@ block entry:
                 self.assertFalse(any("tokens" in port.name for port in (*design.inputs, *design.outputs)),
                                  "local storage must not leak into the external interface")
                 observed = self._rtl(design, library, output, "memory_to_child")
-                expected = [(values[3] + 2 * values[0] + 3 * values[6] + 5 * values[2] + bias) & 0xffffffff
+                module, entry = self._memory_reference()
+                expected = [run_uir(entry, {"bias": bias}, arrays={"memory": values}, module=module).return_value
                             for values, bias in memory_vectors()]
                 results = [int(line.split()[1]) for line in observed.splitlines() if line.startswith("RESULT ")]
-                self.assertEqual(results, expected, "RTL disagrees with the arithmetic reference on memory-fed child results")
+                self.assertEqual(results, expected, "RTL and interpreter disagree on memory-fed child results")
 
     @unittest.skipUnless(shutil.which("verilator") and shutil.which("c++"), "Verilator and C++ compiler required")
     def test_ordinary_call_does_not_silently_become_concurrent(self):
@@ -128,6 +176,9 @@ block entry:
     push tokens, value
     ret value
 """
+        module = verify_module(parse_module(source), require_ssa=True)
+        with self.assertRaisesRegex(InterpreterError, "not drained"):
+            run_uir(module.functions[0], {"value": 73}, module=module)
         fixture = self.output / "residual.uir"
         fixture.write_text(source)
         _, design, library = synthesize(fixture, self.output)

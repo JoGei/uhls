@@ -29,6 +29,28 @@ block entry:
 
 
 class UIRStreamInterpreterTests(unittest.TestCase):
+    def test_retained_parent_loop_keeps_task_and_fifo_alive_across_iterations(self):
+        from test.regression.stream_memory_loops.cases import cases
+
+        module = parse_module(cases()["four"].source)
+        module.functions[0].blocks.reverse()
+        for memory, expected in (([11, 3, 17, 7], 38), ([0xFFFFFFFF, 2, 0xFFFFFFF0, 17], 2)):
+            with self.subTest(memory=memory):
+                result = run_uir(module.functions[0], module=module, arrays={"memory": memory}, trace=True)
+                self.assertEqual(result.return_value, expected)
+                for operation in ("push", "pop"):
+                    self.assertEqual([event["value"] for event in result.state.stream_transfers
+                                      if event["operation"] == operation], memory)
+                self.assertEqual(sum(event.opcode == "load" and event.kind == "exec"
+                                     for event in result.state.trace), 4)
+        early = parse_module(cases()["early_join"].source)
+        early.functions[0].blocks.reverse()
+        state = ExecutionState(trace_enabled=True)
+        with self.assertRaisesRegex(InterpreterError, "stream/task deadlock"):
+            run_uir(early.functions[0], module=early, arrays={"memory": [1, 2, 3, 4]}, state=state)
+        self.assertEqual(state.stream_transfers, [])
+        self.assertFalse(any(event.opcode == "load" for event in state.trace))
+
     def test_depth_one_fork_feeder_order_and_trace(self):
         module = program("""work:task<u8> = fork consume(q, 2:u8)
     push q, 11:u8

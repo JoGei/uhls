@@ -88,6 +88,13 @@ def ensure_modular_effect_dependencies(
     represents its recursively contained effects; calls represent callee effects.
     """
     groups = procedure_regions(design) if groups is None else groups
+    task_loop_scopes = set()
+    if any(len(members) != 1 and any("async_fork" in node.attributes or "async_join" in node.attributes
+                                   for region in members for node in region.nodes)
+           for members in groups.values()):
+        from uhls.backend.hls.streams import bounded_stream_loop_contracts
+        task_loop_scopes = {contract.procedure_id for contract in bounded_stream_loop_contracts(design, groups).values()
+                            if contract.kind == "producer"}
     imports = validate_imported_procedures(design)
     regions = {region.id: region for members in groups.values() for region in members}
     effectful: dict[str, bool] = {}
@@ -120,7 +127,7 @@ def ensure_modular_effect_dependencies(
 
     for procedure, members in groups.items():
         for region in members:
-            _validate_async_tasks(region, members)
+            _validate_async_tasks(region, members, allow_loop_scope=region.id in task_loop_scopes)
         if not region_has_effects(procedure):
             continue
         for region in members:
@@ -159,7 +166,7 @@ def ensure_modular_effect_dependencies(
                         existing.add((join.id, node.id))
 
 
-def _validate_async_tasks(region: UHIRRegion, members: tuple[UHIRRegion, ...]) -> None:
+def _validate_async_tasks(region: UHIRRegion, members: tuple[UHIRRegion, ...], *, allow_loop_scope: bool = False) -> None:
     """Validate the authoritative fork/join pairing before restoring edges.
 
     Fork results are private controller storage. A matching join is their only
@@ -187,7 +194,7 @@ def _validate_async_tasks(region: UHIRRegion, members: tuple[UHIRRegion, ...]) -
             raise ValueError(f"modular task handle on '{node.id}' requires fork/join metadata")
     if not calls and not joins:
         return
-    if len(members) != 1 or any(node.opcode in {"branch", "loop"} for node in region.nodes):
+    if not allow_loop_scope and (len(members) != 1 or any(node.opcode in {"branch", "loop"} for node in region.nodes)):
         raise ValueError(f"modular fork/join in '{region.id}' requires one straight-line procedure")
     if set(calls) != set(joins):
         raise ValueError(f"modular fork/join in '{region.id}' requires exactly one join per fork")

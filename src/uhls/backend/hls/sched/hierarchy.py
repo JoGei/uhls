@@ -135,7 +135,7 @@ def validate_modular_profile(design: UHIRDesign) -> None:
             raise ValueError("stream synthesis supports straight-line procedures without branches or loops")
     else:
         stream_loops = {}
-    loop_consumers = {contract.procedure_id for contract in stream_loops.values()}
+    loop_consumers = {contract.procedure_id for contract in stream_loops.values() if contract.kind == "consumer"}
     entries = [region_id for region_id, source in sources.items() if source.attributes.get("entry") is True]
     if len(entries) != 1:
         raise ValueError("modular scheduling requires exactly one entry procedure")

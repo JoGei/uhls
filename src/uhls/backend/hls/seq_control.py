@@ -287,7 +287,18 @@ def lower_structured_control_function(lowerer, function: Function):
             children=(header_id, body_id),
         )
         context.unit.nodes.append(node)
-        context.unit.edges.append(seq.SGEdge("data", context.cursor, node.id))
+        cursor_node = next(candidate for candidate in context.unit.nodes if candidate.id == context.cursor)
+        if cursor_node.attributes.get("async_fork") is True:
+            # A posted invocation does not make the following parent loop
+            # await child completion. Preserve its preceding local work;
+            # fork completion remains an explicit dependency of the join.
+            predecessors = {edge.source for edge in context.unit.edges
+                            if edge.target == cursor_node.id and edge.kind in {"data", "control", "mem"}
+                            and any(candidate.id == edge.source for candidate in context.unit.nodes)}
+            for predecessor in sorted(predecessors or {context.source.id}):
+                context.unit.edges.append(seq.SGEdge("data", predecessor, node.id))
+        else:
+            context.unit.edges.append(seq.SGEdge("data", context.cursor, node.id))
         for child in (header, body):
             context.unit.region_refs.append(child.unit.id)
             context.unit.edges.extend((seq._hier_edge(node.id, child.unit.id),

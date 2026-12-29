@@ -18,7 +18,7 @@ class StreamConnection:
 
 @dataclass(frozen=True)
 class BoundedStreamLoop:
-    """Derived facts for one retained scalar-accumulating stream consumer loop.
+    """Derived facts for retained memory-producer and accumulating consumer loops.
 
     These facts describe actual operations, not optional saved trip-count
     annotations. The induction value starts at zero and increases by one; its
@@ -32,21 +32,26 @@ class BoundedStreamLoop:
     induction_id: str
     increment_id: str
     condition_id: str
-    accumulator_id: str
-    accumulation_id: str
-    pop_id: str
+    accumulator_id: str | None
+    accumulation_id: str | None
+    pop_id: str | None
     bound: int
     induction_type: str
+    kind: str = "consumer"
+    load_id: str | None = None
+    push_id: str | None = None
     predicate_id: str | None = None
 
 
 def bounded_stream_loop_contracts(design, groups=None) -> dict[str, BoundedStreamLoop]:
-    """Validate one retained consumer loop from canonical region contents.
+    """Validate the first stream-loop profile from canonical region contents.
 
-    A straight-line parent forks one dedicated leaf with index=0,
-    index<literal_bound, index+=1, and one blocking pop added to its scalar
-    accumulator each iteration. Parent token counts deliberately need not
-    match: underfeeding and an early join remain synthesizable deadlocks.
+    A parent forks one dedicated one-reader accumulator. A memory-producer
+    parent may feed the accumulator from its own addressed-load/push loop.
+    All loops use index=0, index<literal_bound, index+=1, with ordered
+    blocking stream events.
+    Token counts in the parent deliberately need not match: underfeeding and
+    an early join remain synthesizable deadlocks for verification to diagnose.
     """
     from .sched.regions import procedure_regions
 
@@ -61,23 +66,39 @@ def bounded_stream_loop_contracts(design, groups=None) -> dict[str, BoundedStrea
              for member in members for node in member.nodes if node.opcode == "loop"]
     if not loops:
         return {}
-    if len(loops) != 1:
-        raise ValueError("stream synthesis supports one nonnested literal-bound consumer loop")
+    if len(loops) > 2 or len({proc for proc, _, _ in loops}) != len(loops):
+        raise ValueError("stream synthesis supports one nonnested literal-bound consumer loop and an optional memory-producer loop")
     if any(node.opcode == "branch" for owned in groups.values() for region in owned for node in region.nodes):
         raise ValueError("bounded stream loops do not support branches")
-    consumer_id, members, loop = loops[0]
-    if any(len(owned) != 1 for name, owned in groups.items() if name != consumer_id):
-        raise ValueError("bounded stream loops require straight-line procedures outside the consumer")
-    contract = _bounded_stream_loop_contract(consumer_id, members, loop, stage=design.stage)
-    calls = [node for owned in groups.values() for region in owned for node in region.nodes
-             if node.opcode == "call" and node.attributes.get("child") == consumer_id]
-    if len(calls) != 1 or calls[0].attributes.get("async_fork") is not True:
-        raise ValueError(f"bounded stream loop '{consumer_id}' requires one dedicated fork from a straight-line parent")
-    return {loop.id: contract}
+    loop_procedures = {proc for proc, _, _ in loops}
+    if any(len(owned) != 1 for name, owned in groups.items() if name not in loop_procedures):
+        raise ValueError("bounded stream loops require straight-line procedures outside the bounded producer and leaf")
+    contracts = {loop.id: _bounded_stream_loop_contract(proc, members, loop, stage=design.stage)
+                 for proc, members, loop in loops}
+    consumers = [contract for contract in contracts.values() if contract.kind == "consumer"]
+    producers = [contract for contract in contracts.values() if contract.kind == "producer"]
+    if len(consumers) != 1 or len(producers) > 1:
+        raise ValueError("bounded stream loops require one consumer and at most one memory producer")
+    consumer_id = consumers[0].procedure_id
+    calls = [(parent, node) for parent, owned in groups.items() for region in owned
+             for node in region.nodes if node.opcode == "call" and node.attributes.get("child") == consumer_id]
+    if len(calls) != 1 or calls[0][1].attributes.get("async_fork") is not True:
+        raise ValueError(f"bounded stream loop '{consumer_id}' requires one dedicated fork from a straight-line parent or memory producer")
+    if producers:
+        producer = producers[0]
+        if calls[0][0] != producer.procedure_id:
+            raise ValueError("bounded memory producer must directly fork its stream consumer")
+        source = next(node for node in groups[producer.procedure_id][0].nodes if node.attributes.get("role") == "source")
+        queue, = local_streams(source)
+        if calls[0][1].operands[1:] != (queue + ".reader",):
+            raise ValueError("bounded memory producer must delegate its own FIFO reader to the consumer")
+    return contracts
 
 
 def _bounded_stream_loop_contract(proc, members, loop, *, stage):
-    """Derive the consumer contract from actual operations and recurrences."""
+    """Derive one role from actual retained operations and scalar recurrences."""
+    from .memory import memory_element_type
+
     def reject(detail):
         raise ValueError(f"bounded stream loop '{proc}/{loop.id}' {detail}")
 
@@ -89,8 +110,12 @@ def _bounded_stream_loop_contract(proc, members, loop, *, stage):
     owned = local_streams(source)
     endpoints = endpoint_types(source)
     readers = {name: kind for name, kind in endpoints.items() if stream_type(kind)[0] == "in"}
-    if owned or len(readers) != 1 or len(endpoints) != 1:
-        reject("requires one formal reader endpoint and no private stream storage")
+    kind = "producer" if owned else "consumer"
+    if kind == "consumer":
+        if len(readers) != 1 or len(endpoints) != 1:
+            reject("requires one formal reader endpoint and no private stream storage")
+    elif len(owned) != 1 or len(endpoints) != 2 or source.attributes.get("entry") is not True:
+        reject("requires one entry-owned FIFO and no external stream endpoints")
     node_regions = {node.id: region.id for region in members for node in region.nodes}
     nodes = {node.id: node for region in members for node in region.nodes}
     aliases = dict(nodes)
@@ -151,8 +176,8 @@ def _bounded_stream_loop_contract(proc, members, loop, *, stage):
     expected_header = {condition.id, *(node.id for node in carries)}
     if predicate is not None:
         expected_header.add(predicate.id)
-    if induction not in carries or len(carries) != 2 or set(node.id for node in operations(header)) != expected_header:
-        reject("requires exactly the induction carry, accumulation carry, and header comparison")
+    if induction not in carries or len(carries) != (2 if kind == "consumer" else 1) or set(node.id for node in operations(header)) != expected_header:
+        reject("requires exactly the induction carry, optional consumer accumulation carry, and header comparison")
     for carry in carries:
         if carry.operands != (carry.attributes.get("initial_operand"), carry.attributes.get("backedge_operand")):
             reject("requires carry operands matching their initialization and backedge")
@@ -170,6 +195,44 @@ def _bounded_stream_loop_contract(proc, members, loop, *, stage):
             or not any(aliases.get(increment.operands[i]) is induction
                        and literal(increment.operands[1 - i], induction_type) == 1 for i in (0, 1))):
         reject("requires a unit induction increment in the unique body/latch")
+    if kind == "producer":
+        loads = [node for node in operations(body) if node.opcode == "load"]
+        pushes = [node for node in operations(body) if node.opcode == "push"]
+        if len(loads) != 1 or len(pushes) != 1:
+            reject("requires exactly one addressed load and one FIFO push per iteration")
+        load, push = loads[0], pushes[0]
+        queue, spec = next(iter(owned.items()))
+        params = dict(zip(source.attributes.get("params", ()), source.attributes.get("param_types", ()), strict=True))
+        memory_type = params.get(load.operands[0]) if len(load.operands) == 2 else None
+        if (len(params) != 1 or memory_element_type(memory_type) != spec["element_type"]
+                or load.result_type != spec["element_type"] or aliases.get(load.operands[1]) is not induction):
+            reject("requires a matching whole-array parameter load indexed by its induction carry")
+        extent = re.fullmatch(r"memref<[iu][1-9][0-9]*,\s*([1-9][0-9]*)>", memory_type)
+        if extent is None or bound > int(extent[1]):
+            reject("requires a fixed memory extent covering every literal-bound load")
+        if (len(push.operands) != 2 or push.operands[0] != queue + ".writer"
+                or aliases.get(push.operands[1]) is not load or push.result_type is not None):
+            reject("must push the held load result to its own FIFO writer")
+        if {node.id for node in operations(body)} != {load.id, push.id, increment.id}:
+            reject("does not support additional producer body operations, stores, calls, or nested control")
+        roots = operations(members[0])
+        forks = [node for node in roots if node.opcode == "call" and node.attributes.get("async_fork") is True]
+        joins = [node for node in roots if "async_join" in node.attributes]
+        returns = [node for node in roots if node.opcode == "ret"]
+        if (len(forks) != 1 or len(joins) != 1 or len(returns) != 1
+                or joins[0].attributes.get("async_join") != forks[0].id
+                or len(returns[0].operands) != 1 or aliases.get(returns[0].operands[0]) is not joins[0]
+                or {node.id for node in roots} != {loop.id, forks[0].id, joins[0].id, returns[0].id}):
+            reject("requires one fork, loop, scalar join and final joined-result return")
+        order = source.attributes.get("effect_order")
+        if (not isinstance(order, tuple) or any(node.id not in order for node in (loop, forks[0], joins[0]))
+                or order.index(forks[0].id) >= order.index(loop.id)
+                or order.index(forks[0].id) >= order.index(joins[0].id)):
+            reject("requires its fork before the producer loop and matching join")
+        return BoundedStreamLoop(proc, loop.id, header_id, body_id, induction.id,
+                                 increment.id, condition.id, None, None, None, bound,
+                                 induction_type, kind="producer", load_id=load.id, push_id=push.id,
+                                 predicate_id=predicate.id if predicate is not None else None)
     accumulator = next(node for node in carries if node is not induction)
     pops = [node for node in operations(body) if node.opcode == "pop"]
     if len(pops) != 1 or pops[0].operands != (next(iter(readers)),):

@@ -150,6 +150,78 @@ class SpinFailureTests(_Artifacts):
                     verify_spin(_DONE, output_dir=self.root, **options)
                 run.assert_not_called()
 
+    def vector_tools(self, outputs):
+        spin, cc, base = self.fake_tools()
+        attempts = iter(outputs)
+
+        def run(command, directory, timeout):
+            if Path(command[0]).name != "pan":
+                return base(command, directory, timeout)
+            output = next(attempts)
+            if isinstance(output, Exception):
+                raise output
+            if "VECTORSZ" in output:
+                (directory / "model.pml.trail").write_text("aborted configuration trail\n")
+            return subprocess.CompletedProcess(command, 0, output, "")
+        return spin, cc, run
+
+    def test_exact_vector_failure_recompiles_with_same_limits_and_archives_aborted_trail(self):
+        diagnostic = "pan: error, VECTORSZ too small, recompile pan.c with -DVECTORSZ=N with N>1332\n"
+        spin, cc, run = self.vector_tools([diagnostic, _SUMMARY])
+        with patch("uhls.backend.hls.verify.spin._run", side_effect=run):
+            result = verify_spin(_DONE, output_dir=self.root, spin=spin, cc=cc,
+                                 max_depth=12345, memory_mb=73, timeout=7)
+        self.assertEqual(result.status, "proved", result.reason)
+        report = self.report(result, _DONE)
+        self.assertEqual(report["trails"], [])
+        self.assertEqual([attempt["vector_bytes"] for attempt in report["attempts"]], [1024, 2048])
+        self.assertEqual(report["attempts"][0]["status"], "vector_too_small")
+        self.assertEqual(report["attempts"][1]["status"], "proved")
+        archive, = report["attempts"][0]["archived_trails"]
+        self.assertEqual((result.directory / archive).read_text(), "aborted configuration trail\n")
+        self.assertEqual((result.directory / "verify.stdout").read_text(), _SUMMARY)
+        self.assertEqual((result.directory / "verify-attempt-1.stdout").read_text(), diagnostic)
+        for entry in report["commands"]:
+            if entry["stage"] == "compile":
+                self.assertIn("-DMEMLIM=73", entry["argv"])
+                self.assertIn("-DNOREDUCE", entry["argv"])
+            if entry["stage"] == "verify":
+                self.assertIn("-m12345", entry["argv"])
+                self.assertIn("-b", entry["argv"])
+        self.assertEqual(report["limits"]["timeout_seconds_per_command"], 7)
+
+    def test_vector_retries_are_bounded_and_do_not_handle_other_failures(self):
+        exact = "pan: error, VECTORSZ too small, recompile pan.c with -DVECTORSZ=N with N>{}\n"
+        cases = {
+            "attempt limit": ([exact.format(1332), exact.format(2500), exact.format(5000)], 3),
+            "capacity limit": ([exact.format(1048576)], 1),
+            "nonexact diagnostic": (["pan: VECTORSZ is too small\n"], 1),
+            "additional memory failure": ([exact.format(1332) + "out of memory\n"], 1),
+        }
+        for label, (outputs, expected_attempts) in cases.items():
+            with self.subTest(case=label):
+                spin, cc, run = self.vector_tools(outputs)
+                with patch("uhls.backend.hls.verify.spin._run", side_effect=run):
+                    result = verify_spin(_DONE, output_dir=self.root, spin=spin, cc=cc)
+                self.assertEqual(result.status, "unknown", result.reason)
+                report = self.report(result, _DONE)
+                self.assertEqual(len(report["attempts"]), expected_attempts)
+                self.assertNotIn("replay", {entry["stage"] for entry in report["commands"]})
+
+    def test_timeout_after_vector_resize_is_still_unknown_and_preserves_each_log(self):
+        diagnostic = "pan: error, VECTORSZ too small, recompile pan.c with -DVECTORSZ=N with N>1332\n"
+        error = subprocess.TimeoutExpired(["pan"], 0.1, output="partial second search\n", stderr="stopped\n")
+        spin, cc, run = self.vector_tools([diagnostic, error])
+        with patch("uhls.backend.hls.verify.spin._run", side_effect=run):
+            result = verify_spin(_DONE, output_dir=self.root, spin=spin, cc=cc, timeout=0.1)
+        self.assertEqual(result.status, "unknown", result.reason)
+        report = self.report(result, _DONE)
+        self.assertEqual(report["trails"], [])
+        self.assertEqual(report["attempts"][-1]["status"], "unknown")
+        self.assertTrue(report["commands"][-1]["timed_out"])
+        self.assertEqual((result.directory / "verify-attempt-1.stdout").read_text(), diagnostic)
+        self.assertEqual((result.directory / "verify-attempt-2.stdout").read_text(), "partial second search\n")
+
 
 @unittest.skipUnless(_SPIN and _CC, "SPIN and a C compiler are required; set UHLS_SPIN/UHLS_CC")
 class SpinIntegrationTests(_Artifacts):
@@ -220,6 +292,30 @@ class SpinIntegrationTests(_Artifacts):
         self.assertEqual(bad.status, "counterexample", bad.reason)
         self.assertEqual(report["claim"], "never_done")
         self.assertIn("(never_done)", (bad.directory / "verify.stdout").read_text())
+
+    def test_real_large_state_vector_recompiles_then_checks_safety_and_selected_claim(self):
+        model = "byte payload[1300]; bool done=false; init { payload[1299]=1; assert(payload[1299]==1); done=true; }\nltl completion { <> done }\n"
+        for claim in (None, "completion"):
+            with self.subTest(claim=claim):
+                result, report = self.verify(model, claim=claim)
+                self.assertEqual(result.status, "proved", result.reason)
+                self.assertEqual(len(report["attempts"]), 2)
+                self.assertEqual(report["attempts"][0]["status"], "vector_too_small")
+                self.assertGreater(report["attempts"][1]["vector_bytes"], 1300)
+                self.assertEqual(report["trails"], [])
+                self.assertTrue(report["attempts"][0]["archived_trails"])
+
+    def test_real_violation_after_vector_resize_replays_only_the_new_trail(self):
+        model = "byte payload[1300]; init { payload[1299]=1; assert(payload[1299]==0); }\n"
+        result, report = self.verify(model)
+        self.assertEqual(result.status, "counterexample", result.reason)
+        self.assertEqual(len(report["attempts"]), 2)
+        self.assertEqual(report["attempts"][-1]["status"], "counterexample")
+        self.assertEqual(report["trails"], ["model.pml.trail"])
+        self.assertTrue(report["attempts"][0]["archived_trails"])
+        replay = (result.directory / "replay.stdout").read_text()
+        self.assertIn("assertion violated", replay)
+        self.assertNotIn("VECTORSZ", replay)
 
 
 if __name__ == "__main__":

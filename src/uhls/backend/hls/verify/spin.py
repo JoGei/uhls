@@ -22,6 +22,15 @@ from pathlib import Path
 from typing import Literal
 
 
+_INITIAL_VECTOR_BYTES = 1024
+_MAX_VECTOR_BYTES = 1024 * 1024
+_MAX_VECTOR_ATTEMPTS = 3
+_VECTOR_DIAGNOSTIC = re.compile(
+    r"^pan: error, VECTORSZ too small, recompile pan\.c with -DVECTORSZ=N with N>([0-9]+)\s*$",
+    re.M,
+)
+
+
 @dataclass(frozen=True)
 class SpinResult:
     status: Literal["proved", "counterexample", "unknown", "error"]
@@ -64,6 +73,10 @@ def verify_spin(
     completed check of this finite model/property only. ``counterexample``
     requires a replayed model-level witness; neither result certifies RTL.
     Limits apply to each subprocess; pan also has a search memory/depth bound.
+    An exact VECTORSZ-too-small diagnostic permits at most two recompilations,
+    with a vector capacity bounded by one MiB and the requested memory limit.
+    Every attempt and aborted trail is retained separately; the final verifier
+    still has to complete an exact check under the original search limits.
     SPIN 6.5.2+ in the 6.x series and a GCC/Clang-compatible C compiler are
     supported. Invalid adapter arguments raise ValueError; tool failures are
     returned as results. The output directory must be writable.
@@ -86,19 +99,25 @@ def verify_spin(
         "scope": "supplied finite Promela model; no RTL correspondence established",
         "model_sha256": hashlib.sha256(model.encode("utf-8")).hexdigest(),
         "limits": {"timeout_seconds_per_command": timeout, "max_depth": max_depth,
-                   "memory_mb": memory_mb},
-        "versions": {}, "commands": [],
+                   "memory_mb": memory_mb, "vector_bytes_max": min(_MAX_VECTOR_BYTES, memory_mb * 1024 * 1024),
+                   "vector_attempts_max": _MAX_VECTOR_ATTEMPTS},
+        "versions": {}, "commands": [], "attempts": [],
     }
 
     def finish(status, reason, errors=None):
+        if report["attempts"] and report["attempts"][-1]["status"] == "running":
+            report["attempts"][-1].update(status=status, reason=reason)
         report.update(status=status, reason=reason, errors=errors,
                       trails=sorted(path.name for path in directory.glob("*.trail")))
         (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         return SpinResult(status, reason, directory, errors)
 
-    def run(stage, command):
+    def run(stage, command, *, attempt=None):
+        log_name = stage if attempt is None else f"{stage}-attempt-{attempt}"
         entry = {"stage": stage, "argv": command, "returncode": None,
-                 "stdout": f"{stage}.stdout", "stderr": f"{stage}.stderr", "timed_out": False}
+                 "stdout": f"{log_name}.stdout", "stderr": f"{log_name}.stderr", "timed_out": False}
+        if attempt is not None:
+            entry["attempt"] = attempt
         report["commands"].append(entry)
         try:
             completed = _run(command, directory, timeout)
@@ -114,6 +133,11 @@ def verify_spin(
             completed = None
         (directory / entry["stdout"]).write_text(stdout, encoding="utf-8")
         (directory / entry["stderr"]).write_text(stderr, encoding="utf-8")
+        if attempt is not None:
+            # Existing consumers read these convenient final-attempt aliases.
+            # Report entries always refer to the preserved attempt-specific logs.
+            (directory / f"{stage}.stdout").write_text(stdout, encoding="utf-8")
+            (directory / f"{stage}.stderr").write_text(stderr, encoding="utf-8")
         return completed
 
     def failed(stage, errors=None):
@@ -145,16 +169,41 @@ def verify_spin(
     flags = ["-O2", "-DNOREDUCE", f"-DMEMLIM={memory_mb}"]
     if claim is None:
         flags += ["-DSAFETY", "-DNOCLAIM"]
-    completed = run("compile", [executables["cc"], *flags, "-o", "pan", "pan.c"])
-    if completed is None or completed.returncode != 0 or not (directory / "pan").is_file():
-        return failed("verifier compilation")
     command = [str(directory / "pan"), f"-m{max_depth}", "-b", "-w18"]
     if claim is not None:
         command += ["-a", "-N", claim]
-    completed = run("verify", command)
-    if completed is None:
-        return failed("model checking")
-    output = completed.stdout + "\n" + completed.stderr
+    vector_bytes = _INITIAL_VECTOR_BYTES
+    for attempt in range(1, _MAX_VECTOR_ATTEMPTS + 1):
+        attempt_report = {"attempt": attempt, "vector_bytes": vector_bytes, "status": "running"}
+        report["attempts"].append(attempt_report)
+        completed = run("compile", [executables["cc"], *flags, f"-DVECTORSZ={vector_bytes}", "-o", "pan", "pan.c"], attempt=attempt)
+        if completed is None or completed.returncode != 0 or not (directory / "pan").is_file():
+            return failed("verifier compilation")
+        completed = run("verify", command, attempt=attempt)
+        if completed is None:
+            return failed("model checking")
+        output = completed.stdout + "\n" + completed.stderr
+        resize = _VECTOR_DIAGNOSTIC.search(output)
+        if resize is None:
+            break
+        required = int(resize[1])
+        attempt_report.update(status="vector_too_small", required_bytes_above=required,
+                              reason="verifier aborted before completing its state-vector check", archived_trails=[])
+        # SPIN emits an error trail for this configuration failure. It is not a
+        # model witness and must never leak into a later proved report/replay.
+        for trail in sorted(directory.glob("*.trail")):
+            archive = directory / f"vector-attempt-{attempt}" / trail.name
+            archive.parent.mkdir(exist_ok=True)
+            trail.replace(archive)
+            attempt_report["archived_trails"].append(str(archive.relative_to(directory)))
+        # Increasing the vector cannot repair any other resource failure.
+        if re.search(r"max search depth|depth limit|out of memory|memory limit|cannot allocate|not enough memory|time limit", output, re.I):
+            return finish("unknown", "search resource limit reached during vector sizing; no complete proof")
+        proposed = max(vector_bytes * 2, 1 << required.bit_length())
+        if attempt == _MAX_VECTOR_ATTEMPTS or proposed > report["limits"]["vector_bytes_max"]:
+            return finish("unknown", "state-vector sizing limit reached; no complete proof")
+        attempt_report["retry_vector_bytes"] = proposed
+        vector_bytes = proposed
     summary = re.search(r"State-vector\s+\d+\s+byte,\s*depth reached\s+\d+,\s*errors:\s*(\d+)", output)
     errors = int(summary[1]) if summary else None
     # -b deliberately emits an error trail at the depth limit. That trail is

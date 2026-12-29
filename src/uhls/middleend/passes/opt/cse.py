@@ -9,6 +9,7 @@ from uhls.middleend.uir import (
     Block,
     BranchOp,
     CallOp,
+    ForkOp,
     CompareOp,
     CondBranchOp,
     ConstOp,
@@ -73,6 +74,7 @@ def cse_function(function: Function) -> Function:
             return_type=result.return_type,
             entry=result.entry,
             local_arrays=deepcopy(result.local_arrays),
+            local_streams=deepcopy(result.local_streams),
         )
     return result
 
@@ -158,6 +160,9 @@ def _rewrite_instruction_operands(instruction: object, replacements: dict[str, s
                 for incoming in instruction.incoming
             ],
         )
+    if isinstance(instruction, ForkOp):
+        return ForkOp(instruction.handle, instruction.type, instruction.callee,
+                        [_rewrite_operand(value, replacements) for value in instruction.operands])
     if isinstance(instruction, CallOp):
         return CallOp(
             instruction.callee,

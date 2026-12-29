@@ -67,7 +67,20 @@ class StreamType:
         return f"{prefix}<{self.element_type}>"
 
 
-Type = ScalarType | ArrayType | StreamType
+@dataclass(frozen=True)
+class TaskType:
+    """An invocation handle consumed only by join, carrying its result type."""
+
+    result_type: ScalarType | str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "result_type", normalize_scalar_type(self.result_type))
+
+    def __str__(self) -> str:
+        return f"task<{self.result_type}>"
+
+
+Type = ScalarType | ArrayType | StreamType | TaskType
 TypeLike = Type | str
 
 
@@ -89,7 +102,7 @@ def coerce_scalar_type(type_hint: Any | None) -> ScalarType | None:
         return None
     if isinstance(type_hint, ScalarType):
         return type_hint
-    if isinstance(type_hint, (ArrayType, StreamType)):
+    if isinstance(type_hint, (ArrayType, StreamType, TaskType)):
         return None
 
     if isinstance(type_hint, str):
@@ -115,10 +128,13 @@ def normalize_type(type_hint: TypeLike | None) -> Type | None:
     """Convert a type spelling or object into a canonical type object."""
     if type_hint is None:
         return None
-    if isinstance(type_hint, (ScalarType, ArrayType, StreamType)):
+    if isinstance(type_hint, (ScalarType, ArrayType, StreamType, TaskType)):
         return type_hint
 
     text = str(type_hint).strip()
+    task_match = re.fullmatch(r"task<\s*(i1|i8|i16|i32|u8|u16|u32)\s*>", text)
+    if task_match is not None:
+        return TaskType(task_match.group(1))
     stream_match = re.fullmatch(r"(istream|ostream)<\s*(i1|i8|i16|i32|u8|u16|u32)\s*>", text)
     if stream_match is not None:
         prefix, element = stream_match.groups()

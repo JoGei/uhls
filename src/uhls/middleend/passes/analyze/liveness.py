@@ -8,6 +8,8 @@ from uhls.middleend.uir import (
     ArrayType,
     BinaryOp,
     CallOp,
+    ForkOp,
+    JoinOp,
     CompareOp,
     CondBranchOp,
     Function,
@@ -142,7 +144,7 @@ def _instruction_uses(instruction: object, symbol_names: set[str]) -> set[str]:
         )
     if isinstance(instruction, PushOp):
         return _operand_scalar_names(instruction.value, symbol_names)
-    if isinstance(instruction, CallOp):
+    if isinstance(instruction, (CallOp, ForkOp)):
         used: set[str] = set()
         for operand in instruction.operands:
             used |= _operand_scalar_names(operand, symbol_names)

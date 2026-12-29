@@ -60,7 +60,7 @@ _ALLOCATION_ALGORITHMS = frozenset({"min_delay", "min_ii"})
 _STRUCTURAL_EXECUTABILITY_OPS = frozenset(
     {"nop", "branch", "loop", "call", "phi", "print", "const", "param", "sel", "ret", "pop", "push"}
 ) | _ADAPTER_OPS
-_IMPLICIT_EXECUTABILITY_OPS = frozenset({"br", "cbr", "call", "const", "param", "phi", "print", "ret", "pop", "push"})
+_IMPLICIT_EXECUTABILITY_OPS = frozenset({"br", "cbr", "fork", "join", "call", "const", "param", "phi", "print", "ret", "pop", "push"})
 
 
 def dummy_executability_graph() -> ExecutabilityGraph:

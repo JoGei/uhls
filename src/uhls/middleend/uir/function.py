@@ -19,6 +19,7 @@ class Function:
     return_type: ScalarType | str = field(default="i32")
     entry: str = "entry"
     local_arrays: dict[str, dict[str, object]] = field(default_factory=dict)
+    local_streams: dict[str, dict[str, object]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.return_type = normalize_scalar_type(self.return_type)

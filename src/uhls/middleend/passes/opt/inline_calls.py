@@ -47,6 +47,9 @@ def inline_calls(
     pass_args: tuple[str, ...] = (),
 ) -> Module:
     """Inline direct calls between module-local µIR functions."""
+    if any(op.opcode in {"fork", "join"} for function in module.functions
+           for block in function.blocks for op in block.instructions):
+        raise InlineError("inlining task-containing modules is unsupported; preserve fork/join ownership")
     requested_callers, requested_callees = _inline_selectors(pass_args)
     requested_caller_set = set(requested_callers)
     requested_callee_set = set(requested_callees)
@@ -149,6 +152,8 @@ def _inline_call_site(
     call = block.instructions[instruction_index]
     if not isinstance(call, CallOp):
         raise InlineError("inline target is not a call instruction")
+    if callee.local_streams:
+        raise InlineError(f"inlining function '{callee.name}' with owned local streams is unsupported")
 
     if len(call.operands) != len(callee.params):
         raise InlineError(

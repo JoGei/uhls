@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .types import ScalarType, TypeLike, normalize_scalar_type
+from .types import ScalarType, TaskType, TypeLike, normalize_scalar_type, normalize_type
 from .values import IncomingValue
 
 COMPACT_OPCODE_LABELS = {
@@ -32,6 +32,8 @@ COMPACT_OPCODE_LABELS = {
     "store": "st",
     "pop": "pop",
     "push": "push",
+    "fork": "fork",
+    "join": "join",
     "phi": "phi",
     "call": "call",
     "print": "print",
@@ -158,7 +160,7 @@ class PopOp:
 
 @dataclass(slots=True)
 class PushOp:
-    """A blocking, effectful write to one named output endpoint."""
+    """``push endpoint, value``; a blocking, effectful stream write."""
 
     endpoint: str
     value: object
@@ -167,6 +169,36 @@ class PushOp:
     @property
     def operands(self) -> list[object]:
         return [self.endpoint, self.value]
+
+
+@dataclass(slots=True)
+class ForkOp:
+    """Explicitly fork one statically named task; the handle is not a value."""
+
+    handle: str
+    type: TaskType | str
+    callee: str
+    operands: list[object]
+    opcode: str = field(default="fork", init=False)
+
+    def __post_init__(self) -> None:
+        self.type = normalize_type(self.type)
+        if not isinstance(self.type, TaskType):
+            raise ValueError("fork requires a task<T> handle type")
+
+
+@dataclass(slots=True)
+class JoinOp:
+    """Wait for a forked task and define its scalar result."""
+
+    handle: str
+    dest: str | None = None
+    type: ScalarType | str | None = None
+    opcode: str = field(default="join", init=False)
+
+    def __post_init__(self) -> None:
+        if self.type is not None:
+            self.type = normalize_scalar_type(self.type)
 
 
 @dataclass(slots=True)
@@ -265,6 +297,8 @@ Instruction = (
     | StoreOp
     | PopOp
     | PushOp
+    | ForkOp
+    | JoinOp
     | PhiOp
     | CallOp
     | PrintOp

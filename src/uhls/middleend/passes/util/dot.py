@@ -7,6 +7,8 @@ from functools import singledispatch
 from uhls.middleend.uir import (
     BinaryOp,
     CallOp,
+    ForkOp,
+    JoinOp,
     COMPACT_OPCODE_LABELS,
     CompareOp,
     CondBranchOp,
@@ -381,7 +383,7 @@ def _operation_input_names(operation: object) -> tuple[tuple[str, str], ...]:
             names.append((operation.index, "value"))
         if isinstance(operation.value, str):
             names.append((operation.value, "value"))
-    elif isinstance(operation, (CallOp, PrintOp)):
+    elif isinstance(operation, (CallOp, ForkOp, PrintOp)):
         for operand in operation.operands:
             if isinstance(operand, str):
                 names.append((operand, "value"))

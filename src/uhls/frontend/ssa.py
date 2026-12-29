@@ -12,6 +12,8 @@ from uhls.middleend.uir import (
     Block,
     BranchOp,
     CallOp,
+    ForkOp,
+    JoinOp,
     CompareOp,
     CondBranchOp,
     ConstOp,
@@ -249,7 +251,7 @@ def _rename_instruction_operands(instruction: object, stacks: dict[str, list[str
         return
     if isinstance(instruction, PhiOp):
         return
-    if isinstance(instruction, CallOp):
+    if isinstance(instruction, (CallOp, ForkOp)):
         instruction.operands = [_rewrite_operand(operand, stacks) for operand in instruction.operands]
         return
     if isinstance(instruction, PrintOp):

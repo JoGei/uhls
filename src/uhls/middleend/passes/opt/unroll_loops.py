@@ -32,6 +32,8 @@ from uhls.middleend.uir import (
 
 def unroll_loops_function(function: Function, target_loop: str, count: int) -> Function:
     """Unroll one canonical single-block loop identified by its header name."""
+    if any(op.opcode in {"fork", "join"} for block in function.blocks for op in block.instructions):
+        raise ValueError("unrolling task-containing functions is unsupported; preserve fork/join ownership")
     if count <= 1:
         raise ValueError(f"unroll count must be greater than 1, got {count}")
 
@@ -230,6 +232,7 @@ def _leading_phi_instructions(block: Block) -> list[PhiOp]:
 def _collect_used_symbols(function: Function) -> set[str]:
     used = {parameter.name for parameter in function.params}
     used.update(function.local_arrays)
+    used.update(function.local_streams)
     for block in function.blocks:
         for instruction in block.instructions:
             dest = getattr(instruction, "dest", None)

@@ -1,0 +1,27 @@
+func local_fifo(value:u8) -> u8
+local tokens:stream<u8> depth=3
+
+block entry:
+    b:u8 = add value, 1:u8
+    c:u8 = add value, 2:u8
+    d:u8 = add value, 3:u8
+    e:u8 = add value, 4:u8
+    push tokens, value
+    push tokens, b
+    push tokens, c
+    first:u8 = pop tokens
+    second:u8 = pop tokens
+    push tokens, d
+    push tokens, e
+    third:u8 = pop tokens
+    fourth:u8 = pop tokens
+    fifth:u8 = pop tokens
+    w1:u8 = mul second, 2:u8
+    w2:u8 = mul third, 3:u8
+    w3:u8 = mul fourth, 5:u8
+    w4:u8 = mul fifth, 7:u8
+    s0:u8 = add first, w1
+    s1:u8 = add s0, w2
+    s2:u8 = add s1, w3
+    result:u8 = add s2, w4
+    ret result

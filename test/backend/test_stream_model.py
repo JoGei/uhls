@@ -111,6 +111,13 @@ class StreamModelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported stream controller expression"):
             export_stream_model(changed, self.connections)
 
+    def test_local_fifo_metadata_does_not_silently_extend_proof_scope(self):
+        changed = copy.deepcopy(self.stages)
+        source = next(node for node in changed["p"].regions[0].nodes if node.attributes.get("role") == "source")
+        source.attributes["local_streams"] = '{"q":{"depth":1,"element_type":"u8"}}'
+        with self.assertRaisesRegex(ValueError, "function-local FIFOs or fork/join hierarchy"):
+            export_stream_model(changed, self.connections)
+
     def test_scalar_arguments_and_cyclic_stage_graph_are_outside_profile(self):
         changed = copy.deepcopy(self.stages)
         source = next(node for node in changed["p"].regions[0].nodes if node.attributes.get("role") == "source")

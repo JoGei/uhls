@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from uhls.backend.hls.alloc import _looks_like_literal_operand
 from uhls.backend.hls.callable_imports import imported_contract, validate_imported_procedures
-from uhls.backend.hls.streams import is_stream_operation
+from uhls.backend.hls.streams import endpoint_types, is_stream_operation
 from uhls.backend.hls.memory import is_memory_operation
 from uhls.backend.hls.uhir.model import UHIREdge, UHIRDesign, UHIRNode, UHIRRegion
 
@@ -111,13 +111,16 @@ def ensure_modular_effect_dependencies(
         return effectful[region_id]
 
     def node_has_effects(node: UHIRNode) -> bool:
-        if is_memory_operation(node) or is_stream_operation(node):
+        if is_memory_operation(node) or is_stream_operation(node) or "async_join" in node.attributes:
             return True
         if node.opcode == "call":
-            return region_has_effects(node.attributes.get("child"))
+            callee_effects = region_has_effects(node.attributes.get("child"))
+            return node.attributes.get("async_fork") is True or callee_effects
         return any([region_has_effects(node.attributes.get(attr)) for attr in control_children(node)])
 
     for procedure, members in groups.items():
+        for region in members:
+            _validate_async_tasks(region, members)
         if not region_has_effects(procedure):
             continue
         for region in members:
@@ -125,16 +128,86 @@ def ensure_modular_effect_dependencies(
                 continue
             source = next(node for node in region.nodes if node.attributes.get("role") == "source")
             candidates = {node.id: node for node in region.nodes
-                          if node.opcode in {"load", "store", "call", "branch", "loop", "pop", "push"}}
+                          if node.opcode in {"load", "store", "call", "branch", "loop", "pop", "push"}
+                          or "async_join" in node.attributes}
             order = source.attributes.get("effect_order")
             if (not isinstance(order, tuple) or any(not isinstance(value, str) for value in order)
                     or len(order) != len(set(order)) or set(order) != set(candidates)):
                 raise ValueError(f"modular memory region '{region.id}' requires a complete unique effect_order source trace; resequence the source")
             selected = [node_id for node_id in order if node_has_effects(candidates[node_id])]
             existing = {(edge.source, edge.target) for edge in region.edges if edge.kind != "seq"}
-            for predecessor, successor in zip(selected, selected[1:]):
-                if (predecessor, successor) not in existing:
-                    region.edges.append(UHIREdge("control", predecessor, successor, {"effect": True}))
+            previous = None
+            for successor in selected:
+                node = candidates[successor]
+                predecessors = [] if previous is None else [previous]
+                if "async_join" in node.attributes:
+                    predecessors.append(node.attributes["async_join"])
+                for predecessor in predecessors:
+                    if (predecessor, successor) not in existing:
+                        region.edges.append(UHIREdge("control", predecessor, successor, {"effect": True}))
+                        existing.add((predecessor, successor))
+                # Posting a task does not wait for child admission or completion.
+                # The next parent effect still follows the preceding parent
+                # effect; only its explicit join advances the chain past a task.
+                if node.attributes.get("async_fork") is not True:
+                    previous = successor
+            joins = [node for node in candidates.values() if "async_join" in node.attributes]
+            for join in joins:
+                for node in region.nodes:
+                    if node.opcode == "ret" and (join.id, node.id) not in existing:
+                        region.edges.append(UHIREdge("control", join.id, node.id, {"effect": True}))
+                        existing.add((join.id, node.id))
+
+
+def _validate_async_tasks(region: UHIRRegion, members: tuple[UHIRRegion, ...]) -> None:
+    """Validate the authoritative fork/join pairing before restoring edges.
+
+    Fork results are private controller storage. A matching join is their only
+    scalar reader; deleting graph edges cannot expose those results early.
+    """
+    calls = {}
+    joins = {}
+    handles = set()
+    for node in region.nodes:
+        if "async_fork" in node.attributes:
+            handle = node.attributes.get("task_handle")
+            if (node.opcode != "call" or node.attributes["async_fork"] is not True
+                    or not isinstance(handle, str) or not handle or handle in handles
+                    or node.result_type is None or node.attributes.get("role") is not None
+                    or "async_join" in node.attributes):
+                raise ValueError(f"modular fork '{node.id}' requires a unique handle and a scalar-return call")
+            handles.add(handle)
+            calls[node.id] = node
+        if "async_join" in node.attributes:
+            target = node.attributes["async_join"]
+            if not isinstance(target, str) or target in joins:
+                raise ValueError(f"modular join '{node.id}' requires one unique fork")
+            joins[target] = node
+        if "task_handle" in node.attributes and not ({"async_fork", "async_join"} & node.attributes.keys()):
+            raise ValueError(f"modular task handle on '{node.id}' requires fork/join metadata")
+    if not calls and not joins:
+        return
+    if len(members) != 1 or any(node.opcode in {"branch", "loop"} for node in region.nodes):
+        raise ValueError(f"modular fork/join in '{region.id}' requires one straight-line procedure")
+    if set(calls) != set(joins):
+        raise ValueError(f"modular fork/join in '{region.id}' requires exactly one join per fork")
+    source = next(node for node in region.nodes if node.attributes.get("role") == "source")
+    order = source.attributes.get("effect_order")
+    if not isinstance(order, tuple):
+        raise ValueError(f"modular fork/join in '{region.id}' requires an effect_order source trace")
+    for call_id, call in calls.items():
+        join = joins[call_id]
+        if (join.opcode != "mov" or join.operands != (call_id,) or join.attributes.get("role") is not None
+                or join.result_type != call.result_type
+                or join.attributes.get("task_handle") != call.attributes["task_handle"]
+                or call_id not in order or join.id not in order or order.index(call_id) >= order.index(join.id)):
+            raise ValueError(f"modular join '{join.id}' requires a matching earlier scalar fork")
+        if any(mapping.node_id == call_id for member in members for mapping in member.mappings):
+            raise ValueError(f"modular fork '{call_id}' result must be exposed only by its join")
+        for node in (node for member in members for node in member.nodes):
+            operands = node.operands[1:] if node.opcode == "call" else node.operands
+            if node.id != join.id and call_id in operands:
+                raise ValueError(f"modular fork '{call_id}' result must be consumed only by its join")
 
 
 def ensure_modular_value_dependencies(
@@ -169,7 +242,7 @@ def ensure_modular_value_dependencies(
         parameters = set(source.attributes.get("params", ()))
         if parameters & constants:
             raise ValueError(f"modular procedure '{procedure.id}' has a parameter/constant name collision")
-        inputs = parameters | constants
+        inputs = parameters | constants | set(endpoint_types(source))
         nodes = {node.id: (region, node) for region in members for node in region.nodes}
         producers: dict[str, tuple[UHIRRegion, UHIRNode]] = {
             node_id: pair for node_id, pair in nodes.items() if pair[1].result_type is not None

@@ -1,0 +1,32 @@
+func memory_stream(memory:u32[8], start:istream<u8>, bias:u32) -> u32
+local tokens:stream<u32> depth=1
+
+block entry:
+    worker:task<u32> = fork consume(tokens, start, bias)
+    a:u32 = load memory[3:u32]
+    push tokens, a
+    b:u32 = load memory[0:u32]
+    push tokens, b
+    c:u32 = load memory[6:u32]
+    push tokens, c
+    d:u32 = load memory[2:u32]
+    push tokens, d
+    result:u32 = join worker
+    ret result
+
+func consume(input:istream<u32>, start:istream<u8>, bias:u32) -> u32
+
+block entry:
+    gate:u8 = pop start
+    a:u32 = pop input
+    b:u32 = pop input
+    c:u32 = pop input
+    d:u32 = pop input
+    wb:u32 = mul b, 2:u32
+    wc:u32 = mul c, 3:u32
+    wd:u32 = mul d, 5:u32
+    s0:u32 = add a, wb
+    s1:u32 = add s0, wc
+    s2:u32 = add s1, wd
+    result:u32 = add s2, bias
+    ret result

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 from uhls.utils.graph import topological_sort
-from uhls.backend.hls.streams import is_stream_operation, stream_endpoint, stream_type
+from uhls.backend.hls.streams import endpoint_types, is_stream_operation, stream_endpoint, stream_type
 from uhls.backend.hls.memory import is_memory_operation, memory_endpoint
 from uhls.backend.hls.uhir.timing import TimingExpr
 from uhls.backend.hls.uhir.model import (
@@ -372,7 +372,7 @@ def _build_dependency_modular_controller(region: UHIRRegion, encoding: str, *, r
         emits.append(UHIRControllerEmit("RUN", response))
         inputs.extend((UHIRPort("input", f"{endpoint}_req_ready", "i1"), UHIRPort("input", f"{endpoint}_resp_valid", "i1")))
         outputs.extend((UHIRPort("output", f"{endpoint}_req_valid", "i1"), UHIRPort("output", f"{endpoint}_resp_ready", "i1")))
-    for parameter, type_name in zip(source.attributes.get("params", ()), source.attributes.get("param_types", ()), strict=True):
+    for parameter, type_name in endpoint_types(source).items():
         endpoint_type = stream_type(type_name)
         if endpoint_type is None:
             continue

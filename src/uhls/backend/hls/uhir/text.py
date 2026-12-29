@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from uhls.backend.hls.streams import is_stream_operation, stream_endpoint, stream_type
+from uhls.backend.hls.streams import endpoint_types, is_stream_operation, stream_endpoint, stream_type
 from uhls.backend.hls.memory import is_memory_operation, memory_endpoint
 from pathlib import Path
 
@@ -1212,7 +1212,7 @@ def _validate_controller(
                 expected_inputs.extend(((f"{endpoint}_req_ready", "i1"), (f"{endpoint}_resp_valid", "i1")))
                 expected_outputs.extend(((f"{endpoint}_req_valid", "i1"), (f"{endpoint}_resp_ready", "i1")))
         source = next(node for node in region.nodes if node.attributes.get("role") == "source")
-        for parameter, type_name in zip(source.attributes.get("params", ()), source.attributes.get("param_types", ()), strict=True):
+        for parameter, type_name in endpoint_types(source).items():
             endpoint_type = stream_type(type_name)
             if endpoint_type is None:
                 continue

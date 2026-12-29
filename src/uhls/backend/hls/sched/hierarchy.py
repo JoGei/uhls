@@ -7,7 +7,7 @@ import re
 
 from uhls.backend.hls.alloc import _operand_type
 from uhls.backend.hls.callable_imports import imported_contract, validate_imported_procedures
-from uhls.backend.hls.streams import is_stream_operation, stream_endpoint, stream_type
+from uhls.backend.hls.streams import endpoint_types, is_stream_operation, resolve_stream_bindings, stream_endpoint, stream_type
 from uhls.backend.hls.memory import is_memory_operation, memory_byte_count, memory_element_type, memory_endpoint
 from uhls.backend.hls.uhir.model import UHIRDesign, UHIREdge, UHIRNode, UHIRRegion
 from uhls.backend.hls.uhir.timing import TimingVar
@@ -88,6 +88,7 @@ def validate_modular_profile(design: UHIRDesign) -> None:
         result_type = source.attributes.get("return_type")
         if result_type != "void" and not _scalar_type(result_type):
             raise ValueError(f"modular scalar scheduling requires a scalar or void return_type in '{region.id}'")
+        endpoint_types(source)
         if source.attributes.get("local_arrays"):
             raise ValueError(f"modular scalar scheduling does not yet support local memory in '{region.id}'")
         returns = [node for member in members for node in member.nodes if node.opcode == "ret"]
@@ -122,16 +123,15 @@ def validate_modular_profile(design: UHIRDesign) -> None:
                     operand = node.attributes.get(f"{arm}_operand")
                     if operand is None or choices.get(branch.attributes.get(f"{arm}_input_label")) != operand:
                         raise ValueError(f"modular phi '{node.id}' has inconsistent {arm} predecessor selection")
-    has_streams = any(stream_type(value) is not None for source in sources.values() for value in source.attributes["param_types"]) or any(
+    has_streams = any(endpoint_types(source) for source in sources.values()) or any(
         is_stream_operation(node) for region in design.regions for node in region.nodes
     )
     if has_streams:
-        if len(groups) != 1 or len(design.regions) != 1 or imports:
-            raise ValueError("first stream synthesis profile requires one source procedure without nested control or imports")
-        if any(node.opcode in {"call", "branch", "loop", "load", "store", "phi"} for region in design.regions for node in region.nodes):
-            raise ValueError("first stream synthesis profile supports straight-line stages without calls, branches, loops, or memory")
-        if any(memory_element_type(value) is not None for source in sources.values() for value in source.attributes["param_types"]):
-            raise ValueError("first stream synthesis profile cannot mix addressed memory and stream endpoints")
+        if imports:
+            raise ValueError("stream synthesis requires source-owned procedures without imports")
+        if (any(len(members) != 1 for members in groups.values())
+                or any(node.opcode in {"branch", "loop", "phi"} for region in design.regions for node in region.nodes)):
+            raise ValueError("first stream synthesis profile supports straight-line procedures without branches or loops")
     entries = [region_id for region_id, source in sources.items() if source.attributes.get("entry") is True]
     if len(entries) != 1:
         raise ValueError("modular scheduling requires exactly one entry procedure")
@@ -146,7 +146,7 @@ def validate_modular_profile(design: UHIRDesign) -> None:
         for node in (node for member in members for node in member.nodes):
             if is_stream_operation(node):
                 _validate_stream_operation(node, sources[region_id], value_types)
-            elif any(stream_type(_operand_type(value, node, value_types)) is not None for value in node.operands):
+            elif node.opcode != "call" and any(stream_type(_operand_type(value, node, value_types)) is not None for value in node.operands):
                 raise ValueError(f"stream endpoint cannot be used as a scalar value in '{node.id}'")
             if is_memory_operation(node):
                 _validate_memory_operation(node, sources[region_id], value_types)
@@ -219,6 +219,38 @@ def validate_modular_profile(design: UHIRDesign) -> None:
 
     for region_id in children:
         visit(region_id)
+    if has_streams:
+        resolve_stream_bindings(groups)
+    calls = [(proc, node) for proc, members in groups.items() for member in members
+             for node in member.nodes if node.opcode == "call"]
+    for proc, fork in calls:
+        if fork.attributes.get("async_fork") is not True:
+            continue
+        child = fork.attributes["child"]
+        if sum(node.attributes["child"] == child for _, node in calls) != 1:
+            raise ValueError(f"fork '{fork.id}' requires a dedicated callee with one physical callsite")
+        if not endpoint_types(sources[child]):
+            raise ValueError(f"fork '{fork.id}' requires a stream-bearing callee in this profile")
+        pending, checked = [child], set()
+        while pending:
+            descendant = pending.pop()
+            if descendant in checked:
+                continue
+            checked.add(descendant)
+            if descendant in imports or len(groups[descendant]) != 1:
+                raise ValueError(f"fork '{fork.id}' requires straight-line source callees")
+            # A shared descendant could receive the same delegated endpoint
+            # from an unrelated caller while the task is active. Static wiring
+            # alone would hide that alias behind one physical stream actor.
+            if endpoint_types(sources[descendant]) and sum(node.attributes["child"] == descendant for _, node in calls) != 1:
+                raise ValueError(f"fork '{fork.id}' requires dedicated stream callees throughout its subtree")
+            for node in (node for region in groups[descendant] for node in region.nodes):
+                if is_memory_operation(node):
+                    raise ValueError(f"fork '{fork.id}' cannot overlap a child with addressed-memory effects")
+                if node.attributes.get("async_fork") is True:
+                    raise ValueError(f"fork '{fork.id}' does not yet support nested forks")
+                if node.opcode == "call":
+                    pending.append(node.attributes["child"])
     ensure_modular_value_dependencies(design, groups)
 
 
@@ -235,8 +267,7 @@ def _validate_stream_operation(node: UHIRNode, source: UHIRNode, value_types: di
     expected_operands = 1 if node.opcode == "pop" else 2
     if len(node.operands) != expected_operands:
         raise ValueError(f"stream operation '{node.id}' requires {expected_operands} operands")
-    parameters = dict(zip(source.attributes["params"], source.attributes["param_types"], strict=True))
-    endpoint = stream_type(parameters.get(node.operands[0]))
+    endpoint = stream_type(endpoint_types(source).get(node.operands[0]))
     direction = "in" if node.opcode == "pop" else "out"
     if endpoint is None or endpoint[0] != direction:
         raise ValueError(f"stream operation '{node.id}' requires a matching directional endpoint parameter")
@@ -277,6 +308,7 @@ def _procedure_value_types(design: UHIRDesign, regions: tuple[UHIRRegion, ...], 
     """Resolve semantic value names in their owning procedure, not globally."""
     value_types = {constant.name: constant.type for constant in design.constants}
     value_types.update(zip(source.attributes["params"], source.attributes["param_types"], strict=True))
+    value_types.update(endpoint_types(source))
     node_by_id = {node.id: node for region in regions for node in region.nodes}
     for node in node_by_id.values():
         if node.result_type is not None:

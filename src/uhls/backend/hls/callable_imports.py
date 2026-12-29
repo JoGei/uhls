@@ -44,7 +44,7 @@ def imported_contract(region):
             or (region.edges[0].source, region.edges[0].target) != (source.id, sink.id)
             or region.mappings or region.value_bindings or region.muxes):
         raise ValueError(f"imported callable '{region.id}' has implementation data in its opaque declaration")
-    if source.attributes.get("effect_order") != () or source.attributes.get("local_arrays"):
+    if source.attributes.get("effect_order") != () or source.attributes.get("local_arrays") or source.attributes.get("local_streams"):
         raise ValueError(f"imported callable '{region.id}' cannot declare local effects or storage")
     for node in region.nodes:
         if any(key in node.attributes for key in ("bind", "result_register", "capture_step")):

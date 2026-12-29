@@ -8,7 +8,7 @@ import re
 
 from uhls.backend.hls.impl import MemoryPolicy, select_memory_implementation
 from uhls.backend.hls.lib import format_component_spec, parse_component_spec
-from uhls.backend.hls.streams import is_stream_operation, stream_type
+from uhls.backend.hls.streams import endpoint_types, is_stream_operation, stream_type
 from uhls.backend.hls.memory import is_memory_operation, memory_byte_count, memory_element_type
 from uhls.backend.hls.uhir.model import (
     UHIRConstant,
@@ -511,6 +511,7 @@ def _allocate_region(
             param_types = node.attributes.get("param_types", ())
             if isinstance(params, tuple) and isinstance(param_types, tuple):
                 local_value_types.update(zip(params, param_types))
+                local_value_types.update(endpoint_types(node))
     for node in region.nodes:
         if node.result_type is None:
             continue
@@ -868,6 +869,7 @@ def _region_value_types(design: UHIRDesign, fallback: dict[str, str]) -> dict[st
         for node in by_id[root_id].nodes:
             if node.attributes.get("role") == "source":
                 scope.update(zip(node.attributes.get("params", ()), node.attributes.get("param_types", ())))
+                scope.update(endpoint_types(node))
         for member in members:
             nodes = {node.id: node for node in member.nodes}
             scope.update((node.id, node.result_type) for node in member.nodes if node.result_type is not None)

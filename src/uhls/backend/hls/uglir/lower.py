@@ -6,7 +6,7 @@ from math import ceil, log2
 import re
 from typing import Any
 
-from uhls.backend.hls.streams import is_stream_operation, stream_endpoint, stream_type
+from uhls.backend.hls.streams import endpoint_types, is_stream_operation, stream_endpoint, stream_type
 from uhls.backend.hls.memory import (
     MEM_ADDRESS_TYPE, MEM_CONTEXT_TYPE, is_memory_operation, memory_byte_count,
     memory_endpoint,
@@ -491,6 +491,8 @@ def _add_callable_ports(lowered: UGLIRDesign, design: UHIRDesign, controller) ->
             if len(actuals) != len(arg_types):
                 raise ValueError(f"call '{node.id}' does not match its callee's parameter signature")
             for index, (actual, type_name) in enumerate(zip(actuals, arg_types, strict=True)):
+                if stream_type(type_name) is not None:
+                    continue
                 port_name = f"{node.id}_arg{index}"
                 lowered.outputs.append(UGLIRPort("output", port_name, type_name))
                 lowered.assigns.append(UGLIRAssign(
@@ -507,7 +509,7 @@ def _add_callable_stream_ports(lowered, design, controller) -> None:
     source = next(node for region in design.regions for node in region.nodes if node.attributes.get("role") == "source")
     codes = {state.name: state.attributes["code"] for state in controller.states}
     nodes = {node.id: (region, node) for region in design.regions for node in region.nodes}
-    for parameter, type_name in zip(source.attributes.get("params", ()), source.attributes.get("param_types", ()), strict=True):
+    for parameter, type_name in endpoint_types(source).items():
         endpoint_type = stream_type(type_name)
         if endpoint_type is None:
             continue

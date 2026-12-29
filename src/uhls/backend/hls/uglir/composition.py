@@ -9,7 +9,7 @@ from math import ceil, log2
 
 from uhls.backend.hls.callable_imports import imported_contract
 
-from uhls.backend.hls.streams import stream_endpoint, stream_type
+from uhls.backend.hls.streams import endpoint_types, local_streams, stream_endpoint, stream_type
 from uhls.backend.hls.memory import MEM_CONTEXT_TYPE, memory_element_type
 from uhls.backend.hls.sched.hierarchy import validate_modular_profile
 from uhls.backend.hls.sched.regions import procedure_regions
@@ -174,6 +174,8 @@ def lower_modular_fsm(design: UHIRDesign, component_library=None, *, buffer_call
     definitions = lower_function_definitions(design, component_library)
     owned_regions = procedure_regions(design)
     signatures = {name: _signature(owned[0]) for name, owned in owned_regions.items()}
+    if buffer_calls and any(endpoint_types(signature) for signature in signatures.values()):
+        raise ValueError("call buffering is not yet supported for stream endpoint hierarchies")
     roots = [name for name, signature in signatures.items() if signature.get("entry") is True]
     if len(roots) != 1:
         raise ValueError("modular composition requires exactly one entry procedure")
@@ -215,6 +217,10 @@ def lower_modular_fsm(design: UHIRDesign, component_library=None, *, buffer_call
     composition.inputs = [port for port in root_definition.inputs if port.name in public]
     composition.outputs = [port for port in root_definition.outputs if port.name in public]
     composition.modules = [*definitions.values(), *buffers.values()]
+    root_stream_ports = {f"{stream_endpoint(parameter)}_{suffix}"
+                         for parameter in endpoint_types(signatures[root_id]) if "." not in parameter
+                         for suffix in ("valid", "ready", "data")}
+    root_local_handshake = {"req_valid", "req_ready", "resp_valid", "resp_ready"} if local_streams(signatures[root_id]) else set()
     signals = {}
     for region_id, definition in interfaces.items():
         instance = f"u_{region_id}"
@@ -229,7 +235,7 @@ def lower_modular_fsm(design: UHIRDesign, component_library=None, *, buffer_call
                 f"callable_import<component={component}, profile=req_resp_v1, contract={contract_id}>", instance,
             ))
         for port in [*definition.inputs, *definition.outputs]:
-            if port.name in {"clk", "rst"} or (region_id == root_id and port.name in public):
+            if port.name in {"clk", "rst"} or (region_id == root_id and port.name in public and port.name not in root_stream_ports | root_local_handshake):
                 signal = port.name
             else:
                 signal = f"{region_id}_{port.name}"
@@ -256,6 +262,9 @@ def lower_modular_fsm(design: UHIRDesign, component_library=None, *, buffer_call
                 original_port = port.name.removeprefix("callee_")
                 signal = signals[callee, arguments.get(original_port, original_port)]
             composition.attachments.append(UGLIRAttach(instance, port.name, signal))
+
+    from .streams import compose_streams
+    compose_streams(composition, owned_regions, signatures, root_id, signals, call_signals)
 
     for callee, callsites in callers.items():
         if callee == root_id:
@@ -312,7 +321,9 @@ def _route_calls(design, callee, callsites, signature, signals):
         node = callsites[index][1]
         if node.result_type not in (None, "void"):
             design.assigns.append(UGLIRAssign(caller(index, "result"), child("result")))
-    for argument, parameter in enumerate(signature.get("params", ())):
+    for argument, (parameter, type_name) in enumerate(zip(signature.get("params", ()), signature.get("param_types", ()), strict=True)):
+        if stream_type(type_name) is not None:
+            continue
         design.assigns.append(UGLIRAssign(
             child(parameter),
             _choose([(f"{owner} == {i}", caller(i, f"arg{argument}")) for i in range(count)], "0"),

@@ -149,6 +149,8 @@ def validate_stream_composition(
         if len(sources) != 1:
             raise ValueError(f"stream stage '{instance}' requires one source signature")
         source = sources[0]
+        if "local_streams" in source.attributes:
+            raise ValueError("stream models do not yet support function-local FIFOs or fork/join hierarchy")
         if source.attributes.get("import_component") or source.attributes.get("control_model") != "dependency":
             raise ValueError("stream models require generated dependency controllers, not imported stages")
         names, types = source.attributes.get("params", ()), source.attributes.get("param_types", ())

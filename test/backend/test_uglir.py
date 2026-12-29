@@ -1035,6 +1035,13 @@ class UGLIRLoweringTests(unittest.TestCase):
         self.assertIn("assign latch_r_i32_0_n = state_q == 4", rendered)
         self.assertIn("assign sel_r_i32_0_n = state_q == 4 ? SRC_V1 : HOLD", rendered)
         self.assertIn("assign sel_alu0_a_n = state_q == 8 ? SRC_R_I32_0 : ZERO", rendered)
+        reset_metadata = next(resource for resource in parse_uglir(rendered).resources
+                              if resource.value.startswith("instance_reset<"))
+        self.assertEqual(reset_metadata.target, "mul0")
+        self.assertEqual(reset_metadata.value, "instance_reset<port=rst, kind=sync, active=hi>")
+        del component_library["PMUL"]["ports"]["rst"]["kind"]
+        with self.assertRaisesRegex(ValueError, "reset port 'rst' requires kind"):
+            lower_fsm_to_uglir(fsm_design, component_library=component_library)
 
     def test_lower_fsm_to_uglir_lowers_recursive_controller_links_to_nets(self) -> None:
         fsm_design = parse_uhir(
@@ -2267,7 +2274,7 @@ class UGLIRSyntaxTests(unittest.TestCase):
                   "kind": "pipelined",
                   "ports": {
                     "clk": { "dir": "input", "type": "clock" },
-                    "rst": { "dir": "input", "type": "reset", "active": "hi" },
+                    "rst": { "dir": "input", "type": "reset", "kind": "sync", "active": "hi" },
                     "a": { "dir": "input", "type": "i32" },
                     "b": { "dir": "input", "type": "i32" },
                     "y": { "dir": "output", "type": "i32" }
@@ -2378,7 +2385,7 @@ class UGLIRSyntaxTests(unittest.TestCase):
                   "kind": "pipelined",
                   "ports": {
                     "clk": { "dir": "input", "type": "clock" },
-                    "rst": { "dir": "input", "type": "reset", "active": "hi" },
+                    "rst": { "dir": "input", "type": "reset", "kind": "sync", "active": "hi" },
                     "a": { "dir": "input", "type": "i32" },
                     "b": { "dir": "input", "type": "i32" },
                     "y": { "dir": "output", "type": "i32" }

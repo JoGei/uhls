@@ -79,10 +79,13 @@ def validate_callable_contract(contract: dict) -> dict:
         params[name] = _type(parameter["type"], f"callable parameter '{name}'", memory=True)
     _type(signature["return_type"], "callable return", void=True)
     # JSON equality alone equates True and 1; retain strict protocol field types.
-    protocol = contract["protocol"]
-    if (protocol != _PROTOCOL or not isinstance(protocol, dict)
-            or type(protocol.get("version")) is not int or type(protocol.get("capacity")) is not int):
-        raise ValueError("callable protocol requires registered, synchronous active-high capacity-one uhls.req_resp v1")
+    protocol = _object(contract["protocol"], set(_PROTOCOL), "callable protocol")
+    reset = _object(protocol["reset"], {"port", "kind", "active"}, "callable reset")
+    expected_protocol = {**_PROTOCOL, "reset": reset}
+    if (protocol != expected_protocol or type(protocol.get("version")) is not int
+            or type(protocol.get("capacity")) is not int or reset["port"] != "rst"
+            or reset["kind"] != "sync" or reset["active"] not in ("hi", "lo")):
+        raise ValueError("callable protocol requires registered, synchronous capacity-one uhls.req_resp v1 with rst active hi or lo")
     flow = contract["flow_control"]
     if flow != _FLOW_CONTROL or not isinstance(flow, dict) or any(type(value) is not bool for value in flow.values()):
         raise ValueError("callable flow_control requires stable valid/payload independent of ready")
@@ -147,7 +150,8 @@ def _expected_ports(contract: dict, components: dict[str, dict] | None) -> dict[
             add(f"{prefix}{suffix}", direction, "i1")
 
     add("clk", "input", "clock")
-    add("rst", "input", "reset", kind="sync", active="hi")
+    reset = contract["protocol"]["reset"]
+    add(reset["port"], "input", "reset", kind=reset["kind"], active=reset["active"])
     handshake("", outgoing=False)
     parameters = {parameter["name"]: parameter["type"] for parameter in contract["signature"]["params"]}
     for name, type_name in parameters.items():
@@ -281,6 +285,7 @@ def callable_implementation_identity(payload: dict, root: Path) -> dict:
 
 def export_callable_library(
     design: UHIRDesign, output_path: Path, component_library: dict, library_root: Path,
+    *, reset: str = "sync+active_hi",
 ) -> dict:
     """Export all reachable local definitions and imported service dependencies.
 
@@ -290,10 +295,15 @@ def export_callable_library(
     from uhls.backend.hls.lib.component_library import validate_component_library
     from uhls.backend.hls.callable_imports import imported_contract
     from uhls.backend.hls.rtl.verilog import emit_uglir_to_verilog
+    from uhls.backend.hls.rtl.lower import parse_reset_spec
     from uhls.backend.hls.rtl.verilator import _collect_verilog_support_assets
     from uhls.backend.hls.sched.regions import procedure_regions
     from uhls.backend.hls.uglir.composition import lower_function_definitions
 
+    reset_spec = parse_reset_spec(reset)
+    if reset_spec.kind != "sync":
+        raise ValueError("callable export requires a synchronous reset (sync+active_hi or sync+active_lo)")
+    reset_active = "hi" if reset_spec.polarity == "active_hi" else "lo"
     if design.stage != "fsm":
         raise ValueError("callable export requires a validated fsm artifact")
     validate_component_library(component_library)
@@ -348,6 +358,7 @@ def export_callable_library(
             "timing": {"kind": "unknown"}, "services": services, "memory": memory,
             "provenance": {"regions": [region.id for region in regions]}, "flow_control": dict(_FLOW_CONTROL),
         }
+        contract["protocol"]["reset"]["active"] = reset_active
         components[keys[procedure]] = {"kind": "sequential", "callable": contract}
 
     def include_import(name: str) -> None:
@@ -434,11 +445,11 @@ def export_callable_library(
         if support.defines:
             hdl["defines"] = list(support.defines)
         copy_sources(hdl)
-        hdl["sources"].insert(0, asset(emit_uglir_to_verilog(definition).encode("utf-8"), ".v"))
+        hdl["sources"].insert(0, asset(emit_uglir_to_verilog(definition, reset=reset_spec).encode("utf-8"), ".v"))
         component = components[name]
         component["hdl"] = hdl
         component["ports"] = {
-            port.name: ({"dir": "input", "type": "reset", "kind": "sync", "active": "hi"} if port.name == "rst" else {"dir": port.direction, "type": port.type})
+            port.name: ({"dir": "input", "type": "reset", "kind": "sync", "active": reset_active} if port.name == "rst" else {"dir": port.direction, "type": port.type})
             for port in [*definition.inputs, *definition.outputs]
         }
     local_names = {keys[procedure] for procedure in definitions}

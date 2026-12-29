@@ -44,14 +44,18 @@ def _validate_module_for_rtl(design: UGLIRDesign, catalog: dict[str, UGLIRDesign
     )
     instance_ids = {resource.id for resource in design.resources if resource.kind == "inst"}
     import_targets: set[str] = set()
+    reset_bindings: list[tuple[str, str, str, str]] = []
     for metadata in design.resources:
         if metadata.kind != "port" or not metadata.value.startswith("callable_import<"):
             continue
         _kind, profile = parse_component_spec(metadata.value)
-        if (set(profile) != {"component", "profile", "contract"}
+        legacy_fields = {"component", "profile", "contract"}
+        if (set(profile) not in (legacy_fields, legacy_fields | {"reset_kind", "reset_active"})
                 or profile["profile"] != "req_resp_v1"
                 or re.fullmatch(r"[A-Za-z_][\w$]*", profile["component"]) is None
-                or re.fullmatch(r"[0-9a-f]{64}", profile["contract"]) is None):
+                or re.fullmatch(r"[0-9a-f]{64}", profile["contract"]) is None
+                or profile.get("reset_kind", "sync") != "sync"
+                or profile.get("reset_active", "hi") not in {"hi", "lo"}):
             raise ValueError(f"callable import '{metadata.id}' has invalid contract metadata")
         if metadata.target not in instance_ids or metadata.target in import_targets:
             raise ValueError(f"callable import '{metadata.id}' requires one unique instance target")
@@ -59,6 +63,28 @@ def _validate_module_for_rtl(design: UGLIRDesign, catalog: dict[str, UGLIRDesign
         if imported.target != profile["component"] or parse_component_spec(imported.value)[0] in catalog:
             raise ValueError(f"callable import '{metadata.id}' has an inconsistent opaque implementation target")
         import_targets.add(metadata.target)
+        reset_bindings.append((metadata.id, metadata.target, "rst", profile.get("reset_active", "hi")))
+    reset_targets: set[tuple[str, str]] = set()
+    for metadata in design.resources:
+        if metadata.kind != "port" or not metadata.value.startswith("instance_reset<"):
+            continue
+        _, profile = parse_component_spec(metadata.value)
+        if (set(profile) != {"port", "kind", "active"}
+                or re.fullmatch(r"[A-Za-z_][\w$]*", profile["port"]) is None
+                or profile["kind"] not in {"sync", "async"}
+                or profile["active"] not in {"hi", "lo"}):
+            raise ValueError(f"instance reset '{metadata.id}' has invalid reset metadata")
+        if (metadata.target not in instance_ids
+                or parse_component_spec(resources[metadata.target].value)[0] in catalog
+                or metadata.target in import_targets):
+            raise ValueError(f"instance reset '{metadata.id}' requires an opaque primitive instance target")
+        key = (metadata.target, profile["port"])
+        if key in reset_targets or not any(
+                attachment.instance == metadata.target and attachment.port == profile["port"]
+                for attachment in design.attachments):
+            raise ValueError(f"instance reset '{metadata.id}' requires one unique attached reset port")
+        reset_targets.add(key)
+        reset_bindings.append((metadata.id, metadata.target, profile["port"], profile["active"]))
     mux_resource_types = {resource.id: resource.value for resource in design.resources if resource.kind == "mux"}
     assign_targets = Counter(assign.target for assign in design.assigns)
     ctrl_labels = _ctrl_labels_by_signal(design)
@@ -76,6 +102,8 @@ def _validate_module_for_rtl(design: UGLIRDesign, catalog: dict[str, UGLIRDesign
                 f"uglir instance '{attachment.instance}' must not attach port '{attachment.port}' more than once"
             )
         attachment_ports[attachment.instance].add(attachment.port)
+
+    _validate_reset_bindings(design, reset_bindings, inputs, signal_types)
 
     generated_drivers = _validate_generated_instances(design, catalog, signal_types)
 
@@ -204,6 +232,45 @@ def _validate_module_for_rtl(design: UGLIRDesign, catalog: dict[str, UGLIRDesign
                 raise ValueError(f"uglir reg '{resource.id}' must be driven by a sequential block")
         if resource.kind == "mem":
             _mem_element_type(resource.value)
+
+
+def _validate_reset_bindings(design, bindings, inputs, signal_types) -> None:
+    """Check retained fixed-polarity contracts against canonical reset wiring."""
+    canonical_inputs = ({"rst"} | {block.reset for block in design.seq_blocks}) & inputs.keys()
+    aliases = {assign.target: assign.expr for assign in design.assigns}
+    attachments = {(attachment.instance, attachment.port): attachment.signal for attachment in design.attachments}
+
+    def polarity(expression, seen):
+        expression = expression.strip()
+        while expression.startswith("(") and expression.endswith(")"):
+            depth = 0
+            for index, character in enumerate(expression):
+                depth += (character == "(") - (character == ")")
+                if depth == 0:
+                    break
+            if index != len(expression) - 1:
+                break
+            expression = expression[1:-1].strip()
+        if expression.startswith(("!", "~")):
+            nested = polarity(expression[1:], seen)
+            return None if nested is None else not nested
+        if signal_types.get(expression) not in {"i1", "u1"}:
+            return None
+        if expression in canonical_inputs:
+            return False
+        if expression in aliases and expression not in seen:
+            return polarity(aliases[expression], seen | {expression})
+        return None
+
+    for metadata, instance, port, active in bindings:
+        signal = attachments.get((instance, port))
+        if signal is None:
+            raise ValueError(f"instance reset '{metadata}' requires attached reset port '{instance}.{port}'")
+        actual = polarity(signal, set())
+        if actual is None:
+            raise ValueError(f"instance reset '{metadata}' must use a canonical reset input or its inversion")
+        if actual != (active == "lo"):
+            raise ValueError(f"instance reset '{metadata}' attachment contradicts its active={active} contract")
 
 
 def _validate_generated_instances(

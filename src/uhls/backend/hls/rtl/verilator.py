@@ -706,6 +706,13 @@ def _collect_verilog_support_assets(
         for module in catalog.values() for resource in module.resources
         if resource.kind == "port" and resource.value.startswith("callable_import<")
     }
+    primitive_resets: dict[tuple[str, str], list[dict[str, str]]] = {}
+    for module in catalog.values():
+        for metadata in module.resources:
+            if metadata.kind == "port" and metadata.value.startswith("instance_reset<"):
+                primitive_resets.setdefault((module.name, metadata.target), []).append(
+                    parse_component_spec(metadata.value)[1]
+                )
     selected_modules: set[str] = set()
     resources = ((module, resource) for module in catalog.values() for resource in module.resources)
     for module, resource in resources:
@@ -731,6 +738,12 @@ def _collect_verilog_support_assets(
             contract_id = hashlib.sha256(json.dumps(contract, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             if selection.get("profile") != "req_resp_v1" or selection.get("contract") != contract_id:
                 raise ValueError(f"imported instance '{resource.id}' has a stale callable contract; rerun seq/glue")
+            reset_fields = {key for key in ("reset_kind", "reset_active") if key in selection}
+            declared_reset = (selection.get("reset_kind", "sync"), selection.get("reset_active", "hi"))
+            contract_reset = contract["protocol"]["reset"]
+            if ((reset_fields and len(reset_fields) != 2)
+                    or declared_reset != (contract_reset["kind"], contract_reset["active"])):
+                raise ValueError(f"imported instance '{resource.id}' has stale callable reset metadata; rerun glue")
             if component["hdl"]["module"] != module_name:
                 raise ValueError(f"imported instance '{resource.id}' has a stale HDL module selection")
             selected_modules.add(module_name)
@@ -738,6 +751,14 @@ def _collect_verilog_support_assets(
             base_name, component = _resolve_instance_component(component_library, resource.value)
             if "callable" in component:
                 raise ValueError(f"imported callable instance '{resource.id}' requires callable_import contract metadata; rerun glue")
+            expected_resets = {
+                name: {"port": name, "kind": port["kind"], "active": port["active"]}
+                for name, port in component.get("ports", {}).items() if port.get("type") == "reset"
+            }
+            recorded_resets = primitive_resets.get((module.name, resource.id), [])
+            actual_resets = {metadata.get("port"): metadata for metadata in recorded_resets}
+            if (len(actual_resets) != len(recorded_resets) or actual_resets != expected_resets):
+                raise ValueError(f"primitive instance '{module.name}.{resource.id}' has missing or stale instance_reset metadata; rerun glue")
         hdl = component.get("hdl")
         if not isinstance(hdl, dict):
             raise ValueError(

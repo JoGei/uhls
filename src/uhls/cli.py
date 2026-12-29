@@ -463,6 +463,8 @@ def lint_cmd(input_path: Path) -> None:
 @click.argument("input_path", metavar="input", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--export-callable", is_flag=True, help="Export fsm-stage modular µhIR as a portable callable library and HDL assets; requires -o.")
 @click.option("--resources", "resources_path", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Component library for callable export; otherwise use the input artifact's library provenance.")
+@click.option("--reset", "reset_name", type=click.Choice(["sync+active_hi", "sync+active_lo"]),
+              help="Reset convention for exported callable definitions; defaults to sync+active_hi. Requires --export-callable.")
 @click.option(
     "--import",
     "import_paths",
@@ -501,6 +503,7 @@ def lib_cmd(
     input_path: Path,
     export_callable: bool,
     resources_path: Path | None,
+    reset_name: str | None,
     import_paths: tuple[Path, ...],
     merge_paths: tuple[Path, ...],
     module_name: str,
@@ -519,10 +522,12 @@ def lib_cmd(
         library, library_root = _resolve_component_library_for_design(
             design, explicit_path=resources_path, artifact_path=input_path,
         )
-        export_callable_library(design, output, library or {}, library_root)
+        export_callable_library(design, output, library or {}, library_root, reset=reset_name or "sync+active_hi")
         return
     if resources_path is not None:
         raise CLIError("'lib --resources' requires --export-callable")
+    if reset_name is not None:
+        raise CLIError("'lib --reset' requires --export-callable")
     if not import_paths and not merge_paths:
         raise CLIError("'lib' requires at least one --import <hdl.v> or --merge <library.json>")
     if import_paths and not module_name:

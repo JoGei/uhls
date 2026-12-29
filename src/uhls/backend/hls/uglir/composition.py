@@ -167,7 +167,7 @@ def callable_link_report(design: UHIRDesign, component_library=None, *, buffer_c
 
 def lower_modular_fsm(design: UHIRDesign, component_library=None, *, buffer_calls: bool = False) -> UGLIRDesign:
     """Link source and opaque callable implementations with one instance per symbol."""
-    from .lower import _apply_signal_naming_convention
+    from .lower import _apply_signal_naming_convention, _uglir_signal_name
 
     if buffer_calls and (design.stage != "fsm" or design.schedule is None or design.schedule.kind != "modular"):
         raise ValueError("call buffering requires modular fsm-stage µhIR input")
@@ -222,6 +222,7 @@ def lower_modular_fsm(design: UHIRDesign, component_library=None, *, buffer_call
                          for suffix in ("valid", "ready", "data")}
     root_local_handshake = {"req_valid", "req_ready", "resp_valid", "resp_ready"} if local_streams(signatures[root_id]) else set()
     signals = {}
+    low_reset_instances = set()
     for region_id, definition in interfaces.items():
         instance = f"u_{region_id}"
         target = signatures[region_id].get("import_component", region_id)
@@ -229,10 +230,14 @@ def lower_modular_fsm(design: UHIRDesign, component_library=None, *, buffer_call
         if "import_component" in signatures[region_id]:
             component = signatures[region_id]["import_component"]
             contract = imported_contract(owned_regions[region_id][0])
+            reset = contract["protocol"]["reset"]
+            if reset["active"] == "lo":
+                low_reset_instances.add(instance)
             contract_id = hashlib.sha256(json.dumps(contract, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             composition.resources.append(UGLIRResource(
                 "port", f"import_{region_id}",
-                f"callable_import<component={component}, profile=req_resp_v1, contract={contract_id}>", instance,
+                f"callable_import<component={component}, profile=req_resp_v1, contract={contract_id}, "
+                f"reset_kind={reset['kind']}, reset_active={reset['active']}>", instance,
             ))
         for port in [*definition.inputs, *definition.outputs]:
             if port.name in {"clk", "rst"} or (region_id == root_id and port.name in public and port.name not in root_stream_ports | root_local_handshake):
@@ -276,6 +281,25 @@ def lower_modular_fsm(design: UHIRDesign, component_library=None, *, buffer_call
         _route_calls(composition, callee, callsites, signatures[callee], call_signals)
     from .memory import compose_memory
     compose_memory(composition, routing_regions, signatures, root_id, signals)
+    if low_reset_instances:
+        # µglIR uses asserted-high reset throughout. Opaque low-reset packages
+        # consume its inverse; the RTL emitter normalizes physical top polarity.
+        occupied = {port.name for port in (*composition.inputs, *composition.outputs)}
+        occupied.update(constant.name for constant in composition.constants)
+        occupied.update(resource.id for resource in composition.resources)
+        occupied.update(_uglir_signal_name(resource.kind, resource.id)
+                        for resource in composition.resources if resource.kind in {"reg", "net", "mux"})
+        inverse, suffix = "rst_n", 0
+        while inverse in occupied or _uglir_signal_name("net", inverse) in occupied:
+            suffix += 1
+            inverse = f"rst_n_{suffix}"
+        composition.resources.append(UGLIRResource("net", inverse, "i1"))
+        composition.assigns.append(UGLIRAssign(inverse, "!rst"))
+        composition.attachments = [
+            UGLIRAttach(item.instance, item.port, inverse)
+            if item.instance in low_reset_instances and item.port == "rst" else item
+            for item in composition.attachments
+        ]
     return _apply_signal_naming_convention(composition)
 
 

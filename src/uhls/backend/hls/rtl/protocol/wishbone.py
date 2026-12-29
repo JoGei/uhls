@@ -25,7 +25,7 @@ from .memory_component import (
     component_memory_control_literals,
     component_memory_port_name,
     component_memory_port_type,
-    component_semantic_port_signal,
+    append_component_semantic_connection,
     component_tied_input_ports,
     materialized_memory_instance_spec,
     resolved_component_ports,
@@ -709,9 +709,7 @@ def _append_instantiated_wrapper_memory(
         port_type = payload.get("type")
         if not isinstance(port_type, str) or not port_type:
             continue
-        semantic_signal = component_semantic_port_signal(component_library, interface.component_spec, port_name)
-        if semantic_signal is not None:
-            design.attachments.append(UGLIRAttach(instance_id, port_name, semantic_signal))
+        if append_component_semantic_connection(design, instance_id, port_name, payload):
             continue
         if payload.get("dir") == "output":
             if port_name == rdata_port:

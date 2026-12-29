@@ -76,6 +76,11 @@ class CallableContractTests(unittest.TestCase):
             lambda c: c["callable"].update(version=True),
             lambda c: c["callable"]["protocol"].update(capacity=2),
             lambda c: c["callable"]["protocol"]["reset"].update(kind="async"),
+            lambda c: c["callable"]["protocol"]["reset"].update(active="invalid"),
+            lambda c: c["callable"]["protocol"]["reset"].update(port="rst_n"),
+            lambda c: c["callable"]["protocol"]["reset"].pop("active"),
+            lambda c: c["callable"]["protocol"]["reset"].update(active="lo"),
+            lambda c: c["ports"]["rst"].update(active="lo"),
             lambda c: c["callable"]["effects"].update(state="persistent"),
             lambda c: c["callable"]["effects"].update(memory="none"),
             lambda c: c["callable"].update(timing={"kind": "exact", "latency": 5}),
@@ -94,6 +99,21 @@ class CallableContractTests(unittest.TestCase):
                 mutate(component)
                 with self.assertRaises(ValueError):
                     validate_component_library({"callable_leaf": component})
+
+    def test_export_declares_low_reset_and_rejects_async_before_writing(self):
+        output = self.root / "low" / "package.uhlslib.json"
+        package = export_callable_library(self.fsm, output, self.library, Path.cwd(), reset="sync+active_lo")
+        for component in package["components"].values():
+            self.assertEqual(component["callable"]["protocol"]["reset"], {"port": "rst", "kind": "sync", "active": "lo"})
+            self.assertEqual(component["ports"]["rst"], {"dir": "input", "type": "reset", "kind": "sync", "active": "lo"})
+            text = (output.parent / component["hdl"]["sources"][0]).read_text()
+            self.assertIn("!rst", text)
+        validate_component_library(package["components"])
+        for reset in ("async+active_hi", "async+active_lo"):
+            rejected = self.root / reset / "package.json"
+            with self.assertRaisesRegex(ValueError, "synchronous reset"):
+                export_callable_library(self.fsm, rejected, self.library, Path.cwd(), reset=reset)
+            self.assertFalse(rejected.parent.exists())
 
     def test_services_require_matching_dependencies_and_no_cycles(self):
         originals = self.package["components"]

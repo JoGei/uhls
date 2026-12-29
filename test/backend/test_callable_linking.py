@@ -118,7 +118,10 @@ class CallableCLIPathTests(unittest.TestCase):
                 helper_fsm = backend("helper", helper_seq)
                 package = root / "package" / "helper.uhlslib"
                 package.parent.mkdir()
-                invoke("lib", helper_fsm, "--export-callable", "-o", package)
+                invoke("lib", helper_fsm, "--export-callable", "--reset", "sync+active_lo", "-o", package)
+                exported = json.loads(package.read_text(encoding="utf-8"))["components"]["callable_helper"]
+                self.assertEqual(exported["callable"]["protocol"]["reset"]["active"], "lo")
+                self.assertEqual(exported["ports"]["rst"]["active"], "lo")
                 moved = root / "relocated"
                 shutil.copytree(package.parent, moved)
                 shutil.rmtree(package.parent)

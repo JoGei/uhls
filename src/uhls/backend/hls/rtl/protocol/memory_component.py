@@ -9,6 +9,7 @@ from uhls.backend.hls.lib import (
     resolve_component_definition,
     resolve_component_type,
 )
+from uhls.backend.hls.uglir.model import UGLIRAssign, UGLIRAttach, UGLIRDesign, UGLIRResource
 
 _NON_LITERAL_BINDINGS = frozenset({"operand0", "operand1", "operand2", "result", "opcode"})
 
@@ -57,22 +58,41 @@ def component_tied_input_ports(
     return ties
 
 
-def component_semantic_port_signal(
-    component_library: dict[str, dict[str, Any]],
-    component_spec: str,
-    port_name: str,
-) -> str | None:
-    """Return one pre-wired signal name for one semantic port, if any."""
-    payload = resolved_component_ports(component_library, component_spec).get(port_name)
-    if payload is None:
-        return None
+def append_component_semantic_connection(
+    design: UGLIRDesign, instance_id: str, port_name: str, payload: dict[str, Any],
+) -> bool:
+    """Attach a fixed clock/reset port, retaining its declared reset contract."""
     port_type = payload.get("type")
     if port_type == "clock":
-        return "clk"
-    if port_type == "reset":
-        active = payload.get("active")
-        return "rst" if active == "hi" else "rst_n"
-    return None
+        design.attachments.append(UGLIRAttach(instance_id, port_name, "clk"))
+        return True
+    if port_type != "reset":
+        return False
+    kind, active = payload.get("kind"), payload.get("active")
+    if kind not in {"sync", "async"} or active not in {"hi", "lo"}:
+        raise ValueError(f"memory instance '{instance_id}' reset port '{port_name}' requires kind=sync|async and active=hi|lo")
+    occupied = {port.name for port in (*design.inputs, *design.outputs)}
+    occupied.update(resource.id for resource in design.resources)
+    occupied.update(constant.name for constant in design.constants)
+
+    def unique(base):
+        name = base
+        while name in occupied:
+            name += "_"
+        occupied.add(name)
+        return name
+
+    signal = "rst"
+    if active == "lo":
+        signal = unique(f"{instance_id}_{port_name}_reset_n")
+        design.resources.append(UGLIRResource("net", signal, "i1"))
+        design.assigns.append(UGLIRAssign(signal, "!rst"))
+    design.attachments.append(UGLIRAttach(instance_id, port_name, signal))
+    design.resources.append(UGLIRResource(
+        "port", unique(f"reset_{instance_id}_{port_name}"),
+        f"instance_reset<port={port_name}, kind={kind}, active={active}>", instance_id,
+    ))
+    return True
 
 
 def component_memory_port_name(
@@ -204,4 +224,3 @@ def _literal_binding(value: object) -> str | None:
     if value in _NON_LITERAL_BINDINGS:
         return None
     return value
-

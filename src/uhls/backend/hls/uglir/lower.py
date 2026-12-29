@@ -287,6 +287,17 @@ def lower_fsm_to_uglir(
             semantic_signal = _semantic_component_port_signal(component_library, resource.value, port_name)
             if semantic_signal is not None:
                 lowered.attachments.append(UGLIRAttach(resource.id, port_name, semantic_signal))
+                payload = _component_port_payload(component_library, resource.value, port_name)
+                if payload["type"] == "reset":
+                    if payload.get("kind") not in {"sync", "async"} or payload.get("active") not in {"hi", "lo"}:
+                        raise ValueError(f"component '{resource.value}' reset port '{port_name}' requires kind=sync|async and active=hi|lo")
+                    # Preserve fixed primitive reset behavior in saved glue so
+                    # RTL emission can check it without reopening the library.
+                    lowered.resources.append(UGLIRResource(
+                        "port", f"reset_{resource.id}_{port_name}",
+                        f"instance_reset<port={port_name}, kind={payload['kind']}, active={payload['active']}>",
+                        resource.id,
+                    ))
                 continue
             lowered.attachments.append(UGLIRAttach(resource.id, port_name, f"{resource.id}_{port_name}"))
 

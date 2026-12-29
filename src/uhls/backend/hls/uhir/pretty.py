@@ -271,7 +271,9 @@ def _order_region_nodes(region: UHIRRegion) -> list[UHIRNode]:
             target = node_by_id.get(edge.target)
             if target is not None:
                 next_nodes.append(target)
-        return tuple(next_nodes)
+        # Edge formatting groups edge kinds, so insertion order cannot break
+        # ties between successors: parsing that output would change node order.
+        return tuple(sorted(next_nodes, key=_node_priority))
 
     try:
         return topological_sort(base_nodes, neighbors, key=lambda node: node.id)

@@ -2,24 +2,21 @@ name: µhLS ci
 
 on:
   push:
-    paths-ignore:
-      - "doc/**"
-      - "README*"
     branches:
+      - main
       - master
     tags:
       - "v*"
   pull_request:
-    paths-ignore:
-      - "doc/**"
-      - "README*"
     branches:
+      - main
       - master
   workflow_dispatch: {}
 
 jobs:
   unit-tests:
-    name: run µhLS unit tests
+    name: required v0.1.0 release checks
+    timeout-minutes: 180
     runs-on: ${{ matrix.os.name }}-${{ matrix.os.version }}
     strategy:
       matrix:
@@ -31,10 +28,6 @@ jobs:
     container: ${{ matrix.container.name }}:${{ matrix.container.version }}-${{ matrix.os.name }}-${{ matrix.os.version }}
 
     steps:
-      # provided through eda-osic-tools
-      #- name: install git on container
-      #  run: |
-      #    apt update && apt install -y git
       - name: Clone repo
         uses: actions/checkout@v4
         with:
@@ -56,13 +49,62 @@ jobs:
             echo "IHP130_PDK_ROOT=${IHP130_PDK_ROOT}"
           } >> "${GITHUB_ENV}"
 
-      - name: run µhLS unit tests
+      - name: provide required regression tools
+        shell: bash
+        run: |
+          missing=()
+          command -v spin >/dev/null || missing+=(spin)
+          command -v verilator >/dev/null || missing+=(verilator)
+          if ! command -v cc >/dev/null || ! command -v c++ >/dev/null || ! command -v make >/dev/null; then
+            missing+=(build-essential)
+          fi
+          if ((${#missing[@]})); then
+            if [ "$(id -u)" -eq 0 ]; then
+              apt-get update
+              apt-get install -y "${missing[@]}"
+            else
+              sudo apt-get update
+              sudo apt-get install -y "${missing[@]}"
+            fi
+          fi
+
+      - name: run complete required-tool release gate
         working-directory: uhls_src
         shell: bash
         run: |
-          source ${VENV_ROOT}/bin/activate
+          source "${VENV_ROOT}/bin/activate"
           python3 -m pip install -r requirements.txt
-          PYTHONPATH=src python3 -m unittest discover -s test -v
+          PYTHONPATH=src:. python3 scripts/release_check.py --output release_check_build
+
+      - name: retain release logs and proof reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-check-evidence
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            uhls_src/release_check_build/**/*.json
+            uhls_src/release_check_build/**/*.log
+            uhls_src/release_check_build/**/*.uir
+            uhls_src/release_check_build/**/*.uhir
+            uhls_src/release_check_build/**/*.uglir
+            uhls_src/release_check_build/**/*.v
+            uhls_src/release_check_build/**/*.sv
+            uhls_src/release_check_build/**/*.uhlslib
+            uhls_src/release_check_build/**/release_check.py
+            uhls_src/*_build/**/*.json
+            uhls_src/*_build/**/model.pml
+            uhls_src/*_build/**/*.uir
+            uhls_src/*_build/**/*.uhir
+            uhls_src/*_build/**/*.uglir
+            uhls_src/*_build/**/*.uhlslib
+            uhls_src/*_build/**/*.v
+            uhls_src/*_build/**/*.sv
+            uhls_src/*_build/**/*_trace.txt
+            uhls_src/*_build/**/*.stdout
+            uhls_src/*_build/**/*.stderr
+            uhls_src/*_build/**/*.trail
 
   examples-all:
     needs: unit-tests
@@ -86,16 +128,11 @@ jobs:
           - { name: "O2-1", pass_pipe: "unroll_loops,canonicalize_loops", pass_args: "--pass-arg 1 --pass-arg 2" }
           - { name: "O2-2", pass_pipe: "unroll_loops,canonicalize_loops", pass_args: "--pass-arg 1 --pass-arg 4" }
         gopt:
-          - { name: "gopt-static", pass_pipe: "infer_loops,translate_loop_dialect,infer_static,simplify_static_control,predicate,fold_predicates", pass_args: "" }
-          #- { name: "gopt-dynamic", pass_pipe: "infer_loops,translate_loop_dialect,predicate,fold_predicates", pass_args: "" }
+          - { name: "gopt-modular", pass_pipe: "", pass_args: "" }
 
     container: ${{ matrix.container.name }}:${{ matrix.container.version }}-${{ matrix.os.name }}-${{ matrix.os.version }}
 
     steps:
-      # provided through eda-osic-tools
-      #- name: install git on container
-      #  run: |
-      #    apt update && apt install -y git
       - name: Clone repo
         uses: actions/checkout@v4
         with:
@@ -150,17 +187,11 @@ jobs:
           #- { name: "O2-1", pass_pipe: "unroll_loops,canonicalize_loops", pass_args: "--pass-arg 1 --pass-arg 2" }
           #- { name: "O2-2", pass_pipe: "unroll_loops,canonicalize_loops", pass_args: "--pass-arg 1 --pass-arg 4" }
         gopt:
-          - { name: "gopt-static", pass_pipe: "infer_loops,translate_loop_dialect,infer_static,simplify_static_control,predicate,fold_predicates", pass_args: "" }
-          #- { name: "gopt-dynamic", pass_pipe: "infer_loops,translate_loop_dialect,predicate,fold_predicates", pass_args: "" }
+          - { name: "gopt-modular", pass_pipe: "", pass_args: "" }
 
     container: ${{ matrix.container.name }}:${{ matrix.container.version }}-${{ matrix.os.name }}-${{ matrix.os.version }}
 
     steps:
-      # provided through eda-osic-tools
-      #- name: install git on container
-      #  run: |
-      #    apt update && apt install -y git
-
       - name: Clone repo
         uses: actions/checkout@v4
         with:

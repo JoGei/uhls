@@ -4,6 +4,82 @@ These cases exercise complete µhLS workflows across parsing, IR transformations
 synthesis, linking, HDL generation, and execution. Each case documents its
 coverage and the commands to run from the repository root.
 
+== Required release check
+
+For the v0.1.0 compiler/RTL/proof gate, install the Python requirements and
+provide SPIN, Verilator, a C compiler, a C++ compiler, and `make`. Run from the
+repository root:
+
+[source,bash]
+----
+python3 -m pip install -r requirements.txt
+PYTHONPATH=src:. python3 scripts/release_check.py
+----
+
+Use the repository virtual environment's Python if appropriate. `UHLS_SPIN`
+and `UHLS_CC` may select SPIN and the C compiler explicitly; the other required
+tools must be on `PATH`. The command does not install tools. Missing or broken
+required tools fail preflight. It sets `UHLS_ROOT` and fixes the imported-call
+stress workload to 100 seeds beginning at zero.
+
+The gate dynamically discovers every `test*.py` module under `test/`, compares
+discovery with the files on disk, and fails if a module is omitted or cannot
+be imported. All discovered tests run, including the stream RTL and SPIN
+matrices. Any skipped test fails this release policy; ordinary direct
+`unittest` commands retain their existing missing-tool skip behavior.
+
+After the tests, it runs the modular calls, branches, loops, memory, and library
+CLI workflows under both ASAP and ALAP scheduling. These retain each saved
+IR stage, generate RTL, and execute their software testbenches through both
+the interpreter and an OBI-wrapped Verilator design. The library workflow
+exports helpers, links independent callers, and checks the linked top.
+The gate checks the success banner and printed `main` return value, because
+`uhls run` does not use that value as its process exit status.
+
+Every invocation creates a fresh `release_check_build/run-*/` directory with
+`report.json`, `unittest.log`, tool versions, the discovered test inventory,
+source revision/dirty status, a snapshot of the runner, and the CLI commands,
+stdout, stderr, and generated artifacts. A CLI timeout stops its complete
+compiler process group and retains partial output. Existing
+regression suites also retain their normal `*_build/` artifacts. A failed
+test, unexpected skip, uncompleted proof, or failed CLI workflow makes the
+command exit nonzero. Proof suites keep their documented search limits;
+`--command-timeout` controls only the additional modular CLI commands.
+
+For a tool/discovery audit without executing tests, use `--inventory-only`.
+Its report is explicitly `inventory_only`, never a release pass. `--output`
+changes the parent directory for fresh run evidence. The complete gate takes
+substantial time because it builds real RTL and exhaustively checks finite
+communication models; it does not reuse previous proof receipts.
+The source revision metadata identifies HEAD and whether the worktree is dirty;
+it does not snapshot dirty source/test contents or turn a local run into evidence
+for a clean committed revision.
+
+CI runs the required gate for pushes and pull requests targeting `main` or
+`master`, version tags, and manual dispatch. The existing EDA container job
+installs missing regression tools, including SPIN, and uploads release logs
+and proof reports even when the gate fails. Documentation-only changes are
+included so a required check is not left pending by path filters.
+
+The existing `examples-all` job remains a separate downstream check:
+its current matrix contains 18 configurations of the selected `dot4_relu` and
+`dot4_i8_i32_relu_packed` examples, not every example directory.
+Their C-level optimization combinations are preserved while synthesis uses the
+current modular control path. Historical graph-optimization passes remain
+covered by their unit tests; that obsolete static pass sequence is not applied
+to the new modular example flow.
+The subsequent `examples-asic` job runs the legacy IHP130 ORFS flow and needs
+the EDA container's Yosys/OpenROAD/ORFS and PDK installation. These physical
+ASIC tools are recorded as auxiliary inventory by the local release command;
+it does not claim to execute placement/routing locally. ASIC unit tests in
+discovery exercise generated bundles, collateral, and validation, not a
+physical implementation run. The separate Pages publishing workflow does not
+provide compiler test coverage.
+These are workflow dependencies; repository branch-protection settings are
+configured separately and are not changed by this gate.
+
+== Regression inventory
+
 [cols="1,3",options="header"]
 |===
 |Case |Coverage
@@ -31,8 +107,9 @@ both interpreter and Verilator results:
 
 The other modular cases provide step-by-step commands in their READMEs. Generated
 outputs remain in ignored `modular_*_build/` directories at the repository root.
-Those modular cases are run explicitly; `unittest discover` does not execute
-their manual workflows automatically.
+`unittest discover` alone does not execute those manual CLI workflows. The
+required release command above adds them automatically, using its own fresh
+artifact directories.
 
 The stream ordering case includes a retained-artifact runner and a discoverable
 `test_stream_ordering.py` regression. See its README for SPIN and RTL tool

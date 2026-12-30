@@ -31,6 +31,7 @@ from uhls.middleend.uir import (
     LoadOp,
     Module,
     ParamOp,
+    Parameter,
     PhiOp,
     PrintOp,
     PopOp,
@@ -41,10 +42,11 @@ from uhls.middleend.uir import (
     UnaryOp,
     type_name,
     normalize_type,
+    verify_module,
 )
 from uhls.middleend.uir.streams import resolve_stream_endpoint
 from uhls.utils.graph import breadth_first_walk
-from .streams import is_stream_operation
+from .streams import is_stream_operation, stream_type
 from .seq_loops import LoopSummary, detect_top_level_loops, loop_defined_names, lower_loop_body_unit, lower_loop_empty_unit
 from .seq_control import is_structured_control, lower_structured_control_function
 
@@ -111,7 +113,17 @@ def build_sequencing_graph(
     """Lower one canonical µIR module to an internal sequencing graph."""
     root = _select_top_function(module, top)
     imports = _resolve_callable_imports(module, root, call_bindings or {}, component_library or {})
-    module = _resolve_local_stream_operands(module, skip=frozenset(imports))
+    signatures = {
+        symbol: Function(symbol, params=[Parameter(p["name"], normalize_type(p["type"]))
+                                        for p in contract["signature"]["params"]],
+                         return_type=contract["signature"]["return_type"])
+        for symbol, (_, contract) in imports.items()
+        if any(stream_type(p["type"]) for p in contract["signature"]["params"])
+    }
+    if signatures:
+        source = Module(functions=_reachable_functions(module, root, stop_at=frozenset(imports)))
+        verify_module(source, require_ssa=True, external_signatures=signatures)
+    module = _resolve_local_stream_operands(module, signatures, skip=frozenset(imports))
     root = _select_top_function(module, top)
     reachable = _reachable_functions(module, root, stop_at=frozenset(imports))
     external_callees = [name for name in _reachable_external_callees(module, reachable) if name not in imports]
@@ -120,7 +132,7 @@ def build_sequencing_graph(
     return lowerer.lower()
 
 
-def _resolve_local_stream_operands(module: Module, *, skip=frozenset()) -> Module:
+def _resolve_local_stream_operands(module: Module, imported_signatures=None, *, skip=frozenset()) -> Module:
     """Keep directional identities in µhIR without mutating contextual µIR."""
     if not any(function.local_streams for function in module.functions):
         return module
@@ -136,7 +148,7 @@ def _resolve_local_stream_operands(module: Module, *, skip=frozenset()) -> Modul
                     if endpoint is not None:
                         instruction.endpoint = endpoint[0]
                 elif isinstance(instruction, (CallOp, ForkOp)):
-                    callee = result.get_function(instruction.callee)
+                    callee = (imported_signatures or {}).get(instruction.callee) or result.get_function(instruction.callee)
                     for index, actual in enumerate(instruction.operands):
                         name = actual if isinstance(actual, str) else getattr(actual, "name", None)
                         formal_type = (normalize_type(callee.params[index].type)
@@ -403,6 +415,7 @@ class _SeqLowerer:
     def lower(self) -> SGDesign:
         self.pure_functions = _pure_scalar_functions(self.module, opaque_pure={
             symbol: contract["effects"]["memory"] == "none" and contract["effects"]["state"] == "invocation"
+            and not any(stream_type(p["type"]) for p in contract["signature"]["params"])
             for symbol, (_, contract) in self.imported_callables.items()
         })
         design = SGDesign(name=self.module.name or self.top.name)
@@ -883,7 +896,14 @@ class _SeqLowerer:
             attributes = {}
             if isinstance(instruction, ForkOp):
                 callee = self.module.get_function(instruction.callee)
-                result_type = type_name(callee.return_type) if callee is not None else None
+                imported = self.imported_callables.get(instruction.callee)
+                if imported is not None:
+                    contract = imported[1]
+                    result_type = contract["signature"]["return_type"]
+                    if not any(stream_type(p["type"]) for p in contract["signature"]["params"]):
+                        raise ValueError(f"fork '{instruction.handle}' requires a validated stream-bearing imported child")
+                else:
+                    result_type = type_name(callee.return_type) if callee is not None else None
                 if result_type in {None, "void"}:
                     raise ValueError(f"fork '{instruction.handle}' requires a defined scalar-return child")
                 declared_type = type_name(getattr(instruction.type, "result_type", None))

@@ -20,6 +20,7 @@ from uhls.backend.hls.uhir import format_uhir, parse_uhir
 from uhls.backend.hls.uglir import format_uglir, lower_fsm_to_uglir
 
 from .control_slice import PrimitiveControlModel, extract_control
+from .packaged import expand_stream_packages
 from .streams import StreamModel
 
 
@@ -29,7 +30,7 @@ def _budget(value):
     return value
 
 
-def _loop_primitives(design, hardware, library, loops):
+def _loop_primitives(design, hardware, library, loops, procedure_libraries=None):
     """Validate the two exact, dedicated primitive contracts crossing the slice.
 
     The implementation's arithmetic semantics remain a trusted library promise,
@@ -42,6 +43,7 @@ def _loop_primitives(design, hardware, library, loops):
     instances = {resource.id: resource.value for resource in hardware.resources if resource.kind == "inst"}
     groups = procedure_regions(design)
     for loop in loops.values():
+        selected_library = (procedure_libraries or {}).get(loop.procedure_id, library)
         procedure_nodes = [node for region in groups[loop.procedure_id] for node in region.nodes]
         _budget(loop.bound + 1)
         module = modules[instances[f"u_{loop.procedure_id}"]]
@@ -73,13 +75,13 @@ def _loop_primitives(design, hardware, library, loops):
                 raise ValueError("bounded loop control requires dedicated arithmetic resources")
             instance = resources.get(resource_id)
             component_spec = node.attributes.get("class")
-            _, params, component = resolve_component_definition(library, component_spec)
+            _, params, component = resolve_component_definition(selected_library, component_spec)
             support = component.get("supports", {}).get(operation, {})
             if (node.opcode != operation or component.get("kind") != "combinational"
                     or support.get("d") != 1 or support.get("ii") != 1
                     or node.attributes.get("delay") != 1 or node.attributes.get("ii") != 1):
                 raise ValueError("bounded loop control requires fixed combinational d=1, ii=1 add/lt implementations")
-            if instance is None or instance.kind != "inst" or instance.value != materialize_hdl_component_spec(library, component_spec):
+            if instance is None or instance.kind != "inst" or instance.value != materialize_hdl_component_spec(selected_library, component_spec):
                 raise ValueError("bounded loop dedicated control primitive does not match the selected implementation")
             bindings = support.get("bind", {})
             ports = component.get("ports", {})
@@ -136,9 +138,12 @@ def export_hierarchical_stream_model(design, *, component_library, environment="
         raise ValueError("hierarchy proof requires modular fsm-stage input")
     source_text = format_uhir(design)
     design = parse_uhir(source_text)
-    # Validate the saved controllers and slice their actual physical composition.
+    # Validate exactly the opaque saved input and actual physical composition
+    # before opening any imported evidence. Expanded bodies are analytical
+    # views only: they are never rescheduled or used to regenerate the caller.
     hardware = lower_fsm_to_uglir(design, component_library=component_library)
     hardware_sha256 = hashlib.sha256(format_uglir(hardware).encode()).hexdigest()
+    design, hardware, procedure_libraries, packages = expand_stream_packages(design, hardware, component_library)
     groups = procedure_regions(design)
     try:
         loops = bounded_stream_loop_contracts(design, groups) if any(
@@ -273,11 +278,14 @@ def export_hierarchical_stream_model(design, *, component_library, environment="
                     for node in (loop.induction_id, loop.increment_id, loop.condition_id)}
         if getattr(loop, "predicate_id", None) is not None:
             observed.add(nodes[loop.predicate_id].attributes["result_register"] + "_q")
-        observed.update((f"loop_state_{loop.loop_id}_q", f"selected_{loop.loop_id}_q"))
-        events = (loop.pop_id, loop.load_id, loop.push_id)
-        observed.update(f"completed_{node_id}_q" for node_id in events if node_id is not None)
-        physical_regions = [region.id for region in groups[loop.procedure_id]
-                            if region.id in (loop.header_id, loop.body_id)]
+        physical_loop = nodes[loop.loop_id].attributes.get("packaged_node_id", loop.loop_id)
+        observed.update((f"loop_state_{physical_loop}_q", f"selected_{physical_loop}_q"))
+        events = (loop.pop_id, getattr(loop, "load_id", None), getattr(loop, "push_id", None))
+        observed.update(f"completed_{nodes[node_id].attributes.get('packaged_node_id', node_id)}_q"
+                        for node_id in events if node_id is not None)
+        physical_regions = [next(node for node in region.nodes if node.attributes.get("role") == "source")
+                            .attributes.get("packaged_region_id", region.id)
+                            for region in groups[loop.procedure_id] if region.id in (loop.header_id, loop.body_id)]
         observed.update(r.id for r in module.resources if r.kind == "reg" and any(
             r.id.startswith(f"progress_{region}_phase_") for region in physical_regions))
         local_types = {r.id: r.value for r in module.resources if r.kind == "reg"}
@@ -288,11 +296,13 @@ def export_hierarchical_stream_model(design, *, component_library, environment="
             seeds.add(full)
             trace.append({"name": full, "signal": full, "type": local_types[local],
                           "instance": instance, "local_signal": local})
+            if loop.procedure_id in packages:
+                trace[-1]["imported"] = True
 
     allowed = {"rst", "req_valid", "resp_ready"}
     allowed.update(s["port"] + ("_valid" if s["direction"] == "in" else "_ready") for s in external_streams)
     allowed.update(m["port"] + suffix for m in memory_ports for suffix in ("_req_ready", "_resp_valid"))
-    primitives, register_bounds, trusted = _loop_primitives(design, hardware, component_library, loops)
+    primitives, register_bounds, trusted = _loop_primitives(design, hardware, component_library, loops, procedure_libraries)
     sliced = extract_control(hardware, seeds, allowed, primitive_models=primitives, bounded_registers=register_bounds)
     metadata = {
         "profile": "local_fifo_bounded_loop_v1" if loops else "local_fifo_hierarchy_v1", "design": design.name,
@@ -311,6 +321,10 @@ def export_hierarchical_stream_model(design, *, component_library, environment="
         "trace": trace, "trace_format": "HIER_EDGE" + " %d" * len(trace) + "\n",
         "model_registers": {},
     }
+    if packages:
+        metadata["imported_stream_models"] = packages
+        metadata["proof_uglir_sha256"] = hashlib.sha256(format_uglir(hardware).encode()).hexdigest()
+        metadata["assumptions"].append("imported stream controls reproduced from frozen generated evidence and exact shipped HDL assets")
     if loops:
         metadata["loops"] = [asdict(loop) for loop in loops.values()]
         metadata["trusted_control_primitives"] = trusted

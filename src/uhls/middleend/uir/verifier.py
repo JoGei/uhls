@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Mapping
 import re
 from typing import Any
 
@@ -57,8 +58,13 @@ def verify_module(
     require_ssa: bool | None = None,
     allow_calls: bool = True,
     allow_param: bool = False,
+    external_signatures: Mapping[str, Function] | None = None,
 ) -> Module:
-    """Verify all functions in one module and return the module."""
+    """Verify functions, optionally using externally supplied callable headers.
+
+    External signatures provide types and endpoint ownership, not executable
+    bodies. The interpreter still requires an implementation for execution.
+    """
     seen: set[str] = set()
     for function in module.functions:
         if function.name in seen:
@@ -70,7 +76,7 @@ def verify_module(
             allow_calls=allow_calls,
             allow_param=allow_param,
         )
-    _verify_stream_calls_and_tasks(module)
+    _verify_stream_calls_and_tasks(module, external_signatures)
     return module
 
 
@@ -511,8 +517,18 @@ def _verify_task_structure(function: Function, reserved_names: set[str]) -> None
                     raise IRVerificationError(f"task handle '{name}' is not a scalar or endpoint value")
 
 
-def _verify_stream_calls_and_tasks(module: Module) -> None:
+def _verify_stream_calls_and_tasks(module: Module, external_signatures=None) -> None:
     functions = {function.name: function for function in module.functions}
+    for symbol, signature in (external_signatures or {}).items():
+        if (not isinstance(signature, Function) or signature.name != symbol or signature.blocks
+                or signature.local_arrays or signature.local_streams):
+            raise IRVerificationError("external signatures require matching bodyless function headers")
+        if symbol in functions:
+            raise IRVerificationError(f"external signature '{symbol}' conflicts with a source function")
+        names = [parameter.name for parameter in signature.params]
+        if len(set(names)) != len(names) or any(isinstance(parameter.type, TaskType) for parameter in signature.params):
+            raise IRVerificationError("external signatures require unique parameters without task handles")
+        functions[symbol] = signature
     for function in module.functions:
         endpoints = {param.name: param.type for param in function.params if isinstance(param.type, StreamType)}
         for name, spec in function.local_streams.items():

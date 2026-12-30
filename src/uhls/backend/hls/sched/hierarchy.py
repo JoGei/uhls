@@ -7,7 +7,7 @@ import re
 
 from uhls.backend.hls.alloc import _operand_type
 from uhls.backend.hls.callable_imports import imported_contract, validate_imported_procedures
-from uhls.backend.hls.streams import bounded_stream_loop_contracts, endpoint_types, is_stream_operation, resolve_stream_bindings, stream_endpoint, stream_type
+from uhls.backend.hls.streams import bounded_stream_loop_contracts, endpoint_types, imported_stream_consumers, is_stream_operation, resolve_stream_bindings, stream_endpoint, stream_type
 from uhls.backend.hls.memory import is_memory_operation, memory_byte_count, memory_element_type, memory_endpoint
 from uhls.backend.hls.uhir.model import UHIRDesign, UHIREdge, UHIRNode, UHIRRegion
 from uhls.backend.hls.uhir.timing import TimingVar
@@ -127,8 +127,8 @@ def validate_modular_profile(design: UHIRDesign) -> None:
         is_stream_operation(node) for region in design.regions for node in region.nodes
     )
     if has_streams:
-        if imports:
-            raise ValueError("stream synthesis requires source-owned procedures without imports")
+        if any("stream" not in contract for contract in imports.values()):
+            raise ValueError("stream synthesis only imports bounded leaf consumer packages")
         stream_loops = bounded_stream_loop_contracts(design, groups)
         if not stream_loops and (any(len(members) != 1 for members in groups.values())
                                 or any(node.opcode in {"branch", "phi"} for region in design.regions for node in region.nodes)):
@@ -136,6 +136,7 @@ def validate_modular_profile(design: UHIRDesign) -> None:
     else:
         stream_loops = {}
     loop_consumers = {contract.procedure_id for contract in stream_loops.values() if contract.kind == "consumer"}
+    loop_consumers.update(imported_stream_consumers(groups))
     entries = [region_id for region_id, source in sources.items() if source.attributes.get("entry") is True]
     if len(entries) != 1:
         raise ValueError("modular scheduling requires exactly one entry procedure")
@@ -241,7 +242,8 @@ def validate_modular_profile(design: UHIRDesign) -> None:
             if descendant in checked:
                 continue
             checked.add(descendant)
-            if descendant in imports or (len(groups[descendant]) != 1 and descendant not in loop_consumers):
+            if ((descendant in imports and descendant not in loop_consumers)
+                    or (len(groups[descendant]) != 1 and descendant not in loop_consumers)):
                 raise ValueError(f"fork '{fork.id}' requires straight-line source callees or a bounded stream consumer")
             # A shared descendant could receive the same delegated endpoint
             # from an unrelated caller while the task is active. Static wiring

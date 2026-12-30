@@ -130,8 +130,8 @@ def check_case(case: ProofCase, output: Path, *, algorithm="asap", encoding="bin
     return fsm, design, library, model, safety, completion
 
 
-def compare_eager_rtl(case: ProofCase, fsm, design, library, output: Path, *, spin="spin"):
-    """Compare every reset-free control and handshake observation edge."""
+def compare_eager_rtl(case: ProofCase, fsm, design, library, output: Path, *, spin="spin", external_only=False):
+    """Compare reset-free edges, optionally restricting taps to composition signals."""
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     model = _export(fsm, library, "eager")
@@ -157,8 +157,10 @@ def compare_eager_rtl(case: ProofCase, fsm, design, library, output: Path, *, sp
         reserved.update(item.name for item in (*module.inputs, *module.outputs, *module.constants))
         reserved.update(item.id for item in module.resources)
     trace = model.metadata["trace"]
+    selected = [index for index, item in enumerate(trace) if not external_only or "instance" not in item]
+    selected_trace = [trace[index] for index in selected]
     taps = []
-    for index, item in enumerate(trace):
+    for index, item in enumerate(selected_trace):
         tap = f"proof_tap_{index}"
         while tap in reserved:
             tap += "_"
@@ -196,7 +198,7 @@ def compare_eager_rtl(case: ProofCase, fsm, design, library, output: Path, *, sp
     if observed.returncode:
         raise RuntimeError(f"RTL trace failed: {observed.stderr}")
     width = len(taps)
-    expected = trace_rows(simulation.stdout, len(trace))
+    expected = [tuple(row[index] for index in selected) for row in trace_rows(simulation.stdout, len(trace))]
     actual = trace_rows(observed.stdout, width)
     if not actual or len(expected) < len(actual):
         raise RuntimeError("model/RTL trace missing committed edges")
@@ -206,12 +208,12 @@ def compare_eager_rtl(case: ProofCase, fsm, design, library, output: Path, *, sp
         raise RuntimeError(f"model/RTL retirement differs: {len(expected)} vs {len(actual)} edges")
     for edge, (wanted, received) in enumerate(zip(expected, actual)):
         if wanted != received:
-            changes = [f"{trace[i]['name']} model={wanted[i]} RTL={received[i]}"
+            changes = [f"{selected_trace[i]['name']} model={wanted[i]} RTL={received[i]}"
                        for i in range(width) if wanted[i] != received[i]]
             raise RuntimeError(f"{case.name} edge {edge}: " + "; ".join(changes))
     (output / "trace_comparison.json").write_text(json.dumps({
-        "case": case.name, "edges": len(actual), "fields": trace,
-        "scope": "all eager pre-edge control/handshake observations from dispatch through retirement or finite blocked prefix",
+        "case": case.name, "edges": len(actual), "fields": selected_trace,
+        "scope": ("external" if external_only else "all") + " eager pre-edge control/handshake observations from dispatch through retirement or finite blocked prefix",
         "matched": True,
     }, indent=2) + "\n")
     print(f"{case.name}: {len(actual)} eager model/RTL edges agree", flush=True)

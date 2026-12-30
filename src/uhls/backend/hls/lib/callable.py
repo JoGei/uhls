@@ -59,10 +59,13 @@ def _type(value: object, context: str, *, memory: bool = False, void: bool = Fal
 
 def validate_callable_contract(contract: dict) -> dict:
     """Validate the saved, port-independent callable-v1 contract without mutation."""
-    _object(contract, {
+    fields = {
         "version", "symbol", "signature", "protocol", "effects", "timing",
         "services", "memory", "provenance", "flow_control",
-    }, "callable contract")
+    }
+    if isinstance(contract, dict) and "stream" in contract:
+        fields.add("stream")
+    _object(contract, fields, "callable contract")
     if type(contract["version"]) is not int or contract["version"] != 1:
         raise ValueError("callable contract requires version=1")
     _identifier(contract["symbol"], "callable symbol")
@@ -76,7 +79,11 @@ def validate_callable_contract(contract: dict) -> dict:
         name = _identifier(parameter["name"], "callable parameter name")
         if name in params or name in reserved:
             raise ValueError(f"duplicate or reserved callable parameter '{name}'")
-        params[name] = _type(parameter["type"], f"callable parameter '{name}'", memory=True)
+        from uhls.backend.hls.streams import stream_type
+        if "stream" in contract and stream_type(parameter["type"]) is not None:
+            params[name] = parameter["type"]
+        else:
+            params[name] = _type(parameter["type"], f"callable parameter '{name}'", memory=True)
     _type(signature["return_type"], "callable return", void=True)
     # JSON equality alone equates True and 1; retain strict protocol field types.
     protocol = _object(contract["protocol"], set(_PROTOCOL), "callable protocol")
@@ -133,7 +140,47 @@ def validate_callable_contract(contract: dict) -> dict:
         _identifier(region, "callable provenance region")
     if len(set(regions)) != len(regions):
         raise ValueError("callable provenance regions must be unique")
+    if "stream" in contract:
+        _validate_stream_contract(contract, params)
     return contract
+
+
+def _validate_stream_contract(contract: dict, params: dict[str, str]) -> None:
+    """Validate portable evidence shape; physical verification also checks files."""
+    stream = _object(contract["stream"],
+                     {"version", "profile", "parameter", "element_type", "bound", "evidence"},
+                     "callable stream")
+    if (type(stream["version"]) is not int or stream["version"] != 1
+            or stream["profile"] != "bounded_consumer_v1"):
+        raise ValueError("callable stream requires bounded_consumer_v1 version=1")
+    if contract["services"] or contract["memory"] or contract["effects"]["memory"] != "none":
+        raise ValueError("callable stream leaf profiles cannot contain services or memory")
+    parameter = _identifier(stream["parameter"], "callable stream parameter")
+    element = _type(stream["element_type"], "callable stream element")
+    if params != {parameter: f"istream<{element}>"} or contract["signature"]["return_type"] != element:
+        raise ValueError("callable stream profile requires one reader, its scalar sum result, and no services or memory")
+    if type(stream["bound"]) is not int or stream["bound"] < 0:
+        raise ValueError("callable stream bound must be a nonnegative literal integer")
+    evidence = _object(stream["evidence"], {"fsm", "uglir", "components", "hdl_sha256"}, "callable stream evidence")
+    if any(not isinstance(evidence[key], str) or not evidence[key].strip() for key in ("fsm", "uglir")):
+        raise ValueError("callable stream evidence requires standalone FSM and local UGLIR text")
+    hashes = evidence["hdl_sha256"]
+    if not isinstance(hashes, list) or not hashes or any(not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None for value in hashes):
+        raise ValueError("callable stream evidence requires ordered HDL sha256 identities")
+    components = evidence["components"]
+    if not isinstance(components, dict) or not components:
+        raise ValueError("callable stream evidence requires frozen primitive components")
+    from .component_library import validate_component_library
+    validate_component_library(components)
+    for component in components.values():
+        if "callable" in component:
+            raise ValueError("callable stream evidence cannot contain callable services")
+        hdl = component.get("hdl", {})
+        if hdl.get("include_dirs") or "source" in hdl:
+            raise ValueError("callable stream primitive evidence requires content-addressed sources")
+        sources = _source_names(hdl)
+        if not sources or any(not isinstance(value, str) or not value.startswith("sha256:") or value[7:] not in hashes[1:] for value in sources):
+            raise ValueError("callable stream primitive evidence sources must identify packaged dependency hashes")
 
 
 def _expected_ports(contract: dict, components: dict[str, dict] | None) -> dict[str, dict]:
@@ -155,7 +202,16 @@ def _expected_ports(contract: dict, components: dict[str, dict] | None) -> dict[
     handshake("", outgoing=False)
     parameters = {parameter["name"]: parameter["type"] for parameter in contract["signature"]["params"]}
     for name, type_name in parameters.items():
-        add(name, "input", "u32" if memory_element_type(type_name) else type_name)
+        from uhls.backend.hls.streams import stream_endpoint, stream_type
+        endpoint = stream_type(type_name)
+        if endpoint is not None:
+            prefix = stream_endpoint(name)
+            data_direction = "input" if endpoint[0] == "in" else "output"
+            add(prefix + "_valid", data_direction, "i1")
+            add(prefix + "_ready", "output" if endpoint[0] == "in" else "input", "i1")
+            add(prefix + "_data", data_direction, endpoint[1])
+        else:
+            add(name, "input", "u32" if memory_element_type(type_name) else type_name)
     if contract["signature"]["return_type"] != "void":
         add("result", "output", contract["signature"]["return_type"])
     for service in contract["services"]:
@@ -165,6 +221,8 @@ def _expected_ports(contract: dict, components: dict[str, dict] | None) -> dict[
         if not isinstance(target, dict) or not isinstance(target.get("callable"), dict):
             raise ValueError(f"callable service '{service['id']}' references missing callable component '{service['component']}'")
         child = validate_callable_contract(target["callable"])
+        if "stream" in child:
+            raise ValueError("callable packages cannot expose imported stream consumers as services")
         if child["symbol"] != service["symbol"]:
             raise ValueError(f"callable service '{service['id']}' has a mismatched symbol")
         params = child["signature"]["params"]
@@ -223,6 +281,8 @@ def validate_callable_component(name: str, payload: dict, components: dict[str, 
         sources = _source_names(hdl)
         if not sources or any(not isinstance(path, str) or not path.strip() for path in sources):
             raise ValueError(f"callable component '{component_name}' requires HDL sources")
+        if "stream" in contract and len(sources) != len(contract["stream"]["evidence"]["hdl_sha256"]):
+            raise ValueError("callable stream evidence must identify every packaged HDL source")
         expected = _expected_ports(contract, components)
         if component.get("ports") != expected:
             actual = component.get("ports")
@@ -298,6 +358,9 @@ def export_callable_library(
     from uhls.backend.hls.rtl.lower import parse_reset_spec
     from uhls.backend.hls.rtl.verilator import _collect_verilog_support_assets
     from uhls.backend.hls.sched.regions import procedure_regions
+    from uhls.backend.hls.streams import bounded_stream_loop_contracts, endpoint_types
+    from uhls.backend.hls.uhir import format_uhir
+    from uhls.backend.hls.uglir import format_uglir, parse_uglir
     from uhls.backend.hls.uglir.composition import lower_function_definitions
 
     reset_spec = parse_reset_spec(reset)
@@ -323,6 +386,13 @@ def export_callable_library(
                 raise ValueError(f"imported procedure '{procedure}' has a stale callable contract; rerun seq with the selected library")
     if len(set(keys.values())) != len(keys):
         raise ValueError("callable export requires unique procedure component names")
+    stream_loops = {}
+    if any(endpoint_types(signature) for signature in signatures.values()):
+        stream_loops = bounded_stream_loop_contracts(design, groups)
+        if (len(groups) != 1 or len(stream_loops) != 1
+                or next(iter(stream_loops.values())).kind != "consumer"
+                or any("import_component" in signature for signature in signatures.values())):
+            raise ValueError("stream callable export requires one standalone source-defined bounded leaf consumer")
     definitions = lower_function_definitions(design, component_library)
     support_library = deepcopy(component_library)
     for component in support_library.values():
@@ -436,6 +506,10 @@ def export_callable_library(
 
     for procedure, definition in definitions.items():
         name = keys[procedure]
+        if stream_loops:
+            definition = deepcopy(definition)
+            definition.component_libraries = []
+            definition = parse_uglir(format_uglir(definition))
         if definition.name != f"uhls_fn_{signatures[procedure]['symbol']}" or definition.modules:
             raise ValueError("callable export requires one local uhls_fn_<symbol> definition without embedded callees")
         support = _collect_verilog_support_assets(definition, support_library, Path(library_root))
@@ -452,6 +526,43 @@ def export_callable_library(
             port.name: ({"dir": "input", "type": "reset", "kind": "sync", "active": reset_active} if port.name == "rst" else {"dir": port.direction, "type": port.type})
             for port in [*definition.inputs, *definition.outputs]
         }
+        if stream_loops:
+            from uhls.backend.hls.rtl.verilator import _resolve_instance_component
+
+            loop, = stream_loops.values()
+            signature = signatures[procedure]
+            frozen = {}
+            for resource in definition.resources:
+                if resource.kind != "inst":
+                    continue
+                selected, _ = _resolve_instance_component(support_library, resource.value)
+                primitive = deepcopy(support_library[selected])
+                primitive_hdl = primitive.get("hdl", {})
+                copied = []
+                for source in _source_names(primitive_hdl):
+                    data = _resolve_asset(source, Path(library_root)).read_bytes()
+                    copied.append("sha256:" + hashlib.sha256(data).hexdigest())
+                primitive_hdl.pop("source", None)
+                primitive_hdl["sources"] = copied
+                # Physical implementation assets do not participate in this
+                # behavioral Verilog evidence and can contain private paths.
+                for key in ("lef_files", "liberty_files", "gds_files"):
+                    primitive_hdl.pop(key, None)
+                frozen[selected] = primitive
+            evidence_fsm = deepcopy(design)
+            evidence_fsm.component_libraries = []
+            evidence_definition = deepcopy(definition)
+            evidence_definition.component_libraries = []
+            component["callable"]["stream"] = {
+                "version": 1, "profile": "bounded_consumer_v1", "bound": loop.bound,
+                "evidence": {
+                    "fsm": format_uhir(evidence_fsm), "uglir": format_uglir(evidence_definition),
+                    "components": frozen,
+                    "hdl_sha256": [hashlib.sha256(pending_assets[Path(path).name]).hexdigest() for path in hdl["sources"]],
+                },
+            }
+            stream = component["callable"]["stream"]
+            stream.update(parameter=signature["params"][0], element_type=signature["return_type"])
     local_names = {keys[procedure] for procedure in definitions}
     for name, component in components.items():
         if name not in local_names:

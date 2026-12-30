@@ -26,7 +26,7 @@ from test.regression.local_streams.run import synthesize
 from test.regression.stream_memory_loops.cases import cases
 
 
-def instrument(design, fsm):
+def instrument(design, fsm, *, observe_child=True):
     """Observe the physical FIFO and loop carries; gate four exact boundaries.
 
     Permissions may delay a valid offer. Once exposed, an RTL sticky-open bit
@@ -40,7 +40,7 @@ def instrument(design, fsm):
     definitions = {module.name: module for module in design.modules}
     instances = {resource.value: resource.id for resource in design.resources if resource.kind == "inst"}
     parent, child = instances["uhls_fn_memory_loop"], instances["uhls_fn_consume"]
-    if len(instances) != 2 or len(definitions) != 2:
+    if len(instances) != 2 or (len(definitions) != 2 if observe_child else len(definitions) not in {1, 2}):
         raise AssertionError("fixture must keep one parent and one child instance")
     fifo = [resource for resource in design.resources if resource.value.startswith("local_fifo<")]
     if len(fifo) != 1 or "depth=1" not in fifo[0].value:
@@ -96,20 +96,21 @@ def instrument(design, fsm):
     tap("tap_fifo_push", fifo_signal("push"))
     tap("tap_fifo_pop", fifo_signal("pop"))
     contracts = bounded_stream_loop_contracts(fsm)
-    if len(contracts) != 2 or {item.kind for item in contracts.values()} != {"producer", "consumer"}:
+    if observe_child and (len(contracts) != 2 or {item.kind for item in contracts.values()} != {"producer", "consumer"}):
         raise AssertionError("fixture must retain one producer and one consumer loop")
     producer = next(item for item in contracts.values() if item.kind == "producer")
     nodes = {node.id: node for region in fsm.regions for node in region.nodes}
-    contract = next(item for item in contracts.values() if item.kind == "consumer")
-    definition = definitions["uhls_fn_consume"]
-    for name, node_id in (("index", contract.induction_id), ("total", contract.accumulator_id)):
-        signal = nodes[node_id].attributes["result_register"] + "_q"
-        if not any(resource.kind == "reg" and resource.id == signal for resource in definition.resources):
-            raise AssertionError(f"missing retained loop carry {signal}")
-        definition.outputs.append(UGLIRPort("output", f"test_{name}", "u32"))
-        definition.assigns.append(UGLIRAssign(f"test_{name}", signal))
-        design.outputs.append(UGLIRPort("output", f"tap_{name}", "u32"))
-        design.attachments.append(UGLIRAttach(child, f"test_{name}", f"tap_{name}"))
+    if observe_child:
+        contract = next(item for item in contracts.values() if item.kind == "consumer")
+        definition = definitions["uhls_fn_consume"]
+        for name, node_id in (("index", contract.induction_id), ("total", contract.accumulator_id)):
+            signal = nodes[node_id].attributes["result_register"] + "_q"
+            if not any(resource.kind == "reg" and resource.id == signal for resource in definition.resources):
+                raise AssertionError(f"missing retained loop carry {signal}")
+            definition.outputs.append(UGLIRPort("output", f"test_{name}", "u32"))
+            definition.assigns.append(UGLIRAssign(f"test_{name}", signal))
+            design.outputs.append(UGLIRPort("output", f"tap_{name}", "u32"))
+            design.attachments.append(UGLIRAttach(child, f"test_{name}", f"tap_{name}"))
     definition = definitions["uhls_fn_memory_loop"]
     signal = nodes[producer.induction_id].attributes["result_register"] + "_q"
     if not any(resource.kind == "reg" and resource.id == signal for resource in definition.resources):
@@ -137,7 +138,19 @@ def run_case(case, output: Path, *, algorithm="asap", encoding="binary", reset="
         raise AssertionError("dynamic loop iterations were unrolled into separate pops")
     if sum(node.opcode == "load" for region in fsm.regions for node in region.nodes) != 1:
         raise AssertionError("dynamic producer loop was unrolled into separate loads")
-    design, gates = instrument(canonical, fsm)
+    return run_design(case, output, fsm, canonical, library, algorithm=algorithm, encoding=encoding, reset=reset)
+
+
+def run_design(case, output: Path, fsm, canonical, library, *, algorithm="asap", encoding="binary",
+               reset="sync+active_hi", observe_child=True):
+    """Run the shared memory scoreboard against an already compiled hierarchy.
+
+    Opaque callable tests disable child-internal taps on both compared graphs;
+    all physical call, stream, memory, FIFO and parent carry checks remain.
+    """
+    output = output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    design, gates = instrument(canonical, fsm, observe_child=observe_child)
     (output / "instrumented.uglir").write_text(format_uglir(design))
     rtl = output / "instrumented.v"
     rtl.write_text(lower_uglir_to_rtl(design, "verilog", reset=reset))
@@ -145,6 +158,7 @@ def run_case(case, output: Path, *, algorithm="asap", encoding="binary", reset="
     harness = harness.replace("_BOUND_", str(case.bound)).replace("_PUSH_COUNT_", str(case.expected_push_count))
     harness = harness.replace("_COMPLETE_", "true" if case.expected_completion else "false")
     harness = harness.replace("_RESET_ACTIVE_", "1" if reset == "sync+active_hi" else "0")
+    harness = f"#define OBSERVE_CHILD_INTERNALS {int(observe_child)}\n" + harness
     bench = output / "bench.cpp"
     bench.write_text(harness)
     assets = _collect_verilog_support_assets(design, library, ROOT / "src/uhls/backend/hls/impl/generic")
@@ -162,7 +176,7 @@ def run_case(case, output: Path, *, algorithm="asap", encoding="binary", reset="
     (output / "stderr.txt").write_text(run.stderr)
     (output / "run.json").write_text(json.dumps({
         "case": case.name, "algorithm": algorithm, "encoding": encoding, "reset": reset,
-        "returncode": run.returncode, "instrumented": True,
+        "returncode": run.returncode, "instrumented": True, "observe_child_internals": observe_child,
         "scope": "finite RTL simulation with four protocol-preserving stall gates; not a deadlock proof",
     }, indent=2) + "\n")
     if run.returncode:

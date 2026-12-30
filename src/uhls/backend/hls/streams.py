@@ -64,7 +64,8 @@ def bounded_stream_loop_contracts(design, groups=None) -> dict[str, BoundedStrea
         groups = procedure_regions(owned)
     loops = [(proc, members, node) for proc, members in groups.items()
              for member in members for node in member.nodes if node.opcode == "loop"]
-    if not loops:
+    imported_consumers = imported_stream_consumers(groups)
+    if not loops and not imported_consumers:
         return {}
     if len(loops) > 2 or len({proc for proc, _, _ in loops}) != len(loops):
         raise ValueError("stream synthesis supports one nonnested literal-bound consumer loop and an optional memory-producer loop")
@@ -77,9 +78,16 @@ def bounded_stream_loop_contracts(design, groups=None) -> dict[str, BoundedStrea
                  for proc, members, loop in loops}
     consumers = [contract for contract in contracts.values() if contract.kind == "consumer"]
     producers = [contract for contract in contracts.values() if contract.kind == "producer"]
-    if len(consumers) != 1 or len(producers) > 1:
+    if len(consumers) + len(imported_consumers) != 1 or len(producers) > 1:
         raise ValueError("bounded stream loops require one consumer and at most one memory producer")
-    consumer_id = consumers[0].procedure_id
+    # A separately compiled leaf has no incoming call in its compilation unit.
+    # Its actual loop is still validated above; exporting it does not invent a
+    # parent or replace its blocking stream events with an atomic call summary.
+    if len(groups) == 1 and len(consumers) == 1 and not producers:
+        source = next(node for node in next(iter(groups.values()))[0].nodes if node.attributes.get("role") == "source")
+        if source.attributes.get("entry") is True:
+            return contracts
+    consumer_id = consumers[0].procedure_id if consumers else next(iter(imported_consumers))
     calls = [(parent, node) for parent, owned in groups.items() for region in owned
              for node in region.nodes if node.opcode == "call" and node.attributes.get("child") == consumer_id]
     if len(calls) != 1 or calls[0][1].attributes.get("async_fork") is not True:
@@ -93,6 +101,14 @@ def bounded_stream_loop_contracts(design, groups=None) -> dict[str, BoundedStrea
         if calls[0][1].operands[1:] != (queue + ".reader",):
             raise ValueError("bounded memory producer must delegate its own FIFO reader to the consumer")
     return contracts
+
+
+def imported_stream_consumers(groups) -> dict[str, dict]:
+    """Return validated leaf stream declarations, without exposing hidden nodes."""
+    from .callable_imports import imported_contract
+
+    return {proc: contract["stream"] for proc, members in groups.items()
+            if (contract := imported_contract(members[0])) is not None and "stream" in contract}
 
 
 def _bounded_stream_loop_contract(proc, members, loop, *, stage):
@@ -369,6 +385,11 @@ def resolve_stream_bindings(groups):
             if (proc, endpoint) not in bindings:
                 raise ValueError(f"stream endpoint '{proc}/{endpoint}' has no static physical binding")
         endpoints_used = [node.operands[0] for member in members for node in member.nodes if is_stream_operation(node)]
+        # An opaque leaf performs its advertised blocking transfers internally;
+        # each formal is a physical actor, not a forwarding-only endpoint.
+        imported = imported_stream_consumers({proc: members})
+        if proc in imported:
+            endpoints_used.extend(endpoint_types(sources[proc]))
         for endpoint in endpoints_used:
             key = proc, endpoint
             identity = bindings[key]

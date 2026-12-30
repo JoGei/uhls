@@ -112,7 +112,7 @@ def ensure_modular_effect_dependencies(
         effects = [node_has_effects(node) for node in regions[region_id].nodes]
         if region_id in imports:
             contract = imports[region_id]
-            effects.append(contract["effects"]["memory"] != "none" or contract["effects"]["state"] != "invocation")
+            effects.append("stream" in contract or contract["effects"]["memory"] != "none" or contract["effects"]["state"] != "invocation")
         visiting.remove(region_id)
         effectful[region_id] = any(effects)
         return effectful[region_id]

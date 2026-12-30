@@ -7,6 +7,10 @@
 #include <stdexcept>
 #include <string>
 
+#ifndef OBSERVE_CHILD_INTERNALS
+#define OBSERVE_CHILD_INTERNALS 1
+#endif
+
 static constexpr unsigned Bound = _BOUND_, PushCount = _PUSH_COUNT_;
 static constexpr bool Completes = _COMPLETE_;
 static constexpr unsigned ResetActive = _RESET_ACTIVE_;
@@ -66,7 +70,9 @@ struct Bench {
         for (uint64_t value : {uint64_t(resetting()), uint64_t(d.req_valid), uint64_t(d.req_ready),
                               uint64_t(d.resp_valid), uint64_t(d.resp_ready), uint64_t(d.result),
                               uint64_t(d.tap_count), uint64_t(d.tap_fifo_push), uint64_t(d.tap_fifo_pop),
+#if OBSERVE_CHILD_INTERNALS
                               uint64_t(d.tap_index), uint64_t(d.tap_total),
+#endif
                               uint64_t(d.tap_producer_index),
                               uint64_t(d.mem_memory_req_valid), uint64_t(d.mem_memory_req_ready),
                               uint64_t(d.mem_memory_resp_valid), uint64_t(d.mem_memory_resp_ready),
@@ -171,11 +177,13 @@ struct Bench {
             // advance it before that iteration's stream push has completed.
             check(!requests || d.tap_producer_index <= pushes,
                   "producer induction advanced before its iteration's push completed");
+#if OBSERVE_CHILD_INTERNALS
             if (was_blocked)
                 check(d.tap_index == blocked_index && d.tap_total == blocked_total,
                       "loop carries advanced while its blocking pop was unaccepted");
             was_blocked = *gates[3].dr && !*gates[3].dv;
             blocked_index = d.tap_index; blocked_total = d.tap_total;
+#endif
             full_stalls += old_count == 1 && *gates[2].sv && !*gates[2].sr;
             empty_stalls += old_count == 0 && *gates[3].dr && !*gates[3].dv;
             check(gates[0].transfers <= 1 && gates[1].transfers <= gates[0].transfers,
@@ -184,7 +192,9 @@ struct Bench {
                 check(Completes && pushes == Bound && pops == Bound && queue.empty(),
                       "child completed before every required token");
                 check(d.tap_response_data == expected, "child sum is wrong");
+#if OBSERVE_CHILD_INTERNALS
                 check(d.tap_index == Bound && d.tap_total == expected, "child final loop carries are wrong");
+#endif
             }
             if (top_held) check(d.resp_valid && d.result == held_result, "held top response changed");
             top_held = d.resp_valid && !d.resp_ready; held_result = d.result;
@@ -308,7 +318,9 @@ struct Bench {
             gates[2].closed = true; begin({47,53,59,61}, 202);
             wait([&]() { return *gates[3].dr && !*gates[3].dv; }, "blocked-iteration reset phase missing");
             check(gates[0].transfers == 1 && !pops, "blocked iteration was not observed");
+#if OBSERVE_CHILD_INTERNALS
             check(!d.tap_index, "blocked first iteration advanced its induction");
+#endif
             for (unsigned count = 0; count < 16; ++count) tick();
             reset(); begin({11,13,17,19}, 203); finish();
 
@@ -354,9 +366,13 @@ struct Bench {
                   "incomplete workload replayed memory effects or advanced producer induction");
             check(*gates[3].dr && !*gates[3].dv,
                   "negative workload did not reach the expected blocked iteration");
+#if OBSERVE_CHILD_INTERNALS
             check(d.tap_index == PushCount, "negative workload has the wrong consumer induction");
+#endif
             std::cout << "BLOCKED pushes=" << pushes << " pops=" << pops
+#if OBSERVE_CHILD_INTERNALS
                       << " index=" << d.tap_index
+#endif
                       << " loads=" << requests << " producer_index=" << d.tap_producer_index << '\n';
             reset();
         }

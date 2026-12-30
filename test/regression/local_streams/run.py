@@ -71,7 +71,7 @@ def main():
         synthesize(Path(__file__).with_name(name + ".uir"), destination,
                    algorithm=args.algorithm, encoding=args.encoding)
         print(f"{name}: saved synthesis artifacts in {destination}")
-    print("These fixtures exercise synthesis through saved RTL artifacts.")
+    print("These fixtures exercise RTL synthesis; use 'uhls verify' on the saved FSMs for SPIN checks and checked RTL output.")
 
 
 if __name__ == "__main__":

@@ -1675,6 +1675,111 @@ def drv_cmd(input_path: Path, lang: str, output: Path | None) -> None:
 
 
 @cli.command(
+    "verify",
+    help=(
+        "Check safety and conditional completion of a saved modular FSM with local FIFOs.\n\n"
+        "The supported profile is one reset-free invocation of generated procedures "
+        "with local FIFOs and call/fork/join, including bounded canonical producer/consumer loops. "
+        "Completion assumes fair external "
+        "stream, memory and response service. Both exact SPIN searches must pass.\n\n"
+        "Each invocation retains fresh evidence below --output. Optional --rtl publishes "
+        "generated RTL only after both checks pass; failed or incomplete checks preserve existing output. "
+        "This checks the finite communication model, not datapath arithmetic or RTL equivalence.\n\n"
+        "Examples:\n\n\b\n"
+        "  uhls verify input.fsm.uhir --resources library.json -o proof_build\n"
+        "  uhls verify input.fsm.uhir -o proof_build --rtl design.v\n"
+    ),
+)
+@click.argument("input_path", metavar="input", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--resources", "-res", "resources_path",
+              type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="Component library; otherwise use the input artifact's recorded libraries.")
+@click.option("-o", "--output", required=True, type=click.Path(file_okay=False, path_type=Path),
+              help="Parent directory for fresh verification runs and retained evidence.")
+@click.option("--rtl", "rtl_output", type=click.Path(dir_okay=False, path_type=Path),
+              help="Publish this RTL file only after safety and conditional completion are proved.")
+@click.option("--hdl", default="verilog", type=click.Choice(RTL_HDLS, case_sensitive=False), show_default=True,
+              help="Language for optional --rtl output.")
+@click.option("--reset", default="sync+active_hi", type=click.Choice(["sync+active_hi", "sync+active_lo"]), show_default=True,
+              help="Synchronous reset polarity for checked RTL; communication control uses the normalized asserted reset.")
+@click.option("--spin", default="spin", envvar="UHLS_SPIN", show_envvar=True, show_default=True,
+              help="External SPIN executable name or path.")
+@click.option("--cc", default="cc", envvar="UHLS_CC", show_envvar=True, show_default=True,
+              help="External GCC/Clang-compatible C compiler name or path.")
+@click.option("--timeout", default=30.0, type=click.FloatRange(min=0, min_open=True), show_default=True,
+              help="Timeout in seconds for each verifier tool subprocess.")
+@click.option("--max-depth", default=100000, type=click.IntRange(1, 2**31 - 1), show_default=True,
+              help="Maximum exact-search depth; reaching it yields unknown.")
+@click.option("--memory-mb", default=256, type=click.IntRange(1, 2**31 - 1), show_default=True,
+              help="Verifier memory limit in MiB; exhaustion yields unknown.")
+def verify_cmd(
+    input_path: Path, resources_path: Path | None, output: Path, rtl_output: Path | None,
+    hdl: str, reset: str, spin: str, cc: str, timeout: float, max_depth: int, memory_mb: int,
+) -> None:
+    """Verify the existing local FIFO hierarchy profile through the normal CLI."""
+    from uhls.backend.hls.verify.workflow import verify_hierarchy
+
+    try:
+        design = parse_uhir_file(input_path)
+        component_library, library_root = _resolve_component_library_for_design(
+            design, explicit_path=resources_path, artifact_path=input_path,
+        )
+        # A retained library is loaded from its evidence directory on replay.
+        # Preserve the selected external HDL resolution when that base changes.
+        for component in (component_library or {}).values():
+            linkage = component.get("hdl", {})
+            if linkage.get("source"):
+                path = Path(linkage["source"])
+                linkage["source"] = str((path if path.is_absolute() else library_root / path).resolve())
+            for key in ("sources", "include_dirs"):
+                if key in linkage:
+                    linkage[key] = [str((Path(path) if Path(path).is_absolute() else library_root / path).resolve())
+                                    for path in linkage[key]]
+        if rtl_output is not None:
+            protected = [input_path]
+            if resources_path is not None:
+                protected.append(resources_path)
+            else:
+                protected.extend(Path(entry) if Path(entry).is_absolute() else input_path.parent / entry
+                                 for entry in design.component_libraries)
+            # Generated RTL must not replace the implementation it references.
+            for component in (component_library or {}).values():
+                linkage = component.get("hdl", {})
+                sources = list(linkage.get("sources", ()))
+                if linkage.get("source"):
+                    sources.append(linkage["source"])
+                protected.extend(Path(path) if Path(path).is_absolute() else library_root / path
+                                 for path in sources)
+            for source in protected:
+                if (rtl_output.resolve() == source.resolve()
+                        or (rtl_output.exists() and source.exists() and rtl_output.samefile(source))):
+                    raise CLIError(f"'verify --rtl' output must not overwrite an input or library source: {source}")
+            if output.resolve() == rtl_output.resolve() or output.resolve().is_relative_to(rtl_output.resolve()):
+                raise CLIError("'verify --rtl' output must not replace the proof directory or its parents")
+        result = verify_hierarchy(
+            design, component_library=component_library, output_dir=output,
+            spin=spin, cc=cc, timeout=timeout, max_depth=max_depth, memory_mb=memory_mb,
+            rtl_output=rtl_output, hdl=hdl, reset=reset,
+        )
+    except OSError as exc:
+        raise CLIError(f"verification I/O error: {exc}") from exc
+
+    for name, check in result.report.get("checks", {}).items():
+        if check is not None:
+            click.echo(f"{name}: {check['status']} — {check['reason']}")
+    click.echo(f"verification: {result.status} — {result.reason}")
+    click.echo(f"evidence: {result.directory}")
+    if result.status != "proved":
+        failure = click.ClickException(f"verification {result.status}; see {result.directory / 'report.json'}")
+        failure.exit_code = {"counterexample": 2, "unknown": 3, "unsupported": 4, "error": 1}[result.status]
+        raise failure
+    click.echo("scope: one reset-free invocation; completion assumes fair external service; "
+               "datapath arithmetic and RTL equivalence are outside this proof")
+    if rtl_output is not None:
+        click.echo(f"RTL: {rtl_output}")
+
+
+@cli.command(
     "rtl",
     help=(
         "Lower µglIR to one concrete RTL language.\n"

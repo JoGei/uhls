@@ -1,0 +1,196 @@
+= Bounded two-input stream join regression
+
+This regression checks a bounded two-input/one-output leaf through the µIR
+reference, source/imported RTL, and generated SPIN models.
+
+`joiner.uir` defines a leaf with two `istream<u32>` inputs and one `ostream<u32>`
+output. One retained canonical loop pairs input words by position and produces
+one output per iteration. Its only loop carry is the zero-based induction; it
+does not accumulate a result across iterations.
+
+[source,text]
+----
+pop A
+pop B
+compute A_i + B_i modulo 2**32
+push C, result
+----
+
+The loop has a literal bound, and the function returns that count after its
+last iteration. Its invocation capacity remains one. A subtraction variant
+keeps the same access pattern while making accidental interchange of A and B
+observable. The arithmetic result travels on C; it is separate from the
+function's completion result.
+
+`cases.py` generates a complete µIR module around that child. The parent owns
+three initially empty local FIFOs, forks `joiner(A, B, C)`, and explicitly
+enumerates its memory and stream operations in one straight-line block. It
+loads `left[i]` and `right[i]`, pushes them to A and B, pops C and stores it in
+`destination[i]`, then joins the child. These are three distinct four-word memory
+objects. The parent retains A/B writers and the C reader while the child borrows
+the complementary endpoints until task join.
+
+== Run the reference checks
+
+[source,bash]
+----
+PYTHONPATH=src .venv/bin/python -m unittest -v test.regression.test_stream_join
+----
+
+These tests need no HDL simulator or SPIN. They parse, verify and round-trip the
+generated µIR, then run its cooperative interpreter. They check ordered payloads
+on both sides of each FIFO, per-channel conservation and occupancy bounds,
+the child's joint `pop A; pop B; push C` order, addresses and exactly-once memory
+effects, scalar completion, and repeated execution. Inputs must remain unchanged;
+output words not yet written retain distinct sentinel values. Payload vectors
+include asymmetric values, reordered words, addition overflow and subtraction
+underflow.
+
+Interpreter steps are committed IR operations, not hardware clock cycles. A
+negative case must report `stream/task deadlock` with the expected blocked
+operations and accepted prefix. Exhausting an execution limit does not pass.
+Reference execution does not establish progress for every hardware interleaving.
+
+== Cases
+
+Here `A_i`, `B_i` mean offering one input token, and `C_i` means draining and
+storing one output. All depths are one except where indicated.
+
+[cols="2,4,3",options="header"]
+|===
+|Case |Parent schedule |Expected result
+|`zero`, `one`, `four`
+|`A_i, B_i, C_i` for each of zero, one or four indices.
+|Exactly one fork/join; return the bound, with that many paired output words.
+|`reversed`
+|`B_i, A_i, C_i`, four iterations.
+|Completes: B may wait in its FIFO while the child waits for A.
+|`subtract`
+|Normal four-token schedule; child computes `A_i - B_i`.
+|Completes with modular subtraction values and unchanged communication order.
+|`underfed_b`
+|Three complete pairs, then `A_3, C_3`; never offer B3.
+|Child waits for B3; parent waits for C3. Only three output words are stored.
+|`input_order`
+|`B_0, B_1, A_0, A_1, C_0, C_1`, then normal pairs 2 and 3.
+|Parent blocks on B1 before supplying A0; child waits for A0.
+|`input_depth_repair`
+|Same actions as `input_order`; only B's depth increases to two.
+|Completes. The depth change accommodates this specified two-token burst.
+|`output_full`
+|Offer all four A/B pairs before draining any C.
+|Child blocks offering C1; parent eventually blocks offering A3.
+|`output_depth_repair`
+|Same actions as `output_full`; only C's depth increases to four.
+|Completes. This is a sufficient capacity for the batch, not a minimum-depth claim.
+|===
+
+The normal `four` case is also the access-order repair for both balanced-count
+deadlocks at depth one. Both failing programs intend four writes and reads per
+stream; their access order prevents reaching those totals. `underfed_b` instead
+intends four A offers, only three B offers, and four output drains.
+
+== Blocked-prefix oracle
+
+Counts describe accepted operations at the blocked state. Tuples for stream
+operations are ordered `(A, B, C)`; load counts are `(left, right)`.
+
+[cols="2,1,1,1,1,1",options="header"]
+|===
+|Case |Pushes |Pops |Occupancy |Loads |Stores
+|`underfed_b` |`(4,3,3)` |`(4,3,3)` |`(0,0,0)` |`(4,3)` |3
+|`input_order` |`(0,1,0)` |`(0,0,0)` |`(0,1,0)` |`(0,2)` |0
+|`output_full` |`(3,3,1)` |`(2,2,0)` |`(1,1,1)` |`(4,3)` |0
+|===
+
+For `input_order`, the parent has already loaded B1 before its push blocks.
+For `output_full`, it has loaded A3, while A2/B2 remain queued and the child
+holds the second result waiting to push C1. For `underfed_b`, the child already
+owns A3 while waiting for B3. These distinctions prevent a checker from treating
+a stalled offer as an accepted token or losing a consumed operand.
+
+== Hardware, packages and proofs
+
+Run the retained-artifact workflow for one case:
+
+[source,bash]
+----
+PYTHONPATH=src .venv/bin/python -m test.regression.stream_join.run \
+  --case four --algorithm alap --encoding one_hot \
+  --package-polarity active_lo --rtl --spin "$UHLS_SPIN" --eager \
+  --output stream_join_build/four
+----
+
+Set `UHLS_SPIN` to the SPIN executable, or pass `--spin spin` when it is on
+`PATH`. RTL checks require Verilator and a C++ compiler; SPIN verification
+requires a C compiler. Run the discoverable suites with:
+
+[source,bash]
+----
+PYTHONPATH=src .venv/bin/python -m unittest -v \
+  test.regression.test_stream_join_rtl \
+  test.regression.test_stream_join_spin \
+  test.cli.test_stream_join
+----
+
+Tool-dependent suites skip when their executables are unavailable; a skip is
+not a verification pass. Generated artifacts remain under `stream_join_build/`.
+
+The runner uses typed allocation through the ordinary component library and
+round-trips saved stages. It independently builds the child, exports a
+`bounded_transform_v1` package, relocates its assets, removes the original
+export, and builds the parent with no child source. The imported parent retains
+an opaque declaration and instantiates the shipped HDL directly. Source/import
+comparisons check that packaged bytes remain unchanged and use opposite reset
+polarities at the parent and packaged child.
+
+The RTL suite covers the four-token case across ASAP/ALAP, binary/one-hot, and
+both package reset polarities, plus both representative configurations for
+every other case. Independent handshake gates hold accepted offers stable
+through stalls. Memory agents vary request acceptance and same-edge/delayed
+responses, and commit stores at acknowledgement. Scoreboards check payloads,
+memory effects, accepted prefixes, FIFO occupancy, and repeated execution.
+Reset checks exercise partial pairs, queued tokens, blocked results, pending
+memory transactions, and held responses. Reset aborts internal work; accepted
+stores remain visible, while the memory environment cancels old responses.
+
+SPIN checks both source/import compositions in both representative scheduling
+and encoding configurations. Safety must hold for every case; conditional
+completion must hold for successful/repaired cases. Each negative must produce
+a completion counterexample with the expected per-endpoint and memory prefix.
+
+Each search has a 1 GiB memory limit and a depth limit of 100000. Tool commands
+have a 90-second timeout, increased to 180 seconds for `output_depth_repair`
+because its depth-four FIFO creates a larger state space. The discoverable suite
+runs two independent pairs concurrently. Reaching a resource limit is an
+inconclusive result and fails the regression.
+
+Deterministic eager runs additionally compare model and RTL external edges
+for `four`, `underfed_b`, `input_order`, and `output_full`. They are correspondence
+checks, not a proof of arbitrary payload arithmetic or general RTL equivalence.
+
+The CLI tests exercise bodyless typed synthesis, relocation, and checked RTL
+publication. A missing verifier or a balanced-count ordering counterexample
+must leave previously published RTL intact.
+
+== Acceptance contract
+
+The acceptance contract is defined by J1-J6 in the
+xref:../../../doc/uhls_stream_io_spec.adoc#bounded-stream-join-regression[stream I/O specification].
+It requires ordinary typed CLI allocation and retained loop control, independent
+per-endpoint stalls, mixed reset polarity, separately compiled and relocated
+child packages, and proofs of the actual composed communication graph.
+
+The required SPIN outcome is safety for all cases, conditional completion for
+the successful/repaired cases, and completion counterexamples for all three
+negative cases. Fairness may cover external memory service and top-level result
+acceptance. Internal A/B production, C draining and child completion must remain
+obligations of the modeled program. Assuming them would hide the deadlocks above.
+
+Hardware regressions additionally check stable stalled payloads, captured
+A while B stalls, retained results while C stalls, no duplicate consumption,
+and committed iteration advancement only after C transfers. Reset and repeated
+invocations require separate RTL checks; accepted memory stores are not rolled
+back by reset. The interpreter, RTL, and SPIN suites establish these distinct
+properties; none substitutes for the others. Runtime bounds, branches, nested
+stream loops/tasks, and pipelined invocations remain outside this profile.

@@ -1,117 +1,126 @@
-= µhLS modular synthesis revision specification
+= µhLS modular synthesis specification
 :toc:
 :toclevels: 3
 :sectnums:
 
-Status: *Scalar calls, branches, and retained loops implemented; broader revision target remains.*
+Version: *v0.1.0*.
 
-Target branch: `feat/modular_synth`.
-Repository baseline inspected: `4203a92`.
-Research reviewed: 2026-12-22.
-Revision: incorporates timing-abstract module composition, bottom-up timing
-contracts, future pipelining, and random/addressed I/O without FIFO semantics.
-The source-visible stream extension is specified separately in
-xref:uhls_stream_io_spec.adoc[Stream I/O and concurrent regions]. A finite
-straight-line subset now implements typed operations, explicit Python FIFO
-composition, and controller-derived SPIN checks; the broader profile remains
-incomplete.
+This specification defines hierarchical synthesis, callable interfaces, retained
+control, addressed memory, and generated-unit composition. *MUST* and *SHOULD*
+are contract requirements. Sections explicitly marked as future work retain
+requirements for unsupported profiles; they are not v0.1.0 capabilities.
 
-== Purpose and decision status
+For commands and a complete saved-stage workflow, see the
+xref:uhls_modular_quickstart.adoc[modular synthesis quickstart].
 
-Preserve function and loop structure through synthesis, reuse a function's
-hardware across calls, and make control correct under delayed acceptance and
-completion. Revise the existing pipeline around explicit contracts rather
-than introduce a second synthesis backend.
+== Scope and limitations
 
-This document combines a repository assessment, research findings, proposed
-requirements, and acceptance criteria. *MUST* and *SHOULD* describe the target;
-they do not imply that every requirement is already implemented. The intended product
-is reusable, independently composable hardware units whose functional
-interactions depend on accepted handshake transfers, not shared cycle schedules.
+The v0.1.0 modular flow preserves function definitions and structured control
+through the existing `seq`, `alloc`, `sched`, `bind`, `fsm`, `glue`, and `rtl`
+stages. It supports:
 
-The requested direction is established: hierarchical/modular synthesis,
-function-block reuse, a standard handshake that accounts for I/O scheduling,
-and more reliable control synthesis. The owner has additionally confirmed
-future pipelined invocation, visible hierarchy with optimization, memory and
-random/addressed handshaked ports, and timing-abstract composition.
-Capacity-one execution followed by pipelined invocation on the same interface
-is the agreed implementation staging.
-Hierarchical synthesis is the default: removing function or loop boundaries
-requires an explicit inlining or unrolling transform before synthesis. Bus
-wrappers are optional outer adapters; generated units call each other directly
-through the common invocation interface.
-FIFO/ordered-stream accesses are the next separately specified extension. The
-table separates these decisions from implementation recommendations that still
-need review:
+* Acyclic direct calls with scalar and whole-array arguments, one shared instance
+  per reachable function specialization, and capacity-one request/response
+  invocation. Independent calls to different instances may overlap.
+* Nested and sequential branches, scalar merges, and canonical retained loops,
+  including runtime bounds and nested control. One iteration is active at a
+  time. Function returns occur once after their structured regions.
+* Handshaked addressed loads/stores, one outstanding transaction per physical
+  memory port, same-edge memory completion, and conservative effect ordering
+  through shared or aliased array arguments.
+* Local ASAP/ALAP schedules, dedicated operation resources and result storage,
+  generated module hierarchies, and optional registered call buffers for
+  stream-free hierarchies.
+* Generated Verilog callable packages, bodyless µIR imports, transitive service
+  linking, and synchronous active-high or active-low reset with declared
+  polarity adaptation. The C frontend requires function definitions; external
+  C prototypes are not supported.
+* Restricted stream profiles specified in
+  xref:uhls_stream_io_spec.adoc[Stream I/O]: straight-line stages, local µIR
+  FIFOs and explicit `fork` / `join`, a bounded accumulator with an optional
+  memory-producer loop, and a bounded two-reader/one-writer transform.
+  Generated leaf consumers and transforms support separate compilation.
+
+Unsupported synthesis inputs include recursion, indirect calls, noncanonical
+control, kernel-local arrays, arbitrary pointer arithmetic, and multi-clock
+composition. Loop-body exits, early/multiple returns, additional latches, and
+irreducible control are rejected; they are not planned control extensions.
+Pipelined invocations and overlapping loop iterations are not implemented.
+General streaming graphs, runtime stream counts, nested stream tasks, and
+stream packages outside the recognized leaf profiles are also unsupported.
+Source inlining and loop unrolling require explicit transformations; an
+unsupported input never enables flattening as a fallback.
+
+Formal verification is limited to the supported finite stream communication
+models. The local hierarchy proof covers one reset-initialized, reset-free top
+activation. Safety allows arbitrary external stalls; completion depends on
+explicit fair external memory/stream service and result acceptance. Internal
+FIFO progress and child completion remain obligations of the composed model.
+The proof does not establish payload arithmetic, memory contents, arbitrary
+RTL equivalence, reset/restart correctness, or termination of every modular
+program. Interpreter and RTL regressions check those distinct behaviors within
+their tested cases. Unknown, unsupported, or incomplete searches are not proofs.
+
+Capacity-one modular synthesis is the v0.1.0 contract. Local arrays and
+pipelined invocation are not release prerequisites. Pipelined in-order
+invocation remains a required future profile with the additional P1-P5 gates
+below; broader stream requirements remain separate from the implemented
+profiles. No area, clock-frequency, latency, or throughput target is claimed
+without a measured workload and target library.
+
+== Architectural contracts
+
+Accepted request, response, and effect transfers synchronize modules. Internal
+cycle schedules are private. The source/control hierarchy and physical instance
+tree are distinct: shared function instances are peers under a composition
+scope, while loop and branch regions remain owned by their function. Bus
+wrappers are optional outer adapters.
 
 [cols="1,3,3",options="header"]
 |===
-|Decision |Direction and proposed implementation |Status / consequence
+|ID |Contract |Scope
 |D1: concurrency
-|The ABI must permit pipelined invocation. Start with capacity one per instance;
-the initial increment used blocking calls. Subsequently implement an
-ordered, multiple-invocation profile on the same channels and identities.
-|Confirmed: establish capacity-one execution first, then implement pipelined
-invocation using the same interface. Capacity one does not require independent
-calls to different instances to execute sequentially.
+|Capacity one per instance; independent instances can execute concurrently.
+|Pipelined in-order invocation is future work on the same transport interface.
 |D2: loop hierarchy
-|Keep hierarchy inspectable; allow local and hierarchy-changing optimizations
-with source-to-implementation mappings. Separate RTL modules for every loop
-are not required by the proposed realization.
-|Visible hierarchy with optimization is confirmed. Retained regions need
-explicit ownership and live-in/live-out interfaces.
-|D3: I/O scope
-|Memory plus exposed random/addressed ports synchronized by handshakes.
-Preserve dependencies and response matching. FIFO/ordered-stream semantics
-are specified in a separate draft and remain unimplemented.
-|Confirmed: "unordered" refers to access selection, not out-of-order responses
-or permission to reorder dependent effects.
+|Retained regions expose ownership, live-ins/live-outs, and their implementing
+controller. Explicit optimizations preserve source-to-implementation mappings.
+|A separate RTL module for every loop is not required.
+|D3: I/O
+|Addressed memory uses completion-qualified effects and conservative alias
+ordering. Streams use separate typed token channels and finite FIFO storage.
+|Stream support is restricted to the profiles in the stream-I/O specification.
+"Unordered" memory access selection does not mean out-of-order responses.
 |D4: physical placement
-|Shared functions may be peer RTL modules under a common composition scope;
-retain source/control nesting separately.
-|Strictly nested RTL needs proxies/routing to avoid duplicating a callee used
-by different parents.
+|One shared function instance is owned by the composition scope.
+|Different logical parents do not cause hidden callee duplication.
 |D5: compatibility
-|Keep the existing source subset and wrapper-visible software ABI where
-possible; permit documented internal IR revisions.
-|A requirement to read every historical intermediate artifact needs an
-explicit migration policy and additional compatibility work.
-|D6: priorities
-|Correctness and observable reuse first, bounded controller growth second;
-measure latency/area rather than promise throughput parity with flattening.
-|A mandatory II, clock, area, or latency target must be supplied with a target
-library and representative workload.
-|D7: meaning of I/O scheduling
-|Specify ordering, admission, completion, and backpressure. Components
-synchronize through transfers; their internal cycles are private.
-|Confirmed direction. The common clock and physical timing constraints remain;
-exact inter-module transfer cycles are not a functional programming contract.
-|D8: timing analysis and scheduling
-|Infer timing contracts bottom-up, then validate their assumptions against the
-actual resource, routing, and buffering composition. Use proven timing where
-available and event-driven waits elsewhere, including within one function.
-|Confirmed direction. Proven bounds are guarantees; estimates are optimization
-hints. Static specialization requires an explicit stronger timing contract;
-the common handshake interface remains unchanged.
+|Saved artifacts without modular signatures retain their documented legacy
+interpretation. New profiles require explicit validation and serialization.
+|Legacy artifact support is not a source-level flattening mode or a promise to
+accept every historical internal format.
+|D6: performance
+|Correctness, visible reuse, and bounded controller topology are required.
+|Performance comparisons identify the workload, library, constraints and tools.
+|D7: I/O scheduling
+|Ordering, admission, completion and backpressure follow accepted transfers.
+|Clock and physical timing constraints remain explicit; exact boundary cycles
+are not a functional programming contract.
+|D8: timing analysis
+|Infer timing bottom-up and validate assumptions against resources, routing and
+buffering. Guarantees and bounds differ from estimates and unknown timing.
+|Local static schedules coexist with dynamic waits. Cross-boundary static
+specialization requires a stronger validated contract and is future work.
 |D9: canonical control
-|Require canonical structured control: one loop entry, one latch, one
-header-controlled exit, and one final return per hardware function.
-|Confirmed: reject loop-body exits, early/multiple returns, and other
-noncanonical shapes. Supporting these shapes is not a planned extension.
-|D10: first memory transaction profile
-|Separate request/response channels carrying address, operation, write data,
-and byte enables as applicable; one outstanding transaction per physical port.
-|Confirmed: permit acceptance and completion of the same transaction on one
-clock edge. Preserve dependencies through shared and aliased memory routing;
-validate immediate completion as well as stalls, nested loops, and reset.
+|One loop entry, one latch, one header-controlled exit, and one final function
+return are required.
+|Reject body exits, early/multiple returns and other noncanonical shapes.
+|D10: memory transactions
+|Separate request/response channels carry address, operation, data and byte
+enables; each physical port has capacity one.
+|Same-edge request/response is permitted. Dependencies remain ordered through
+shared routing, aliases, nested loops and reset.
 |===
-
-The remaining review choices include D4-D6, local-array coverage,
-the required extent of effectful pipelining, and the concrete interface
-serialization.
-Pipelining is a required later implementation milestone, with acceptance goals
-defined here. The stream-I/O draft proposes a bounded first profile; general
-streaming/dataflow remains a separate future extension.
 
 == Current implementation scope
 
@@ -128,9 +137,9 @@ a composition module. Calls use separate request and response handshakes;
 arguments are captured on acceptance and result storage survives stalls.
 Shared-callee routing retains ownership through response retirement. Local
 arithmetic uses the existing ASAP/ALAP schedulers, with dedicated operation
-resources and result registers in this conservative increment.
+resources and result registers.
 
-Independent scalar calls now execute concurrently, with separate accepted and
+Independent scalar calls execute concurrently, with separate accepted and
 completed state. Static arithmetic segments retain ASAP/ALAP schedules and run
 independently when their dependencies are ready. Shared instances arbitrate
 requests; each response is captured even while another request remains pending.
@@ -163,11 +172,12 @@ registered routing and bounded round-robin contention under fixed primitive
 timing and eager internal response capture. They are revalidated against the
 bound resources, controller, and selected library before structural emission.
 Unconditional response retirement remains unbounded under backpressure.
-Loop- or memory-containing procedures and their transitive callers currently report
-unknown response latency and invocation interval. No trip-count proof is yet
-implemented, including for constant-bound source loops; numeric annotations alone
-do not establish a timing guarantee. Fixed local arithmetic schedules remain
-available inside the header and body.
+Loop- or memory-containing procedures and their transitive callers report
+unknown response latency and invocation interval. Bounded stream validation
+derives literal iteration counts for communication proofs; these counts do not
+establish callable latency or invocation-interval guarantees. Numeric annotations
+alone do not establish a timing guarantee. Fixed local arithmetic schedules
+remain available inside the header and body.
 The implementation exploits static timing within local segments and retains
 transfer-qualified call completion; removing boundary handshake checks through
 static specialization remains an optional later optimization.
@@ -240,100 +250,18 @@ source bodies, compare linked and whole-source results, and apply the existing
 memory delay/reset/alias tests to imported loop-and-memory units. CLI coverage
 checks library provenance across different output directories for every stage.
 
-This increment does not complete the first milestone below. Local arrays and
-pipelined invocation remain unimplemented in the modular path. Callable v1
+Local arrays and pipelined invocation are outside the v0.1.0 modular profile.
+Callable v1
 supports generated Verilog units with unknown external timing; arbitrary foreign
 HDL contracts and dependencies requiring include search paths are outside the
 implemented export profile. The current
 frontend still requires scalar returns; a void completion can be represented
 in a hand-authored modular artifact. No area or throughput target is claimed.
 
-== Repository assessment at the inspected baseline
+== Architectural rationale
 
-The project already has much of the required vocabulary. The problem is that
-the contracts do not survive consistently across passes.
-
-[cols="2,4,4",options="header"]
-|===
-|Area |Observed baseline |Revision needed
-|Source and µIR
-|`uhls_uc_spec.adoc` describes call-free kernels; `uhls_uir_spec.adoc`, section
-"HLS vs SW Subset Policy", disallows non-inlined HLS calls. Extended µIR already
-represents direct calls and treats them as side-effecting barriers.
-|Admit supported direct calls into the HLS subset; keep the existing call
-semantics and exclusions.
-|Sequencing
-|`backend/hls/seq.py` traverses reachable functions and creates callee SGUs;
-`test_seq.py::test_lower_calls_create_call_helper_vertices_and_callee_units`
-already checks calls and callee parameter metadata.
-|Separate reusable function definitions from call-site activation and physical
-instance ownership.
-|Loops
-|`backend/hls/seq_loops.py::detect_top_level_loops` selects outer loops;
-`lower_loop_body_unit` appends body-block instructions without their terminators.
-|Preserve nested branches/loops recursively or reject unsupported CFG shapes
-before their control information is discarded.
-|Scheduling
-|`backend/hls/sched/lower.py::lower_alloc_to_sched` uniquifies shared hierarchy
-regions and shifts regions into global time. `_build_hierarchy` requires a tree.
-`test_sched.py::test_lower_alloc_to_sched_instantiates_shared_call_regions`
-explicitly expects different child IDs for repeated calls.
-|Keep definition-local schedules and distinct call-site events; cloning must
-be an explicit replication decision, not a prerequisite for scheduling.
-|Binding
-|Existing static and compatibility binders provide useful resource analysis.
-Dynamic loop/call-local register binding is deliberately conservative; the
-µhIR specification acknowledges this limitation.
-|Make activation ownership and lifetimes across waits explicit before allowing
-register reuse.
-|FSM
-|Static lowering projects a global timeline and expands static loop actions.
-Dynamic lowering has recursive controllers, but parent activation, readiness,
-and completion are not uniformly expressed as accepted transfers.
-|Use the same structured control semantics for static and dynamic regions,
-with local schedules and explicit request/response events.
-|Structural lowering
-|`backend/hls/uglir/model.py::UGLIRDesign` describes one structural design;
-`uglir/lower.py::lower_fsm_to_uglir` collects controller/datapath state into it.
-|Represent generated module definitions and instances explicitly before HDL
-emission, reusing existing resources, attachments, and foreign components.
-|Memory and integration
-|The µglIR spec describes raw `addr/wdata/we/rdata` memory bundles; OBI and
-Wishbone wrappers already exist. Raw memory timing and wrapper bus handshakes
-are different contracts.
-|Declare memory acceptance/completion semantics and adapt them explicitly;
-keep external bus policy in adapters.
-|Component libraries
-|`.uhlslib` already records types, ports, HDL sources/parameters and primitive
-timing. `lib/importer.py` imports Verilog interface stubs with timing/binding
-placeholders; `alloc.py` currently classifies calls as control operations.
-|Extend the existing library contract for generated callable units with typed
-function identity, channel semantics and capacity. Port shape or
-`kind=pipelined` alone is not an invocation contract.
-|===
-
-Paths beginning `backend/` above are relative to `src/uhls/`; test names refer
-to `test/backend/`. These describe `4203a92`, before the implementation above.
-
-Two concrete control seams deserve regression cases:
-
-* `_build_dynamic_top_level_links` in `fsm/lower.py` maps child `done_ready`
-  from parent `resp_ready`. A child's consumer is its immediate parent; external
-  output readiness must not substitute for local result-storage capacity.
-* The dynamic top controller emits an activation phase followed by an
-  unconditional transition to WAIT, and guards completion with symbolic done
-  conditions. The target contract must retain requests until accepted and
-  advance on accepted responses, not on pulses or valid alone.
-
-The existing untracked `fsm_prop.adoc` and `gopt_pred.adoc` were read as design
-context and are not changed. Their ordered-completion and pure-predication
-ideas remain useful; implicit overlap and global timeline assumptions require
-the qualification below.
-
-== Research and architectural choice
-
-These are source-supported observations. The resulting µhLS choices are
-proposals, not requirements imposed by those projects.
+The following sources motivate the architecture. Their protocols and analysis
+assumptions do not replace the µhLS contracts defined here.
 
 [cols="2,4,4",options="header"]
 |===
@@ -372,7 +300,7 @@ scheduling between fixed-latency operations. <<ref-intel>>
 Avoid adding handshake storage to every arithmetic node.
 |===
 
-Recommended architecture: *structured, hierarchical FSMDs with locally
+The architecture uses *structured, hierarchical FSMDs with locally
 scheduled datapaths and a common transaction contract at call and I/O
 boundaries*. Each generated unit exposes a timing-abstract interface and may
 use existing scheduled RTL internally. Arithmetic operators within a unit
@@ -401,7 +329,7 @@ the signal rules. Such a replacement requires an adapter that establishes the
 needed contract or a revised composition; identical ready/valid pin names
 alone are insufficient.
 
-An explicitly recorded timing specialization may schedule or simplify control
+The future static-specialization profile may schedule or simplify control
 using guarantees proved for the composed design. It MUST preserve the same
 transfer, storage, and effect rules; a predicted completion cannot replace a
 transfer unless that transfer is itself guaranteed at the predicted edge.
@@ -410,16 +338,16 @@ compatible timing guarantees or rescheduling/revalidation of the caller;
 unrestricted latency-independent replacement is no longer promised.
 
 For interactions with timing-sensitive external devices, equivalence is
-relative to the declared environment contract. The initial model assumes
+relative to the declared environment contract. The transaction model assumes
 memory/port behavior defined by transactions and excludes requirements to
 sample an external signal at an exact wall-clock cycle. Where independent
 effects may commute, compare their required partial order rather than inventing
 a global total order. Arbitration must not turn a source-required ordering
 into a race whose result changes when a component's latency changes.
 
-== Scope and constraints
+== Core synthesis requirements
 
-=== Required first milestone
+=== Supported hardware profile
 
 * One clock domain and a declared reset convention; generated core default is
   synchronous, active-high `rst`, matching the generic components.
@@ -456,32 +384,32 @@ outside the supported synthesis contract, not deferred implementation features.
 This requirement applies to hardware functions; software testbench control does
 not broaden the synthesis subset.
 
-=== Outside this milestone
+=== Unsupported inputs and future profiles
 
-The first implementation profile does not overlap function invocations or
-loop iterations. Pipelined function invocation is a required later profile,
+The capacity-one profile does not overlap invocations of the same instance or
+iterations of the same loop. Pipelined function invocation is a required future profile,
 specified below; its per-invocation storage must not require a replacement ABI.
 Loop-iteration pipelining is a separate scheduling question, not implied by
 function pipelining.
 
 Recursion, indirect calls, speculative calls or memory operations,
-out-of-order completion, multi-clock designs, FIFO/stream language extensions,
-automatic replication search, global primitive-FU sharing across function
-modules, and a new scheduling algorithm are outside the current milestones.
+out-of-order completion, multi-clock designs, automatic replication search,
+and global primitive-FU sharing across function modules are unsupported.
+Stream language and hardware support follow their separately specified bounded
+profiles; general streaming/dataflow is outside v0.1.0.
 
 This does not require new source-language `while`, `break`, `continue`, `goto`,
 or exceptions. Source or imported IR outside the canonical control contract
 receives an unsupported-shape diagnostic; synthesis must not silently reinterpret
 an early return as loop completion.
 
-Kernel-local array storage is provisionally outside this first milestone,
+Kernel-local array storage is outside the v0.1.0 synthesis profile,
 although µC/µIR can represent it and software testbenches use it. A reachable
 hardware function declaring such storage must receive a precise diagnostic;
 testbench arrays passed as top-level memory arguments remain supported. Adding
 kernel-local arrays requires instance-owned storage, source-defined per-call
 initialization, and lifetime/routing rules when a child receives that storage.
-This boundary should be confirmed during review. Global variables and static
-locals remain excluded by the current base language; reusing a function must
+Global variables and static locals remain excluded by the base language; reusing a function must
 not accidentally introduce persistent invocation-local state.
 
 Physical synthesis may later flatten modules. Hierarchy acceptance applies to
@@ -504,10 +432,9 @@ Two call sites MUST NOT require two copies of the callee body. Function
 references form a DAG; lexical region containment and physical ownership form
 trees. A single `parent` field cannot serve all three relationships.
 
-Existing `region`, `call`, `child`, `map`, `bind`, and controller `link` concepts
-SHOULD be revised for these meanings. New serialization fields should be
-introduced only where those concepts cannot express a distinction. The initial
-serialization is recorded in the µhIR and µglIR specifications. The implemented
+The `region`, `call`, `child`, `map`, `bind`, and controller `link` fields express
+these relationships. Their serialization is recorded in the µhIR and µglIR
+specifications. The
 callable-v1 package and CLI workflow are recorded below.
 
 Default allocation is one instance per reachable function specialization per
@@ -579,9 +506,9 @@ until retirement. In the capacity-one profile this reserves the entire instance.
 Grant selection cannot change a stalled request. Arbitration must not bypass
 source effect order.
 
-With one top invocation and blocking calls, compiler-generated caller
-activations are normally mutually exclusive. That fact may simplify routing
-if verified; it must not be inferred solely from module names. A reusable
+Caller mutual exclusion may simplify routing only when verified. Independent
+callers can contend even within one top invocation; module names alone do not
+establish exclusivity. A reusable
 router accepting simultaneous legal requests must use a starvation-free policy
 under finite service time and eventual response consumption.
 
@@ -601,7 +528,7 @@ has declared direction, payload type, clock/reset, and persistence rules.
 Function invocation uses *two independent channels*, one for the argument
 request and one for the result/completion response. Memory or another exposed
 port adds its own operation semantics; sharing the transport does not make
-those semantics identical. The initial call ABI bundles arguments atomically.
+those semantics identical. The callable-v1 ABI bundles arguments atomically.
 Independent operand channels would additionally require explicit pairing and
 join rules and are not implicit in this ABI.
 
@@ -657,14 +584,14 @@ Both transfer events refer to values presented before that edge. Rules:
   and `C`. Completed but unconsumed results still occupy capacity. The callee
   accepts only when execution state, owner context, and eventual response
   storage are available for the complete invocation.
-. Response association is in request-acceptance order for the initial and
-  required pipelined profiles. Capacity and throughput differ between profiles;
+. Response association is in request-acceptance order for the capacity-one and
+  future pipelined profiles. Capacity and throughput differ between profiles;
   payload types and the meaning of transfers do not.
 . Child `resp_ready` reflects its parent's local capacity to capture the
   result. A top-level consumer may stall without preventing the parent from
   capturing an already completed child result into reserved storage.
 . Generated interconnect MUST have no combinational ready/valid cycles.
-  Registered boundary state is the baseline; bypasses require a composition
+  Registered boundary state is the default; bypasses require a composition
   and timing check and must preserve all transfer rules. A producer's valid
   must not depend combinationally on its corresponding ready, and must not
   wait for ready before offering an available item.
@@ -675,17 +602,16 @@ The invocation semantics are specified separately above. <<ref-axi>>
 
 === Implementation profiles
 
-* *Capacity one: first implementation.* One active top invocation and at most
-  one accepted, unretired invocation per instance. The initial controller used
-  blocking calls; dependency-driven call scheduling now permits independent
-  instances to overlap. Shared instances still arbitrate admission.
-  `req_ready` is low while occupied, including response hold. Initially use
+* *Capacity one: v0.1.0.* One active top invocation and at most
+  one accepted, unretired invocation per instance. Dependency-driven scheduling
+  permits independent instances to overlap; shared instances arbitrate admission.
+  `req_ready` is low while occupied, including response hold. The profile uses
   registered boundaries, no same-edge request/response for one invocation,
   and no acceptance on the edge retiring the previous response. These are
   function-invocation implementation choices, not restrictions of the common
-  channel contract. The first memory transaction profile explicitly permits
+  channel contract. The memory transaction profile explicitly permits
   same-edge request acceptance and response completion as specified below.
-* *Pipelined, in-order: required later milestone.* `C > 1`; an instance can
+* *Pipelined, in-order: required future profile, unimplemented.* `C > 1`; an instance can
   accept before earlier invocations retire. Store arguments, live state,
   memory-routing context, and owner association separately for every invocation.
   The profile supports simultaneous retirement of an old response and acceptance
@@ -693,7 +619,7 @@ The invocation semantics are specified separately above. <<ref-axi>>
   `req_fire - resp_fire`. The no-stall initiation interval is a performance
   capability with stated assumptions, never an alternative to `req_ready`.
 
-The optional production call buffers are selected during composition with
+Optional call buffers for stream-free hierarchies are selected during composition with
 `glue --buffer-calls`, or `lower_fsm_to_uglir(..., buffer_calls=True)`. The default
 remains direct routing. Selection requires a modular FSM artifact; it does not
 rewrite an already composed µglIR artifact. One generated buffer instance sits
@@ -737,12 +663,14 @@ In-order responses provide implicit request matching; shared instances retain
 the corresponding caller contexts in accepted order. Explicit public IDs are
 needed only for a separately specified matching/order profile, not every call.
 
+=== Future pipelined invocation requirements
+
 In-order retirement avoids external invocation tags, but may introduce
 head-of-line blocking. Internal variable-latency execution must either retain
 order or buffer completed work until it can retire in order. Never pair an
 arbitrary finishing operation with the oldest caller solely because the
 interface has no tags. Out-of-order public completion requires a separately
-specified ID/matching protocol and is outside this revision's profiles.
+specified ID/matching protocol and is outside the specified profiles.
 
 Admission to a non-stallable pipeline must reserve enough storage for every
 accepted result even if the consumer stops accepting immediately. A stallable
@@ -778,12 +706,21 @@ and response-valid storage return to their empty state. Reset priority is
 above transfers. Data registers need not be cleared if invalid state prevents
 their observation and the next invocation initializes them before use.
 
+Generated µglIR uses a logical active-high asserted-reset condition. RTL
+emission applies the selected physical polarity consistently to controller
+updates, handshake gates, FIFOs, and hierarchy connections. Both synchronous
+active-high and active-low reset are supported. A fixed imported reset port
+retains its declared polarity; a mismatched connection is inverted. Reset
+style is checked independently: polarity inversion cannot convert synchronous
+reset into asynchronous reset or vice versa, so incompatible styles are
+rejected rather than silently retargeting opaque HDL.
+
 Reset aborts internal outstanding invocations. It does not roll back stores
 already accepted by memory. A reset covering external transactions MUST also
 reset the peer consistently, or use an adapter that drains/discards old
 responses before reopening admission. Resetting only the caller and mistaking
 an old response for a new one is forbidden. Independent cancellation is outside
-scope; the baseline requires coordinated reset or quiescence at such ports.
+scope; the profile requires coordinated reset or quiescence at such ports.
 
 Safety holds for arbitrary finite or infinite stalls. Termination is conditional:
 the source program terminates, requested resources eventually accept and
@@ -800,22 +737,22 @@ issue, acceptance, and completion semantics.
 
 === Current access classes and port descriptions
 
-The current scope is random/addressed memory and exposed handshaked ports.
+This section covers random/addressed memory and exposed handshaked ports.
 "Unordered" describes selection of an address/port rather than consumption
 of the next FIFO element. It does not relax alias dependencies or imply
 out-of-order responses. FIFO/ordered-stream access is a separately specified
-extension, with an implemented finite straight-line subset and further planned
-profiles, separate from internal response/owner storage.
+extension with implemented straight-line and bounded-loop profiles, separate
+from internal response/owner storage.
 Its token, concurrent-control, and FIFO lifetime contracts are in
-xref:uhls_stream_io_spec.adoc[the stream-I/O draft]. Those rules do not relax
+xref:uhls_stream_io_spec.adoc[the stream-I/O specification]. Those rules do not relax
 the addressed-memory ordering contract below.
 
 Each exposed port MUST describe its payloads and direction, access selection,
 acceptance event, completion/visibility event, effect/ordering domain,
 capacity, response association, backpressure, and reset behavior. Reads from
 a device may have effects and cannot automatically inherit ordinary-RAM
-purity. Existing loads/stores or explicitly modeled operations connect through
-these descriptions; this revision does not invent a FIFO source API.
+purity. Loads/stores or explicitly modeled operations connect through these
+descriptions. Typed stream operations follow the separate stream-I/O contract.
 
 An addressed service can use request/response channels like memory. A simple
 output port may instead declare its accepted payload transfer to be the effect's
@@ -838,7 +775,7 @@ Use the same ready/valid transport rules for memory requests and responses:
   and any required byte enables. A logical memory object and access width are
   part of the interface/routing metadata.
 * Response: read data for reads; a completion token for writes.
-* One outstanding transaction per physical memory port initially. No response
+* One outstanding transaction per physical memory port. No response
   IDs, bursts, speculative accesses, or posted writes in the internal profile.
   A physical port accepts at most one request per edge, even if several logical
   or formal ports route to it. A transaction whose request and response transfer
@@ -852,10 +789,10 @@ Use the same ready/valid transport rules for memory requests and responses:
 * A function may present its completion only after all of its effects have
   completed to that point. Merely submitting a store is insufficient.
 
-The initial profile assumes successful accesses within the existing memory
+The memory profile assumes successful accesses within the existing memory
 model. A bus error must not be silently converted into successful completion.
-Adapters with recoverable errors require a separately agreed status propagation
-contract; that extension is not implicit in this draft.
+Adapters with recoverable errors require a separate status-propagation contract; recoverable bus errors are unsupported
+by this profile.
 
 === Same-edge memory completion
 
@@ -868,13 +805,13 @@ acknowledged writes; a same-edge write completion still establishes the document
 visibility point for subsequent ordered accesses.
 
 Let `pending` mean an accepted transaction whose response has not yet retired.
-Outside reset, the first memory profile obeys these rules:
+Outside reset, the memory profile obeys these rules:
 
 * `req_fire` and `resp_fire` use the common channel definitions. A response
   transfer requires either `pending` before the edge or `req_fire` on that edge.
   A response without either is a protocol error.
 * While `pending` is set, no replacement request is accepted, including on the
-  edge that retires the old response. This initial restriction does not prevent
+  edge that retires the old response. This restriction does not prevent
   successive same-edge-completing transactions on successive clock edges.
 * Simultaneous request acceptance and response completion capture the read
   result or write-completion event exactly once, leave `pending` clear, and
@@ -919,14 +856,14 @@ arrays passed through multiple functions. Unknown aliasing is conservative.
 
 One physical memory object may be passed to multiple formals or accessed by
 both caller and callee. Distinct formal names do not prove distinct storage.
-In the first milestone, effectful operations are serialized conservatively;
+In v0.1.0, effectful operations are serialized conservatively;
 this includes possible aliases and effects across blocking call boundaries.
 Pure arithmetic may still execute in parallel within local schedules.
 This requires explicit completion-based effect dependencies across calls,
 selected branch arms, loop headers/bodies, and iteration boundaries. A local
 last-access map keyed by formal name, or an edge through an unrelated arithmetic
 operation, is not a sufficient ordering model. Intervening pure arithmetic must
-not erase an effect dependency. The first implementation treats possibly aliased
+not erase an effect dependency. The implementation treats possibly aliased
 memory and device accesses as one conservative ordering domain unless a sound
 summary proves independence.
 Effectful calls wait for required preceding effects before dispatch, and following
@@ -944,8 +881,7 @@ waits for the store's acknowledged visibility point. The same rule applies when
 different formal names may alias the object.
 
 Same-edge request/response is one transaction completing quickly, not multiple
-ordered accesses through one port on the same edge. In the first implementation,
-a dependent successor is issued only after predecessor completion has been
+ordered accesses through one port on the same edge. In this profile, a dependent successor is issued only after predecessor completion has been
 recorded; it can first be accepted on a later edge. Conflicting accesses through
 different ports to the same object also serialize unless an explicit memory
 contract and dependency proof define their order and collision behavior.
@@ -1094,7 +1030,7 @@ unknown timing changes scheduling knowledge, not the interface protocol.
   loops/controllers restart their local state on each activation.
 * *Return:* capture the selected function result, drain required effects,
   and produce one function response. Loop/body completion is not function
-  return, and later effects must not run after a selected return path.
+  return, and the single final return follows all required effects.
 
 A retained loop uses one reusable body/controller plus recurrence state.
 Changing a constant trip count from 4 to 1024 must not duplicate body operations
@@ -1105,8 +1041,8 @@ Controller actions MUST distinguish persistent signal presentation from
 one-time events. A state's being active may drive `req_valid`; only `req_fire`
 commits the request. A stalled state must not repeat a store, activation,
 register update, or loop-counter increment. If a state can launch multiple
-independent transfers, it needs per-transfer accepted flags; the baseline may
-instead serialize those transfers. Removing conservative sequencing edges alone
+independent transfers, it needs per-transfer accepted flags. A deliberately
+serial schedule may instead serialize those transfers. Removing conservative sequencing edges alone
 is insufficient: scheduling, storage lifetimes, and controller lowering must
 all support overlapping calls without replaying requests or losing completions.
 
@@ -1123,7 +1059,7 @@ memory addresses/data, owner identity, and blocked responses must survive
 arbitrarily long waits. Numeric schedule intervals alone cannot justify sharing
 their storage with other simultaneously live values.
 
-The first implementation may allocate dedicated registers for these lifetimes
+The implementation allocates dedicated registers for these lifetimes
 and reuse existing binding inside proven fixed segments. Reusing the helper
 instance must not overwrite a caller's live value or retain stale local state
 from an earlier invocation. No hidden per-invocation pipeline storage or
@@ -1143,7 +1079,7 @@ component library/configuration, and any explicit bindings to previously
 generated callable units. Selecting the entry function is distinct from
 selecting a technology target. The output is a structural design and generated
 RTL with the common invocation interface, plus a complete callable component
-description in the existing `.uhlslib` format as revised below. This is an HLS
+description in the `.uhlslib` format defined below. This is an HLS
 artifact; technology mapping and physical implementation remain downstream.
 
 For `foo` calling `bar`, the required separate-compilation workflow is:
@@ -1263,10 +1199,10 @@ silently rewrite opaque package internals or claim reuse that did not occur.
 Imported units require the same transfer/effect checks as generated units.
 Reject incomplete or incompatible metadata instead of inferring semantics from
 port names. Existing primitive `d`/`ii` values remain useful inside the unit or
-an adapter. Do not invent integer latency for a dynamic unit just to satisfy
-the old executability format, and never use that value as a completion event.
-Generated package support is a revision of library allocation, validation,
-artifact emission, and simulation dependency resolution, not a second backend.
+an adapter. Dynamic units retain symbolic latency; an invented integer latency
+must never replace a completion event. Generated packages use the common
+library allocation, validation, artifact emission, and simulation dependency
+resolution machinery.
 
 === Implemented callable-v1 artifact
 
@@ -1284,7 +1220,8 @@ Memory parameters retain their semantic memref types while physical argument
 ports carry 32-bit object selectors.
 |`protocol`
 |`uhls.req_resp` version `1`, capacity `1`, in-order registered function responses,
-clock `clk`, and synchronous active-high reset `rst`. This does not require an
+clock `clk`, and synchronous reset `rst` with declared `active: hi` or `active: lo`.
+Active-high remains the export default. This does not require an
 extra register on every port and does not prohibit same-edge memory responses.
 |`flow_control`
 |Requests and responses retain valid/payload until accepted; asserting valid
@@ -1304,6 +1241,14 @@ JSON `null`. Scalar payloads remain on the actual service ports.
 |`memory`
 |Each direct access records its node `id`, memory `parameter`, load/store
 `operation`, and element `type`. The endpoint uses the existing `_mem` bundle.
+|Optional `stream`
+|Recognized extension `version=1`: `bounded_consumer_v1` describes one typed
+reader and a literal pop/accumulation bound; `bounded_transform_v1` describes
+two readers and one writer with a literal bound and joint pop/pop/push order.
+Both include frozen generated local FSM/µglIR, primitive bindings, and HDL
+content identities. The leaf has no private FIFO storage, memory,
+or services. Tokens use separate ready/valid/data ports; invocation capacity
+remains one. The field is absent from existing stream-free packages.
 |`provenance`
 |The original procedure and owned control-region identifiers under `regions`.
 Opaque imports do not fabricate local schedules or controllers for these regions.
@@ -1315,6 +1260,17 @@ service-component definitions and copies their HDL assets without embedding
 callee instances in caller RTL. The linker resolves one implementation per
 reachable symbol and creates one physical instance under the composition.
 Local loop and branch controllers remain inside their function module.
+
+The bounded leaf extensions support exporting a standalone consumer or
+two-reader/one-writer transform and importing it into a parent that owns local
+FIFOs and forks/joins that child. A parent without the child source obtains endpoint direction and
+task result types from the package signature. The imported body remains opaque
+to synthesis. SPIN validates the frozen model against the actual HDL and includes
+its blocking control in the parent composition, without assuming eventual child
+completion. Packages containing private FIFOs or forwarding stream services,
+and re-export of such composed parents, remain unsupported. See
+xref:uhls_stream_io_spec.adoc[the stream I/O specification] for evidence validation,
+proof scope, reset adaptation, and the relocation/RTL/deadlock regression.
 
 HDL files use content-addressed names and paths relative to the package JSON.
 The current exporter copies self-contained Verilog sources, preserves defines,
@@ -1329,50 +1285,54 @@ Linked µglIR records each imported instance with
 The contract value identifies the canonical saved metadata. Dependency collection
 uses the explicitly selected component and validates this identity, rather than
 choosing whichever library entry happens to have the same HDL module name.
-The current protocol pins synchronous active-high reset; requesting a different
-RTL reset mode for an imported design, including a bus-wrapped one, is rejected.
-Region provenance is currently a list of region identifiers, not a reconstruction
+New import records additionally retain `reset_kind=sync` and `reset_active=hi|lo`.
+Legacy records without either field retain the original synchronous active-high
+meaning. Reset metadata must agree with the selected callable contract and its
+physical port declaration. `lib --export-callable --reset=sync+active_lo` emits
+active-low local definitions and matching metadata; copied imported definitions
+keep their existing reset contract. Composition inserts polarity conversion
+at fixed HDL boundaries, including through bus wrappers. A different reset
+style is rejected; the callable profile requires synchronous reset.
+Region provenance is a list of region identifiers, not a reconstruction
 of the imported control tree or a complete source-to-implementation map.
 
-== Stage contracts and revision map
+== Pipeline stage contracts
 
 [cols="1,4,3",options="header"]
 |===
-|Stage |Required handoff |Existing work to revise
+|Stage |Required handoff |Implementation boundary
 |µC / µIR
-|Direct-call signatures, effect order, call-graph validation, source provenance.
-|Revise call-free policy; preserve parser/interpreter semantics.
+|Direct-call signatures, effect order, call-graph validation and source identity.
+|The parser, verifier and reference interpreter preserve call semantics.
 |`seq` / `gopt`
-|Reusable function definitions, recursive loop/branch regions, explicit
-live-ins/live-outs and selected-predecessor semantics.
-|Revise loop construction and hierarchy rewrites; keep pure optimizations.
+|Reusable function definitions, recursive loop/branch regions, live-ins/live-outs
+and selected-predecessor semantics.
+|Explicit transformations preserve effects and retained region ownership.
 |`alloc`
-|Explicit function instance policy and interface/timing capabilities; local FU
-resource allocation within each module; callable identity/signature resolution.
-|Reuse component libraries and executability/type adapters.
+|Callable identity/signature resolution and local primitive allocation with
+interface, type and timing capabilities.
+|Component libraries and executability graphs determine typed adapters.
 |`sched`
-|Definition-local schedules, bottom-up timing contracts, explicit dynamic
-transactions, dependencies and capacity constraints; composition assumptions
-must be revalidated against final binding/routing.
-|Remove mandatory call-site uniquification/global-time shifting for modular
-lowering; retain local ASAP/ALAP implementations where applicable.
+|Definition-local schedules, bottom-up timing contracts, dynamic transactions,
+dependencies and capacity constraints.
+|ASAP/ALAP schedule local arithmetic. Binding/routing revalidate composition
+assumptions; modular scheduling does not clone callees or impose global time.
 |`bind`
-|Instance-local resources, call-to-instance mapping, safe lifetimes through waits.
-|Revise flatten/compat assumptions; start conservative for dynamic lifetimes.
+|Instance-local resources, call-to-instance mappings and safe lifetimes through waits.
+|Dedicated resources and result registers preserve values across dynamic stalls.
 |`fsm`
-|Composable controllers and transfer-qualified actions, explicit loop recurrence
-and parent/child capacity.
-|Unify static/dynamic control semantics and remove trip-count state expansion.
+|Composable controllers, transfer-qualified actions, loop recurrences and
+parent/child capacity.
+|Controller topology follows retained regions, not expanded trip counts.
 |`glue` / µglIR
-|Generated module definitions, one instance owner each, routed invocation and
-memory interfaces, explicit buffering/ownership state.
-|Reuse resources/attachments and wrapper planning; stop accumulating every
-generated function into one module.
+|Generated definitions, one owner per instance, routed invocation/memory
+interfaces and explicit buffering state.
+|Function modules and shared routing remain structurally separate.
 |`rtl` / `drv` / simulation
-|Emit and resolve all generated modules; stable public wrapper layout or explicit
-migration; interpreters and RTL use the same call/effect semantics; generated
-unit packages are usable without their original function bodies.
-|Revise artifact traversal and integration, not scheduling inside the emitter.
+|Resolved generated modules and support assets, public wrapper layout, and
+call/effect behavior consistent with the IR.
+|RTL emission consumes the structural design; it does not reschedule imported
+units. Packages remain usable without original function bodies.
 |===
 
 Validation at each handoff MUST reject dangling references, cycles in the
@@ -1384,9 +1344,8 @@ Definition, instance, call-site, and source-operation identities must survive
 text round trips. Instance-local registers may use qualified names; assigning
 new semantic operation IDs solely because a call site differs is not reuse.
 
-The implemented increment updates the existing µC, µIR, µhIR, µglIR, and RTL
-spec sections. Requirements beyond that increment remain target contracts.
-If intermediate serialization changes incompatibly, add an unambiguous schema
+The µC, µIR, µhIR, µglIR and RTL specifications define the corresponding
+serializations. Incompatible changes require an unambiguous schema
 version/profile and reject incompatible artifacts; do not silently reinterpret
 old `child`, `overlap`, or timing attributes.
 
@@ -1397,11 +1356,12 @@ required for correctness or occur silently on an unsupported modular input.
 
 == Acceptance criteria
 
-The first milestone is complete only when functional behavior, physical reuse,
-and protocol behavior are demonstrated together under the capacity-one profile.
-The subsequent pipelined milestone has additional gates below. Textual IR tests
-alone are insufficient. These gates define the complete milestones; the
-initial implementation scope above does not claim that all gates pass.
+The capacity-one contract requires functional behavior, physical reuse, and
+protocol behavior to be demonstrated together. A1-A22 define regression
+requirements; each test report records the scenarios and configurations checked.
+Textual IR tests alone are insufficient, and this specification is not a blanket
+claim that every possible configuration passes. Timing specialization and
+pipelined invocation have explicitly separate future gates below.
 
 [cols="1,3,5",options="header"]
 |===
@@ -1530,7 +1490,10 @@ composition; it does not establish FIFO/ordered-stream semantics or pipelined
 invocation.
 |===
 
-The timing-aware scheduling revision additionally requires:
+=== Timing-analysis acceptance
+
+T1-T2 cover timing analysis and dependency-driven execution. T3 is a future
+static-specialization gate; v0.1.0 retains handshakes at dynamic boundaries.
 
 [cols="1,3,5",options="header"]
 |===
@@ -1557,9 +1520,11 @@ rescheduling/event-driven lowering, or a specific diagnostic. No silent reuse
 of invalid static control. A17 continues to apply to default generic callers.
 |===
 
-The pipelined profile is complete only after A1-A22 are adapted to its declared
-capacity (A7's capacity-one admission restriction remains specific to that
-profile) and the following additional tests pass:
+=== Future pipelined-invocation acceptance
+
+The unimplemented pipelined profile is complete only after A1-A22 are adapted
+to its declared capacity (A7's admission restriction remains specific to the
+capacity-one profile) and the following additional tests pass:
 
 [cols="1,3,5",options="header"]
 |===
@@ -1583,16 +1548,17 @@ invocations hold; otherwise requested overlap is serialized or diagnosed.
 no stale result is associated with a post-reset request, including external I/O.
 |===
 
+=== Verification and measurement
+
 Verification uses a side-effect-aware µIR reference and RTL simulation with
 independent transaction monitors. Compare return values and ordered memory
 effect traces, not just final scalar outputs. For generated functions, assert
-`0 <= accepted - retired <= C` between resets (`C=1` initially), no unsolicited response, stable
+`0 <= accepted - retired <= C` between resets (`C=1` in v0.1.0), no unsolicited response, stable
 payload under backpressure, and exclusive owner routing. Require one response per accepted
 invocation and one execution of each accepted logical load/store, with each
 required physical access issued once. One invocation may perform many effects.
 
-Use directed edge cases above plus reproducible random delay injection. For a
-concrete first gate, run each applicable call/memory scenario with no stalls,
+Use directed edge cases above plus reproducible random delay injection. For regression coverage, run each applicable call/memory scenario with no stalls,
 one-cycle stalls, a 32-cycle hold at each boundary, and at least 100 recorded
 random seeds with independent request and response delays in the range 0..31
 cycles. Keep a drain phase with eventual readiness. These are regression
@@ -1630,60 +1596,42 @@ pipelined invocation.
 
 Structural checks count generated definitions/instances after elaboration and
 inspect loop/control topology. Functional tests alone cannot detect accidental
-hardware duplication. Existing tests that require cloned callees or unrolled
-controller timelines must be revised rather than retained as target behavior.
+hardware duplication. Legacy-artifact tests of cloned callees or unrolled controller timelines do
+not define modular source-synthesis behavior.
 
 Record compile time, generated IR/RTL size, state/register/FU counts, and
-no-stall latency on the same regression cases before and after the revision. If PPA
+no-stall latency on fixed regression cases for each compared implementation. If PPA
 is measured, pin the library, clock constraint, tool version, and synthesis
 options. No area percentage, frequency improvement, or throughput parity is
 claimed without measurements and an agreed budget.
 
-== Implementation sequence
+== Future work
 
-. *Resolve the contract.* Preserve the confirmed D1-D3/D7-D10 directions; settle
-  D4-D6, local-array coverage, the extent of effectful pipelining,
-  external-memory reset assumptions, and the minimal text representation.
-  Review example request/response traces and the acceptance matrix before
-  implementing each corresponding extension. The initial scalar contract has
-  been approved for implementation.
-. *Repair semantic representation.* Preserve direct calls and nested control,
-  separate definitions/instances/call sites, add handoff validation, and align
-  the source/µIR spec and reference execution model.
-. *Establish a scalar vertical slice.* Two call sites, one shared instance,
-  local schedule/binding, correct transfer events, multiple generated modules,
-  and RTL validation. Revise the existing passes throughout that slice.
-. *Make control compositional.* Nested calls, branches, counted/runtime loops,
-  local storage across waits, and bounded controller topology. Revise call
-  dependencies and per-call state to permit independent sibling execution.
-. *Resolve timing contracts.* Infer bottom-up guarantees/bounds, validate them
-  against the actual composition, and preserve local static timing alongside
-  dynamic waits. Validate timing specialization and substitution with T1-T3;
-  this does not require pipelined invocation.
-. *Complete memory and integration.* Array routing/aliasing, transactional
-  adapters and exposed ports, wrapper ownership/reset behavior, generated-unit
-  export/import, timing-independent replacement, and A1-A22.
-. *Consolidate.* Remove superseded special cases, update the existing specs,
-  examples, and regression cases, and document measured tradeoffs.
-. *Specify and implement the first stream profile.* Follow
-  xref:uhls_stream_io_spec.adoc[the stream-I/O draft]: explicit concurrent
-  dispatch/join, multi-port blocking token effects, finite point-to-point FIFOs,
-  communication-model verification with SPIN, and S1-S8.
-  Retain capacity-one calls and the existing addressed-memory ordering rules.
-. *Implement the required pipelined profile.* Add per-invocation context and
-  storage, capacity-aware admission, in-order retirement and P1-P5. Reuse the
-  same channel and callable interfaces, beginning with pure computations.
-  Richer stream graphs and mixed stream/memory concurrency need separate
-  extensions beyond the first stream profile.
+Pipelined in-order invocation remains required future work. It must preserve the
+same accepted-transfer semantics while adding per-invocation argument, live-value,
+memory-context and result storage, capacity-aware admission, and P1-P5 evidence.
+Pure computations may be supported before effectful overlap; unsupported overlap
+must remain serialized or diagnosed. This work does not imply loop-iteration
+pipelining or out-of-order completion.
 
-Steps are reviewable implementation increments, not independent feature
-backends. Completion of the scalar slice alone does not satisfy the requested
-function/loop hierarchy and I/O scheduling milestone.
+Other extensions require explicit contracts and separate validation:
+
+* Cross-boundary static timing specialization, including T3 revalidation when
+  component timing, routing, capacity or buffering changes.
+* Kernel-local arrays with instance-owned storage, per-activation initialization,
+  and lifetime/routing rules when a child receives that storage.
+* Broader stream regions, stream services and pipeline models defined in
+  xref:uhls_stream_io_spec.adoc[the stream-I/O specification], including S1-S8.
+* Resource-sharing and physical optimizations with measured performance and
+  source-to-implementation mappings.
+
+These extensions revise the existing pipeline. Canonical-control exclusions
+remain input requirements and are not items on this future-work list.
 
 == Primary sources
 
-References describe the versions/pages reviewed on 2026-12-22. They motivate
-the design; the proposed µhLS requirements above are project-specific choices.
+These references explain related control, sharing and transport models. The
+µhLS contracts above define the behavior required of this implementation.
 
 * [[ref-calyx]] *Calyx: A Language for Hardware Control and Datapath*, ASPLOS 2021,
   https://www.cs.cornell.edu/~asampson/media/papers/calyx-asplos2021.pdf[paper],
@@ -1704,14 +1652,13 @@ the design; the proposed µhLS requirements above are project-specific choices.
 * [[ref-intel]] https://docs.altera.com/r/docs/683349/24.1/altera-high-level-synthesis-compiler-pro-edition-reference-manual/intel-hls-compiler-hardware-model[Intel/Altera HLS 24.1: Compiler Hardware Model].
   Fixed-latency scheduling and stalls around variable-latency operations.
 * [[ref-axi]] https://documentation-service.arm.com/static/68b03beb01ae952d9559f9eb[Arm AMBA AXI protocol specification, IHI 0022 Issue L], sections A2.1-A2.3.
-  Ready/valid transfer and payload stability rules; not the proposed µhLS ABI.
+  Ready/valid transfer and payload stability rules; not the µhLS callable ABI.
 * [[ref-obi]] https://github.com/openhwgroup/obi[OpenHW OBI specification repository] and
   https://docs.openhwgroup.org/projects/cv32e40x-user-manual/en/latest/integration.html#unimplemented-obi-signals[OpenHW CV32E40X integration documentation].
   The implementation documentation identifies optional response-ready signals;
-  the repository lists OBI versions through 1.6.0. The OBI PDF was not retrievable
-  during this review; a specific adapter profile must be checked against it.
+  adapter conformance must identify the selected OBI version and supported
+  optional signals.
 * [[ref-wishbone]] https://opencores.org/howto/wishbone[OpenCores Wishbone publication page] and
   https://cdn.opencores.org/downloads/wbspec_b4.pdf[Wishbone B4 specification download].
-  B4 is the adapter conformance reference. The PDF was discoverable but not
-  retrievable in full during this review; detailed profile validation remains
-  an implementation prerequisite.
+  B4 is the adapter conformance reference; conformance checks must identify
+  the supported transaction and handshake profile.

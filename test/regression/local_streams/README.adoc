@@ -1,0 +1,218 @@
+= Local FIFO and concurrent child regressions
+
+These µIR fixtures exercise bounded local stream storage, blocking `push`/`pop`,
+and explicit `fork`/`join` through the reference interpreter and saved synthesis
+artifacts through RTL. They also check that ordinary calls remain sequential.
+
+[source,text]
+----
+local tokens:stream<u32> depth=1
+
+block entry:
+    worker:task<u32> = fork consume(tokens, start, bias)
+    value:u32 = load memory[3:u32]
+    push tokens, value
+    // Further loads and pushes can overlap the child.
+    result:u32 = join worker
+    ret result
+----
+
+`tokens` owns FIFO storage. `push` and `pop` infer its writer and reader;
+call arguments infer direction from the child's stream parameter. These remain
+distinct endpoint identities internally, not scalar values or extra argument
+registers. A fork posts a child
+invocation with captured arguments and lets the parent continue; `task<u32>`
+records its eventual result type. A join waits for that invocation's scalar
+result. The handle is not an integer or a hardware thread identifier and may
+only be used by its matching join. The child borrows each passed endpoint
+until the matching join. Neither operation creates another hardware instance.
+
+[cols="1,3",options="header"]
+|===
+|Fixture |Coverage
+|`local_fifo.uir`
+|Depth-three wraparound, FIFO order, integer wrapping, and repeated use of one
+local FIFO by its owner.
+|`fork_pair.uir`
+|Separate producer and consumer children exchanging four tokens through a
+depth-one FIFO. Joining the producer first still permits the consumer to run.
+|`memory_to_child.uir`
+|The parent reads four addressed memory locations and pushes them into a local
+depth-one FIFO while a child consumes them. An external start token stalls the
+child so the FIFO fills and backpressures the parent. The child combines the
+tokens with a scalar argument and returns a weighted sum.
+|===
+
+The memory test checks request stalls, variable response latency, same-edge
+request/response, stable held requests and results, captured scalar arguments,
+and reset with a pending transaction or queued token. No stores are generated.
+The FIFO and memory fixtures run with ASAP/binary and ALAP/one-hot control;
+the two-child fixture runs with ASAP/binary. Successful memory results must
+agree with both the µIR interpreter and independent C++ arithmetic expectations.
+The two-child fixture is also called through a separate parent module to check
+FIFO ownership and repeated invocation below the top-level boundary.
+
+Two negative interpreter cases diagnose deadlock: replacing the fork with an
+ordinary call after all pushes, and moving the join before the parent produces
+any tokens. The ordinary-call variant also runs in RTL and must remain blocked
+without an early child request or top-level completion during the observation
+window. This finite simulation check is not a formal deadlock proof.
+A further negative case leaves a token in a local FIFO before returning: the
+interpreter diagnoses the residual token and RTL holds completion and admission
+until reset, rather than silently discarding the token.
+
+== Run
+
+From the repository root:
+
+[source,bash]
+----
+PYTHONPATH=src .venv/bin/python -m unittest -v test.regression.test_local_streams
+PYTHONPATH=src .venv/bin/python -m unittest -v \
+  test.middleend.test_local_streams test.middleend.test_task_types \
+  test.interpreter.test_uir_streams test.interpreter.test_streams \
+  test.backend.test_async_seq test.backend.test_local_streams
+----
+
+The first command runs the complete fixtures; the second covers syntax, types,
+verification, transformations, interpreter behavior, effect dependencies, and
+unsupported synthesis profiles. Interpreter tests need Python only. RTL tests
+need Verilator and a C++ compiler and report skips if either is unavailable.
+
+To retain each synthesis stage for inspection:
+
+[source,bash]
+----
+.venv/bin/python test/regression/local_streams/run.py
+.venv/bin/python test/regression/local_streams/run.py --algorithm alap --encoding one_hot --output local_streams_alap_build
+----
+
+The runner writes `input.uir`, `seq.uhir`, `alloc.uhir`, `sched.uhir`, `bind.uhir`,
+`fsm.uhir`, `design.uglir`, and `design.v` for each fixture. Each IR is parsed
+again before use by the next stage. These commands synthesize; the unittest
+command above executes the interpreter and RTL checks. Build outputs live in
+ignored directories.
+
+For direct reference execution, bind an external endpoint to a finite queue:
+
+[source,python]
+----
+from pathlib import Path
+from uhls.interpreter import StreamFIFO, run_uir
+from uhls.middleend.uir import parse_module, verify_module
+
+source = Path("test/regression/local_streams/memory_to_child.uir")
+module = verify_module(parse_module(source.read_text()))
+start = StreamFIFO("u8", depth=1, values=[1])
+result = run_uir(module.functions[0], {"start": start.reader, "bias": 13},
+                 arrays={"memory": list(range(8))}, module=module, trace=True)
+assert result.return_value == 44
+----
+
+`result.state.stream_transfers` records accepted transfers and their resulting
+occupancies. The interpreter schedules activations cooperatively, admits posted
+invocations to capacity-one callees, and retains each result until its join.
+It diagnoses quiescence against the supplied queue contents; external arrivals
+are not inferred. This is functional execution, not a proof over all schedules.
+
+== Supported boundary
+
+This synthesis profile has straight-line functions, scalar results, explicit
+same-block fork/join pairs, and statically connected endpoints. The parent may
+access addressed memory. A forked subtree must be memory-free, contain no nested
+forks, and dedicate its stream-bearing procedures to one physical callsite;
+scalar-only helpers may still be shared. Registered call buffers remain
+unsupported for stream-bearing calls. Generated bounded consumer and transform
+packages are covered by the separate
+xref:../stream_library/README.adoc[stream library] and
+xref:../stream_join/README.adoc[two-input stream] regressions. Local FIFOs and
+fork/join have µIR syntax only.
+
+The separate xref:../stream_loops/README.adoc[bounded stream-loop regression]
+extends the child profile to one literal-bound canonical accumulation loop.
+General stream-bearing branches and loops remain unsupported.
+
+FIFO transfers are registered, without empty bypass or replacement into a full
+FIFO on the same edge. Reset empties storage. Normal invocation admission and
+completion require the owned FIFOs to be empty; completion never silently clears
+tokens. The reference interpreter uses cooperative operation steps rather than
+hardware cycles and diagnoses residual tokens or quiescent blocked tasks.
+
+== SPIN hierarchy checks
+
+Verify a saved fixture through the normal CLI, optionally publishing a checked
+RTL artifact after safety and conditional completion both prove:
+
+[source,bash]
+----
+export UHLS_ROOT="$PWD"
+./uhls verify local_streams_build/memory_to_child/fsm.uhir \
+  --resources src/uhls/backend/hls/impl/generic/gen.uhlslib.json \
+  -o local_streams_build/memory_to_child/proofs \
+  --rtl local_streams_build/memory_to_child/checked.v
+----
+
+SPIN and a C compiler are supplied through `PATH`, `UHLS_SPIN` / `UHLS_CC`, or
+`--spin` / `--cc`. Every invocation retains fresh evidence and both check
+results. A failed or incomplete check leaves an existing `checked.v` untouched;
+use the current exit status and report to determine whether this attempt passed.
+The command uses the fair-service model and the finite scope described below.
+Use `--reset=sync+active_lo` for active-low checked RTL; the default is
+`sync+active_hi`. Both use the same normalized communication-control model.
+
+`export_hierarchical_stream_model(fsm, component_library=library)` extracts the
+communication-control dependencies from the composed µglIR used for RTL. It
+retains local FIFO occupancy and lifetime guards, call admission and retirement,
+fork/join progress, and memory arbitration. Payload storage and arithmetic are
+omitted only when they cannot influence that control. This is separate from the
+independent-stage `export_stream_model` API.
+
+The proof covers one invocation from reset-initialized state, with no further
+reset. Safety permits arbitrary external stalls. Completion assumes each
+external input, output, memory service, and top response consumer eventually
+provides service; delays need not have a fixed bound. No progress assumption is
+made for internal calls or FIFOs. Memory may respond on the request edge.
+
+[cols="1,2",options="header"]
+|===
+|Cases |Expected result
+|Local FIFO, forked pair, nested FIFO owner, memory-fed child
+|Safety and completion proved with ASAP/binary and ALAP/one-hot control.
+|Sequential producer then consumer with depth four
+|Completion proved because the FIFO holds all four tokens before the call.
+|The same sequential case with depth one; join before production; depth-two
+FIFO for a three-token burst; returning with a residual token
+|Safety proved; completion fails with a replayed liveness counterexample.
+|Depth-one FIFO and a child that pops one token
+|Calling before pushing fails completion; pushing before calling and forking
+before pushing both complete. The interpreter returns the prefilled token in
+both successful cases; generated-model and RTL control agree edge by edge.
+|===
+
+Run the retained-artifact proof suite, optionally comparing generated-model and
+RTL control on every edge under immediate external service:
+
+[source,bash]
+----
+.venv/bin/python test/regression/local_streams/verify.py --rtl
+.venv/bin/python test/regression/local_streams/verify.py --case memory_to_child --output local_streams_proof_build/memory
+PYTHONPATH=src .venv/bin/python -m unittest -v test.regression.test_local_streams_spin
+PYTHONPATH=src .venv/bin/python -m unittest -v test.regression.test_stream_call_ordering
+----
+
+SPIN and a C compiler must be on `PATH`, or selected with `UHLS_SPIN` and
+`UHLS_CC`. `--rtl` also needs Verilator and a C++ compiler. The runner retains
+each source, synthesis stage, model, metadata, exact-search result, and replay
+under `local_streams_proof_build/`. The unittest reports unavailable external
+tools as skips; its source/interpreter checks still run.
+The focused call-ordering tests retain their synthesis artifacts, proof results,
+counterexample trails, and RTL traces under `stream_call_ordering_build/`.
+
+The deterministic RTL comparison includes dispatch, idle edges, FIFO transfers,
+memory handshakes, and final retirement. It compares a finite blocked prefix for
+negative cases; the separate SPIN liveness search establishes the noncompletion
+cycle. These checks do not prove payload arithmetic or RTL equivalence, and
+reset/restart remains covered by the functional tests above. Limits reached
+during a search report unknown, not proved. See
+xref:../../../doc/uhls_stream_io_spec.adoc[the stream I/O specification] for the
+precise proof boundary and deferred work.

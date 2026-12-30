@@ -89,9 +89,9 @@ Existing artifacts without the callable-interface marker retain the historical
 `control_steps`, `hierarchical`, and `pipeline` formats and their existing
 lowering behavior. The legacy timing and recursive-controller descriptions
 below apply to those artifacts. They are compatibility contracts, not the
-default for newly sequenced source functions. The broader target and outstanding
-milestones are specified in xref:uhls_modular_synth_spec.adoc[the modular synthesis
-revision specification].
+default for newly sequenced source functions. Supported scope and future work
+are specified in xref:uhls_modular_synth_spec.adoc[the modular synthesis
+specification].
 
 == Design goals
 
@@ -537,8 +537,8 @@ node v4 = nop role=source symbol=top return_type=i32 entry=true interface=req_re
 `symbol` is the source function name. Exactly one reachable procedure is marked
 `entry=true`; `seq --top` selects it. `params` and `param_types` are parallel,
 ordered lists and must have equal lengths. The modular scheduler accepts
-integer scalar and whole-array memref parameters, and scalar or `void` return
-types; canonical source µIR currently
+integer scalar, whole-array memref, and directional `istream<T>` / `ostream<T>`
+parameters, and scalar or `void` return types; canonical source µIR currently
 requires scalar function returns, so void signatures are available only in
 handwritten or generated hardware artifacts. A nonempty `local_arrays` list
 preserves local-memory presence for an explicit unsupported-profile diagnostic.
@@ -551,9 +551,9 @@ no scalar result. Indices are integers no wider than 32 bits and become unsigned
 element indices at the physical interface. Stored values must exactly match
 the element type, using an explicit conversion where necessary.
 
-Every region in a memory-effectful procedure retains `effect_order=[...]` on
-its source node, listing its local load/store/call/branch/loop events in semantic
-order. Validation requires a complete, unique trace and restores dependencies
+Every effectful procedure region retains `effect_order=[...]` on its source
+node, listing its local load/store/call/branch/loop/pop/push events and explicit
+fork joins in semantic order. Validation requires a complete, unique trace and restores dependencies
 between actually effectful events, including transitive callee and owned-region
 effects. Formal names and `effects=pure` hints do not prove memory independence.
 
@@ -564,7 +564,7 @@ argument scalar types, and return type must match its signature; whole-array
 arguments must match the element type and any fixed formal extent. Unsized
 memref formals accept fixed extents of the same element type. Width or
 signedness changes require explicit conversions before the call. An unresolved callee or recursive
-call graph is rejected in this increment.
+call graph is rejected.
 
 Sequencing conservatively records call-order dependencies. Dependency scheduling
 can admit independent proven effect-free calls concurrently; memory-effectful
@@ -572,6 +572,61 @@ calls retain source ordering through their accepted responses even when result
 dependencies alone would not order them. Source-value mappings
 and parameter types are resolved in their containing procedure; repeated local
 names in other procedures do not refer to the same value or storage.
+
+=== Local FIFO and explicit fork/join metadata
+
+A procedure source may carry `local_streams` as a canonical JSON object string,
+with sorted keys and no whitespace, for example
+`{"q":{"depth":1,"element_type":"u32"}}`. Each entry declares one finite FIFO
+owned by that procedure instance. Depth is a positive integer; the token type
+is a scalar integer. Names cannot collide with parameters. `q.reader` and
+`q.writer` are recognized endpoint identities of type `istream<u32>` and
+`ostream<u32>`; they are not scalar producers. Static binding preserves those
+identities through child calls. Source metadata survives text round-trips and
+is revalidated at saved-artifact entry points.
+
+A source `worker:task<u32> = fork consume(q.reader)` is represented as an ordinary retained
+`call` node with `async_fork=true task_handle=worker` and scalar result type
+`u32`. Sequencing requires the explicit task result type to match the child.
+The handle identifies one invocation, not a hardware thread. Its scalar return
+has normal dedicated call-result storage, but no source SSA mapping exposes that
+storage directly. The matching typed join is a `mov` with the call node ID as
+its sole operand, `async_join=<call-id>`, and the same `task_handle`. The join's
+mapping defines the source result. Both events appear in `effect_order`.
+
+Validation requires one earlier fork per join, one later join per fork, matching
+scalar result types and unique handles. The owning procedure is straight-line
+or the supported canonical memory-producer loop, with a once-executed fork
+before it and matching join outside it. A task may remain live across loop
+iterations, but the fork/join themselves may not repeat on a backedge.
+Only the matching join may consume a fork's retained result. Missing dependency
+edges are restored: preceding effects gate the fork offer, while following
+parent effects need not wait for child admission or completion. The join waits
+for both child completion and preceding parent effects; later effects and return
+wait for that join. Ordinary calls retain their existing effect ordering.
+The existing call controller records acceptance/completion; no fixed child
+latency or new controller opcode replaces its handshake.
+
+This hardware profile requires static exclusive endpoint bindings, dedicated
+stream-bearing fork children, and memory-free child subtrees without nested
+forks. Besides straight-line children, one retained canonical consumer loop may
+accumulate a single blocking pop per iteration with a literal bound and a
+zero-based unit induction. Its stream offer is gated by body-region activation;
+loop carries commit together only after the iteration completes. Its parent may
+retain one additional canonical loop with an addressed load followed by a push;
+load completion is retained through FIFO stalls without reissuing that load.
+Both loop bounds contribute to dynamic proof budgets, including memory
+transactions, while the child invocation count remains one. The bounded transform
+leaf instead has two readers and one writer, a literal-bound loop with joint
+pop/pop/push order, and pure scalar computation between the reads and write.
+It returns the representable iteration count and requires a straight-line parent.
+General
+stream-bearing control flow remains unsupported. Local FIFO occupancy gates owner admission and response
+retirement; normal completion never flushes queued tokens. The local hierarchy
+SPIN profile follows the generated composed µglIR, including these gates and the
+actual routers. It checks communication control for one reset-free activation;
+external service fairness is required only for its completion claim. See
+xref:uhls_stream_io_spec.adoc[the stream I/O specification] for the proof boundary.
 
 === Opaque imported callable declarations
 
@@ -599,6 +654,17 @@ storage, functional-unit allocation, muxes, or generated controllers. Their
 two marker nodes do not represent a zero-latency implementation. Calls to an
 import still use symbolic handshake timing and complete on response transfer.
 No internal schedule or finite latency is inferred from callable-v1 metadata.
+
+The recognized optional `stream` contract describes a generated leaf consumer
+under `version=1, profile=bounded_consumer_v1`, or a two-reader/one-writer
+transform under `version=1, profile=bounded_transform_v1`. Endpoint parameters
+retain their directional types, and the declaration remains effectful even
+with `memory=none`. The transform contract records the signature-ordered ports
+and joint `pop`, `pop`, `push` event order, not independent per-port rates alone.
+Its frozen local FSM/µglIR evidence is not scheduled or expanded into the parent's
+hardware artifact. The proof extractor validates the evidence against the actual
+packaged HDL and uses a separate analysis view of that physical instance; it
+preserves the original opaque FSM and composed-hardware identities.
 
 Saved artifacts validate the full service closure, signatures, memory argument
 bindings, effects, and acyclic call graph. An imported service must resolve to
@@ -1464,7 +1530,7 @@ The `bind` stage is the canonical input to `fsm` lowering.
 === Binding modes
 
 For `schedule kind=modular`, both built-in binders select the same conservative
-procedure-local policy in this increment:
+procedure-local policy:
 
 * each primitive operation gets a dedicated FU instance owned by its procedure
 * every nonconstant scalar-producing node, including adapters and calls, gets

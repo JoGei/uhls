@@ -73,8 +73,9 @@ including idle edges. Tests needing unavailable external tools are skipped.
 This first composition profile has endpoint-only parameters, straight-line
 stages, fixed finite operation counts, and no calls, loops, branches, addressed
 memory, imports, or overlapping invocations. FIFO storage is registered, with no
-empty bypass or same-edge replacement into a full FIFO. The ordinary reference
-interpreter does not yet execute stream effects and reports this explicitly.
+empty bypass or same-edge replacement into a full FIFO. The µIR reference
+interpreter executes blocking stream effects through cooperative tasks; it does
+not model hardware cycles or replace this controller-derived SPIN check.
 
 The model retains actual control and scheduled progress. It omits datapath values
 after checking they cannot affect communication. Its proof covers one reset-free
@@ -84,7 +85,11 @@ additional reset and payload behavior. Automatic counterexample-to-stimulus
 generation remains deferred.
 
 The structural `compose_stream_region` API itself does not run SPIN. The RTL
-regression deliberately uses it for the failing case too. Production verification
-gating, source-level concurrent syntax, runtime stream loops, and stream-capable
-callable packages remain further work. See
-xref:../../../doc/uhls_stream_io_spec.adoc[the stream I/O specification].
+regression deliberately uses it for the failing case too. This independent-stage
+API retains the straight-line scope above. Checked RTL publication, retained
+bounded loops, and generated stream packages are supported by the separate
+local FIFO hierarchy flow. Start with
+xref:../local_streams/README.adoc[the local stream regressions] for explicit µIR
+`fork`/`join` and owned FIFO storage, and see
+xref:../../../doc/uhls_stream_io_spec.adoc[the stream I/O specification] for the
+bounded-loop and package restrictions. Runtime stream bounds remain unsupported.

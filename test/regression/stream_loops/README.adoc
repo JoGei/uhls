@@ -1,0 +1,192 @@
+= Bounded stream-loop regression
+
+This regression exercises a local FIFO hierarchy in which a
+straight-line producer forks a child that consumes tokens in one retained
+canonical loop, then joins its result. The producer owns one depth-one
+`stream<u32>` and pushes scalar arguments in order. The child sums them using
+`u32` arithmetic. Fork and join stay outside the loop.
+
+The fixture runs through parser/interpreter checks, saved synthesis stages,
+Verilator simulation, and generated-hierarchy SPIN verification. The
+loop profile has one zero-based, unit-increment induction
+with `index < literal_bound`, one pop, and a zero-initialized scalar sum returned
+at exit. The child and loop remain visible throughout synthesis.
+
+== Fixtures and expected behavior
+
+`consumer_loop.uir` contains the four-token case. `cases.py` derives the other
+cases by changing the literal bound, parent push count, or join placement.
+Every case retains the child's header, body, latch, exit, two loop-carried
+values, and one static `pop` instruction. None requires source-loop unrolling.
+
+[cols="1,1,1,3",options="header"]
+|===
+|Case |Loop bound |Declared pushes |Expected behavior
+|`zero` |0 |0
+|Child is still invoked and joined once. No FIFO transfers; result is zero.
+|`one` |1 |1
+|One accepted push and pop; result equals the first argument.
+|`four` |4 |4
+|Four accepted pushes and pops in argument order; result is their sum modulo `2**32`.
+|`underfed` |4 |3
+|Three transfers in each direction, then the child waits for its fourth token
+and the parent waits at join.
+|`early_join` |4 |4
+|Join precedes all pushes. No transfer can occur: the child waits at its first
+pop while the parent waits for completion. Declared token counts balance.
+|===
+
+All cases use four scalar arguments, including variants that do not consume
+all of them. Reference vectors include distinct values, reordered values,
+zeros, and arithmetic overflow. The token sequence is checked independently of
+the sum, because summation alone cannot detect reordering.
+
+== Runnable reference checks
+
+From the repository root:
+
+[source,bash]
+----
+PYTHONPATH=src .venv/bin/python -m unittest test.regression.test_stream_loops
+----
+
+These checks cover SSA verification and text roundtrips for all five cases;
+loop structure, invocation/join counts, the final false header condition,
+accepted token order, occupancy, results, and repeated reference activations
+for the successful cases. Both negative cases must produce an explicit
+stream/task deadlock diagnostic naming the waiting join, waiting pop, and
+empty FIFO. An execution-limit error does not satisfy this check.
+
+The cooperative interpreter is a functional reference, not a cycle model or
+a proof over all interleavings.
+
+== Hardware checks
+
+Run the complete hardware matrix from the repository root:
+
+[source,bash]
+----
+PYTHONPATH=src .venv/bin/python -m unittest -v test.regression.test_stream_loops_rtl
+----
+
+This requires Verilator and a C++ compiler. The matrix builds 32 configurations:
+three successful cases with both schedulers, both encodings and both reset
+polarities; and two negative cases with ASAP/binary and ALAP/one-hot under both
+polarities. The suite retains artifacts below `stream_loops_build/rtl-*`.
+Each positive build checks at least 36 reference/random/repeated invocations.
+Physical reset polarity must not change the normalized logical edge trace.
+
+For a single retained run:
+
+[source,bash]
+----
+PYTHONPATH=src .venv/bin/python test/regression/stream_loops/rtl.py \
+  --case four --algorithm alap --encoding one_hot --reset sync+active_lo \
+  --output stream_loops_build/four-alap-one-hot-low
+----
+
+`rtl.py` saves source, µIR/µhIR stage roundtrips, canonical µglIR and RTL,
+instrumented µglIR and RTL, the C++ testbench, build logs, results, and `run.json`.
+Its test-only sticky gates independently delay child admission, child response,
+FIFO writes, and FIFO reads. Once offered downstream, a transaction remains
+offered until accepted. Both sides see the same transfer. Directed delays and
+seeded random permission gaps exercise actual stalls; these adapters are not
+part of the uninstrumented design's proof.
+
+The checks cover the following requirements:
+
+* Synthesize the retained consumer loop without inlining the child or unrolling
+  its iterations. Keep one child instance, one loop controller, one static pop
+  in its body, and one local FIFO. Save and reload intermediate artifacts and
+  preserve their region and endpoint identities.
+* Run the successful cases with ASAP/ALAP scheduling and binary/one-hot FSMs.
+  Compare results and accepted FIFO payload sequences with the independent
+  arithmetic reference and the interpreter. Bound zero must still perform one
+  child invocation and join, and no stream transfer.
+* Exercise empty-read waits and full-write backpressure, including independently
+  delayed child request acceptance and held child/top responses. Test adapters
+  must preserve handshake agreement at both connected ends. Require observed
+  stalls, stable offered payloads, exactly-once transfers and completion, and
+  no loop-counter or accumulator advance from a blocked pop.
+* Repeat invocations and test both synchronous reset polarities, including
+  reset with a queued token, a blocked iteration, and a held response. Reset
+  clears local tokens and aborts active work; a fresh invocation must not see
+  a stale token or completion. Reset tests are separate from the reset-free
+  proof below.
+
+A simulation watchdog bounds test runtime; it is not evidence of deadlock
+freedom. Deliberate deadlocks must not return a fabricated result or silently
+discard tokens.
+
+== SPIN checks
+
+SPIN and a C compiler must be on `PATH`, or selected with `UHLS_SPIN` / `UHLS_CC`.
+The discoverable suite skips tool-dependent checks if these tools are absent;
+the standalone runner instead reports failure. Interpreter/model extraction
+checks do not require external tools.
+
+[source,bash]
+----
+PYTHONPATH=src .venv/bin/python -m unittest -v test.regression.test_stream_loops_spin
+PYTHONPATH=src .venv/bin/python test/regression/stream_loops/verify.py \
+  --algorithm asap --encoding binary --rtl --output stream_loops_proof_build
+----
+
+The standalone command retains proof evidence for all five cases, plus eager
+model/RTL edge comparisons. Omit the scheduler/encoding options to run all four
+combinations. `--case`, `--spin`, and `--cc` select a fixture or executables.
+`--rtl` requires Verilator and compares uninstrumented RTL with the eager model;
+this comparison includes real induction/predicate storage and iteration
+controller state, exposed only as observation ports on the simulation copy.
+
+The discoverable suite proves successful cases under all four scheduler/encoding
+combinations, replays both negative cases under ASAP/binary and ALAP/one-hot,
+and checks eager edge correspondence for every case. The fair safety/completion
+proofs and deterministic eager comparisons serve different purposes.
+
+The model comes from the same generated hierarchy as RTL. The finite iteration
+count is derived from the induction initialization, comparison, and increment,
+with a representable final bound that excludes wrap. The final false header
+evaluation and simultaneous control-state commit remain in the model; payload
+accumulator updates are checked separately in RTL. The
+`u32` induction storage keeps its original width; current/next range assertions
+check the nonnegative derived bound. The selected dedicated combinational
+add/compare implementations have validated port, opcode and timing contracts;
+their arithmetic semantics are trusted and recorded in model metadata. Payload
+arithmetic is omitted only when independent of communication control.
+
+Transfer budgets count dynamic executions: the one static pop executes zero,
+one, or four times. Each case still has one child invocation and one join.
+The successful cases must pass exact safety and conditional completion checks,
+using the existing fair external-service assumptions. Do not assume fairness
+of internal FIFO transfers or eventual child completion; these are properties
+to establish. Search limits or unsupported control produce an explicit unknown
+or unsupported result, never a proof pass.
+
+For both `underfed` and the balanced-count `early_join` case, safety passes and
+completion fails with a replayable SPIN trail showing the blocked read/join
+and non-completing cycle. The replay checker requires exactly three accepted
+push/pop pairs for underfeeding and zero for early join, with one admitted child
+and no response. This ensures coverage of
+access ordering beyond counting tokens. RTL stimulus generation from that
+trail remains deferred.
+
+The standalone runner retains the generated model, property results, inferred
+counts, selected environment assumptions, and negative-case trail/replay as
+regression evidence. `blocked_prefix.json` summarizes each negative replay;
+`trace_comparison.json` records eager correspondence. The unit suite uses
+temporary proof directories. The normal `uhls verify` command also accepts
+these saved FSMs and can publish checked RTL only after both proof checks pass.
+Any proof involving an instrumented design must model those adapters too;
+stall-injection simulation alone does not extend the proof's scope.
+
+== Scope boundary
+
+This consumer profile has one constant-bound, nonnested child loop; its trip
+count is independent of payload data. The parent stays straight-line in this
+fixture; the xref:../stream_memory_loops/README.adoc[memory/stream-loop extension]
+adds a retained memory producer. Runtime bounds,
+nested stream loops, memory operations or nested calls/forks in
+the consumer loop, and pipelined invocations are outside this profile.
+Early exits are noncanonical and rejected. Separately compiled consumer
+packages are covered by the xref:../stream_library/README.adoc[stream library regression].

@@ -59,8 +59,8 @@ calls. Loops may nest and contain branches and calls; one iteration is active
 at a time. Hardware functions must have one final return; each loop must have
 one entry, one latch, and one header-controlled exit. Irreducible control,
 additional loop latches/exits, and early/multiple returns are rejected as
-noncanonical synthesis inputs. Memory interfaces and generated component
-export/import remain implementation increments described in
+noncanonical synthesis inputs. Addressed memory interfaces and generated callable
+export/import follow the contracts described in
 xref:uhls_modular_synth_spec.adoc[the modular synthesis specification].
 
 == Types
@@ -176,20 +176,28 @@ unused. Their source order is joint across all endpoints of the stage: accesses
 to different ports are not independent merely because the ports have different
 names. Scalar optimization may not remove, merge, or reorder these transfers.
 
-The first implemented stream synthesis profile accepts straight-line stages
-with one final scalar return and no retained calls, branches, loops, addressed
-memory, or imported implementations. The frontend can represent stream uses in
-structured control and typed direct calls, but those shapes are rejected by this
-initial synthesis profile unless an explicit transform produces a supported
-stage. Forwarding an endpoint to a function requires matching direction and
-element type; a call cannot pass the same endpoint to multiple formals.
+Stream-bearing synthesis accepts straight-line source procedures with one final
+scalar return, statically bound endpoint forwarding, scalar computation, and
+addressed memory operations. The bounded consumer and two-input transform loop
+profiles, including generated leaf packages, are described in
+xref:uhls_stream_io_spec.adoc[the stream I/O specification]. General stream-bearing
+branches and loops and dynamic endpoint selection remain unsupported.
+Forwarding requires matching direction and element type; a call cannot pass the
+same endpoint to multiple formals. Ordinary C calls retain their blocking meaning.
 
-Concurrent stage launch and finite FIFO connections are initially specified by
-an explicit external Python composition descriptor. Ordinary C calls do not
-implicitly launch producer and consumer stages concurrently. The reference
-interpreter does not yet execute stream endpoints or operations and rejects
-them explicitly. See xref:uhls_stream_io_spec.adoc[the stream I/O specification]
-for composition semantics, verification scope, and broader planned behavior.
+µC currently provides endpoint parameters and read/write builtins only. Finite
+local FIFO declarations and explicit `fork` / `join` are available in canonical
+µIR, without a corresponding C spelling. An external Python
+composition descriptor remains available for independently invoked stages. Its
+controller-derived SPIN profile uses endpoint-only, memory-free, call-free stages.
+The separate local hierarchy checker follows composed µglIR and declares its
+external stream/memory service assumptions explicitly.
+
+The µIR reference interpreter executes typed endpoints and blocking transfers,
+including local FIFOs and explicit tasks. The µhIR interpreter still rejects
+streams/tasks explicitly. See xref:uhls_uir_spec.adoc[µIR] and
+xref:uhls_stream_io_spec.adoc[the stream I/O specification] for runtime,
+composition, and verification limits.
 
 === Allowed unary operators
 
@@ -280,8 +288,8 @@ Restrictions:
 * no recursion
 * no multiple return values
 * synthesized kernels require one final return after their structured regions
-* direct calls must name declared functions; the first stream synthesis profile
-  requires stages without retained calls
+* direct calls must name declared functions; stream-bearing hardware uses
+  statically bound, exclusive endpoint directions
 
 Example:
 

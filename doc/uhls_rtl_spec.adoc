@@ -55,8 +55,11 @@ emitted RTL itself. Existing OBI/Wishbone adapters surround the composition;
 inter-function requests and completions use the direct hardware handshake.
 The source profile supports capacity-one procedures, canonical branches and
 loops, and addressed memory transactions with shared whole-array arguments.
-Callable packages and pipelining remain later milestones in
-`uhls_modular_synth_spec.adoc`.
+Generated callable packages support bodyless imports and preserve shared
+dependencies. Local FIFO and stream-bearing modules follow the bounded profiles
+in xref:uhls_stream_io_spec.adoc[the stream I/O specification]. Pipelined
+invocations remain outside the supported profile; see
+xref:uhls_modular_synth_spec.adoc[the modular synthesis specification].
 
 == Parameterized Foreign Modules
 

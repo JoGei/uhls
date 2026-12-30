@@ -696,8 +696,8 @@ named connections with matching types and directions; missing or extra ports,
 multiple output drivers, and cycles in generated instantiation are rejected.
 Names not in the catalog resolve through the existing foreign-component path.
 
-The initial modular synthesis profile emits a composition root and one shared
-instance per reachable scalar procedure. The root owns call arbitration and
+The modular synthesis profile emits a composition root and one shared
+instance per reachable procedure. The root owns call arbitration and
 response routing. Definition-local controllers and storage remain inside their
 function modules. Outer bus wrapping preserves this catalog. See
 `uhls_modular_synth_spec.adoc` for the invocation contract and remaining scope.
@@ -725,6 +725,20 @@ Clock/reset are explicit ports, typically:
 
 * `clk : clock`
 * `rst : i1`
+
+Generated µglIR treats `rst` as a logical asserted-reset condition. The RTL
+backend maps it to the selected physical polarity in both sequential updates
+and combinational handshake gates. Generated child modules use that same
+physical convention; opaque components keep their declared reset polarity.
+Lowering records fixed primitive reset ports as
+`instance_reset<port=..., kind=sync|async, active=hi|lo>` port resources targeted
+at the instance. Imported callable records carry `reset_kind` and
+`reset_active`. These declarations permit polarity conversion and reset-style
+compatibility checks after saving/reloading µglIR. An inverter does not convert
+synchronous and asynchronous reset semantics.
+Library-backed HDL collection checks these records against the selected
+component's reset ports. Older saved glue with reset-bearing primitives must
+be regenerated to include the records; missing or changed records are errors.
 
 === Constants
 

@@ -81,4 +81,4 @@ xref:../modular_memory/README.adoc[modular memory regression] adds handshaked
 loads/stores and aliased array arguments. The
 xref:../modular_library/README.adoc[modular library regression] exports and imports
 callable packages while retaining one helper shared by independent callers.
-Pipelined invocation remains a further increment.
+Pipelined invocation is outside the capacity-one profile.

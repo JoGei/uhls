@@ -25,7 +25,7 @@ stress workload to 100 seeds beginning at zero.
 The gate dynamically discovers every `test*.py` module under `test/`, compares
 discovery with the files on disk, and fails if a module is omitted or cannot
 be imported. All discovered tests run, including the stream RTL and SPIN
-matrices. Any skipped test fails this release policy; ordinary direct
+matrices below. Any skipped test fails this release policy; ordinary direct
 `unittest` commands retain their existing missing-tool skip behavior.
 
 After the tests, it runs the modular calls, branches, loops, memory, and library
@@ -95,6 +95,16 @@ configured separately and are not changed by this gate.
 |Separate callable compilation, package imports, shared dependencies, and memory routing.
 |xref:stream_ordering/README.adoc[Stream ordering]
 |C-derived SPIN deadlock detection, depth/order repairs, and matching RTL FIFO transfers.
+|xref:local_streams/README.adoc[Local streams]
+|Local FIFO storage, fork/join, memory-fed child RTL, and generated-hierarchy SPIN proofs and counterexamples.
+|xref:stream_loops/README.adoc[Bounded stream loops]
+|Retained consumer loops, reference/RTL comparisons under stalls and reset, and generated SPIN proofs and deadlock counterexamples.
+|xref:stream_memory_loops/README.adoc[Memory/stream loops]
+|Concurrent retained producer/consumer loops, addressed loads under FIFO backpressure, memory-service stalls, and dynamic SPIN transaction budgets.
+|xref:stream_library/README.adoc[Stream library]
+|Relocated bounded-consumer packages, bodyless parent synthesis, source/imported RTL correspondence, and composed SPIN proofs and deadlocks.
+|xref:stream_join/README.adoc[Two-input stream join]
+|Bounded two-input/one-output child, separate compilation, three-FIFO RTL checks, and generated proofs of access-order and output-backpressure deadlocks and repairs.
 |===
 
 The modular library case provides a runner that builds its artifacts and checks
@@ -114,3 +124,28 @@ artifact directories.
 The stream ordering case includes a retained-artifact runner and a discoverable
 `test_stream_ordering.py` regression. See its README for SPIN and RTL tool
 requirements and skipped-check behavior.
+
+The local streams case provides synthesis and SPIN runners, plus discoverable
+`test_local_streams.py`, `test_local_streams_spin.py`, and
+`test_stream_call_ordering.py` regressions for interpreter/RTL comparisons,
+hierarchy proofs, and deliberate deadlocks.
+
+The bounded stream-loop case provides `test_stream_loops.py` for parser and
+interpreter checks, `test_stream_loops_rtl.py` for hardware checks, and
+`test_stream_loops_spin.py` for generated-model proofs and replayed failures.
+Its README lists the retained-artifact runners and required tools.
+
+The memory/stream-loop extension provides `test_stream_memory_loops.py`,
+`test_stream_memory_loops_rtl.py`, and `test_stream_memory_loops_spin.py` for
+the corresponding interpreter, hardware, and generated-model checks.
+
+The stream library extension provides `test_stream_library_rtl.py` and
+`test_stream_library_spin.py` for separate compilation, relocation, and paired
+source/imported behavior. Its runner retains both graphs and their evidence.
+
+The two-input stream join case provides `test_stream_join.py`,
+`test_stream_join_rtl.py`, and `test_stream_join_spin.py` for executable µIR
+semantics, source/imported hardware, and generated-model checks. It tracks
+per-endpoint accepted prefixes and addressed outputs, including deliberate
+deadlocks with depth/order repairs. Its README lists the retained-artifact
+runner and required tools.

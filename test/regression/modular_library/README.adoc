@@ -104,7 +104,9 @@ independent caller packages carry its definition. Identical callable definitions
 merge; incompatible definitions under the same component key are rejected.
 Region provenance currently records region identifiers, not the full original
 control tree. Saved µglIR pins the chosen component and its contract identity;
-imported packages require the generated synchronous active-high reset profile.
+imported packages declare synchronous active-high or active-low reset. Composition
+adapts polarity to the selected top-level reset while retaining synchronous
+reset semantics.
 With `--buffer-calls`, each buffered unit also has a `call_buffer` entry naming
 its module and instance, capacity one, and registered request/response channels.
 `buffered-link.json` records `composed_timing.kind=unknown` with reason
@@ -125,7 +127,7 @@ source body is present. Positional argument and return types must match. Without
 an explicit binding, the normal reachable-source synthesis flow still applies.
 Imported functions retain the capacity-one request/response contract and expose
 memory requests and outgoing calls to the linker; their internal schedule is
-opaque and their timing is recorded as unknown. This increment supports generated
+opaque and their timing is recorded as unknown. The callable profile supports generated
 Verilog packages. Pipelined invocation and arbitrary foreign HDL callable
 contracts remain outside this regression case. HDL dependencies using include directories
 or `` `include`` directives are rejected by the current exporter.

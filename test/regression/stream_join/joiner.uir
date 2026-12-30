@@ -1,0 +1,23 @@
+func joiner(A:istream<u32>, B:istream<u32>, C:ostream<u32>) -> u32
+
+block entry:
+    br header
+
+block header:
+    index:u32 = phi(entry: 0:u32, latch: next_index)
+    keep:i1 = lt index, 4:u32
+    cbr keep, body, exit
+
+block body:
+    a:u32 = pop A
+    b:u32 = pop B
+    value:u32 = add a, b
+    push C, value
+    br latch
+
+block latch:
+    next_index:u32 = add index, 1:u32
+    br header
+
+block exit:
+    ret 4:u32

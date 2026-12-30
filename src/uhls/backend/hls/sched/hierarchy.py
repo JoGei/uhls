@@ -21,6 +21,7 @@ _SCALAR_OPS = frozenset({
     "and", "or", "xor", "shl", "shr", "eq", "ne", "lt", "le", "gt", "ge", "sext", "zext", "trunc",
 })
 _DYNAMIC_OPS = frozenset({"call", "branch", "loop", "load", "store", "pop", "push"})
+PURE_SCALAR_OPS = _SCALAR_OPS - _DYNAMIC_OPS - {"nop", "ret", "phi"}
 
 
 def is_modular_design(design: UHIRDesign) -> bool:
@@ -128,14 +129,14 @@ def validate_modular_profile(design: UHIRDesign) -> None:
     )
     if has_streams:
         if any("stream" not in contract for contract in imports.values()):
-            raise ValueError("stream synthesis only imports bounded leaf consumer packages")
+            raise ValueError("stream synthesis only imports bounded leaf consumer or transform packages")
         stream_loops = bounded_stream_loop_contracts(design, groups)
         if not stream_loops and (any(len(members) != 1 for members in groups.values())
                                 or any(node.opcode in {"branch", "phi"} for region in design.regions for node in region.nodes)):
             raise ValueError("stream synthesis supports straight-line procedures without branches or loops")
     else:
         stream_loops = {}
-    loop_consumers = {contract.procedure_id for contract in stream_loops.values() if contract.kind == "consumer"}
+    loop_consumers = {contract.procedure_id for contract in stream_loops.values() if contract.kind in {"consumer", "transform"}}
     loop_consumers.update(imported_stream_consumers(groups))
     entries = [region_id for region_id, source in sources.items() if source.attributes.get("entry") is True]
     if len(entries) != 1:
@@ -244,7 +245,7 @@ def validate_modular_profile(design: UHIRDesign) -> None:
             checked.add(descendant)
             if ((descendant in imports and descendant not in loop_consumers)
                     or (len(groups[descendant]) != 1 and descendant not in loop_consumers)):
-                raise ValueError(f"fork '{fork.id}' requires straight-line source callees or a bounded stream consumer")
+                raise ValueError(f"fork '{fork.id}' requires straight-line source callees or a bounded stream consumer or transform")
             # A shared descendant could receive the same delegated endpoint
             # from an unrelated caller while the task is active. Static wiring
             # alone would hide that alias behind one physical stream actor.

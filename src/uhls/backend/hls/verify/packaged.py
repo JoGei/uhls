@@ -21,7 +21,7 @@ from uhls.backend.hls.rtl.lower import parse_reset_spec
 from uhls.backend.hls.rtl.verilog import emit_uglir_to_verilog
 from uhls.backend.hls.rtl.verilator import _collect_verilog_support_assets
 from uhls.backend.hls.sched.regions import procedure_regions
-from uhls.backend.hls.streams import BoundedStreamLoop, bounded_stream_loop_contracts
+from uhls.backend.hls.streams import BoundedStreamLoop, bounded_stream_loop_contracts, stream_type
 from uhls.backend.hls.uhir import UHIRDesign, format_uhir, parse_uhir
 from uhls.backend.hls.uglir import UGLIRDesign, format_uglir, parse_uglir, validate_uglir_for_rtl
 from uhls.backend.hls.uglir.composition import lower_function_definitions
@@ -50,7 +50,8 @@ def validate_stream_package(component_name: str, payload: dict, *, library_root:
     """
     contract = validate_callable_component(component_name, payload, {component_name: payload})
     stream = contract.get("stream")
-    if not isinstance(stream, dict) or stream.get("profile") != "bounded_consumer_v1":
+    profiles = {"bounded_consumer_v1": "consumer", "bounded_transform_v1": "transform"}
+    if not isinstance(stream, dict) or stream.get("profile") not in profiles:
         raise ValueError(f"imported stream '{component_name}' requires recognized bounded leaf generated evidence")
     evidence = stream["evidence"]
     if contract["services"] or contract["memory"] or contract["effects"]["memory"] != "none":
@@ -125,12 +126,24 @@ def validate_stream_package(component_name: str, payload: dict, *, library_root:
     if len(loops) != 1:
         raise ValueError("packaged stream evidence requires one canonical bounded leaf loop")
     loop = next(iter(loops.values()))
-    if loop.kind != "consumer" or loop.bound != stream["bound"]:
+    if loop.kind != profiles[stream["profile"]] or loop.bound != stream["bound"]:
         raise ValueError("packaged stream role or bound does not match its actual retained loop")
     nodes = {node.id: node for region in regions for node in region.nodes}
-    pop = nodes[loop.pop_id]
-    if pop.operands != (stream["parameter"],) or pop.result_type != stream["element_type"]:
-        raise ValueError("packaged stream endpoint metadata does not match the actual pop")
+    if loop.kind == "consumer":
+        pop = nodes[loop.pop_id]
+        if pop.operands != (stream["parameter"],) or pop.result_type != stream["element_type"]:
+            raise ValueError("packaged stream endpoint metadata does not match the actual pop")
+    else:
+        parameters = []
+        for name, kind in expected_params:
+            endpoint = stream_type(kind)
+            if endpoint is None:
+                raise ValueError("packaged transform requires stream-only parameters")
+            parameters.append({"name": name, "direction": endpoint[0], "element_type": endpoint[1]})
+        events = [{"operation": operation, "parameter": parameter}
+                  for _node, operation, parameter in loop.stream_events]
+        if parameters != stream["parameters"] or events != stream["events"]:
+            raise ValueError("packaged stream endpoint directions or joint event order do not match its actual retained loop")
     definitions = lower_function_definitions(fsm, components)
     if set(definitions) != {proc} or format_uglir(parse_uglir(format_uglir(definitions[proc]))) != evidence["uglir"]:
         raise ValueError("packaged stream local µglIR does not reproduce its validated FSM and primitive bindings")

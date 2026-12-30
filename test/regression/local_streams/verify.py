@@ -130,7 +130,8 @@ def check_case(case: ProofCase, output: Path, *, algorithm="asap", encoding="bin
     return fsm, design, library, model, safety, completion
 
 
-def compare_eager_rtl(case: ProofCase, fsm, design, library, output: Path, *, spin="spin", external_only=False):
+def compare_eager_rtl(case: ProofCase, fsm, design, library, output: Path, *, spin="spin", external_only=False,
+                      simulation_steps=100000):
     """Compare reset-free edges, optionally restricting taps to composition signals."""
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -141,7 +142,7 @@ def compare_eager_rtl(case: ProofCase, fsm, design, library, output: Path, *, sp
     executable = shutil.which(spin)
     if executable is None:
         raise RuntimeError(f"SPIN unavailable: {spin}")
-    simulation = subprocess.run([str(Path(executable).absolute()), "-u100000", str(model_path)], cwd=output,
+    simulation = subprocess.run([str(Path(executable).absolute()), f"-u{simulation_steps}", str(model_path)], cwd=output,
                                 capture_output=True, text=True, timeout=30)
     (output / "model_trace.txt").write_text(simulation.stdout)
     (output / "model_trace.stderr").write_text(simulation.stderr)

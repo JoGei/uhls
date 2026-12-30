@@ -147,20 +147,48 @@ def validate_callable_contract(contract: dict) -> dict:
 
 def _validate_stream_contract(contract: dict, params: dict[str, str]) -> None:
     """Validate portable evidence shape; physical verification also checks files."""
-    stream = _object(contract["stream"],
-                     {"version", "profile", "parameter", "element_type", "bound", "evidence"},
-                     "callable stream")
+    raw = contract["stream"]
+    profile = raw.get("profile") if isinstance(raw, dict) else None
+    fields = {"version", "profile", "bound", "evidence"}
+    fields.update({"parameters", "events"} if profile == "bounded_transform_v1" else {"parameter", "element_type"})
+    stream = _object(raw, fields, "callable stream")
     if (type(stream["version"]) is not int or stream["version"] != 1
-            or stream["profile"] != "bounded_consumer_v1"):
-        raise ValueError("callable stream requires bounded_consumer_v1 version=1")
+            or profile not in {"bounded_consumer_v1", "bounded_transform_v1"}):
+        raise ValueError("callable stream requires bounded_consumer_v1 or bounded_transform_v1 version=1")
     if contract["services"] or contract["memory"] or contract["effects"]["memory"] != "none":
         raise ValueError("callable stream leaf profiles cannot contain services or memory")
-    parameter = _identifier(stream["parameter"], "callable stream parameter")
-    element = _type(stream["element_type"], "callable stream element")
-    if params != {parameter: f"istream<{element}>"} or contract["signature"]["return_type"] != element:
-        raise ValueError("callable stream profile requires one reader, its scalar sum result, and no services or memory")
+    if profile == "bounded_consumer_v1":
+        parameter = _identifier(stream["parameter"], "callable stream parameter")
+        element = _type(stream["element_type"], "callable stream element")
+        if params != {parameter: f"istream<{element}>"} or contract["signature"]["return_type"] != element:
+            raise ValueError("callable stream profile requires one reader, its scalar sum result, and no services or memory")
+    else:
+        parameters = stream["parameters"]
+        if not isinstance(parameters, list) or len(parameters) != 3:
+            raise ValueError("callable transform requires three signature-ordered stream parameters")
+        names, elements, expected_params = [], [], []
+        for parameter, direction in zip(parameters, ("in", "in", "out"), strict=True):
+            parameter = _object(parameter, {"name", "direction", "element_type"}, "callable transform parameter")
+            name = _identifier(parameter["name"], "callable transform parameter name")
+            element = _type(parameter["element_type"], "callable transform element")
+            if parameter["direction"] != direction or re.fullmatch(r"[iu][1-9][0-9]*", element) is None:
+                raise ValueError("callable transform requires two readers then one writer of scalar elements")
+            names.append(name)
+            elements.append(element)
+            expected_params.append((name, f"{'i' if direction == 'in' else 'o'}stream<{element}>"))
+        if len(set(names)) != 3 or len(set(elements)) != 1 or list(params.items()) != expected_params:
+            raise ValueError("callable transform parameters must match its ordered typed signature")
+        expected_events = [{"operation": operation, "parameter": name}
+                           for operation, name in zip(("pop", "pop", "push"), names, strict=True)]
+        if stream["events"] != expected_events:
+            raise ValueError("callable transform requires ordered pop/pop/push events with unit rates")
+        if re.fullmatch(r"[iu][1-9][0-9]*", contract["signature"]["return_type"]) is None:
+            raise ValueError("callable transform requires a scalar literal iteration-count result")
     if type(stream["bound"]) is not int or stream["bound"] < 0:
         raise ValueError("callable stream bound must be a nonnegative literal integer")
+    if profile == "bounded_transform_v1":
+        from uhls.backend.hls.streams import validate_transform_count_result
+        validate_transform_count_result(stream["bound"], contract["signature"]["return_type"])
     evidence = _object(stream["evidence"], {"fsm", "uglir", "components", "hdl_sha256"}, "callable stream evidence")
     if any(not isinstance(evidence[key], str) or not evidence[key].strip() for key in ("fsm", "uglir")):
         raise ValueError("callable stream evidence requires standalone FSM and local UGLIR text")
@@ -390,9 +418,9 @@ def export_callable_library(
     if any(endpoint_types(signature) for signature in signatures.values()):
         stream_loops = bounded_stream_loop_contracts(design, groups)
         if (len(groups) != 1 or len(stream_loops) != 1
-                or next(iter(stream_loops.values())).kind != "consumer"
+                or next(iter(stream_loops.values())).kind not in {"consumer", "transform"}
                 or any("import_component" in signature for signature in signatures.values())):
-            raise ValueError("stream callable export requires one standalone source-defined bounded leaf consumer")
+            raise ValueError("stream callable export requires one standalone source-defined bounded leaf consumer or transform")
     definitions = lower_function_definitions(design, component_library)
     support_library = deepcopy(component_library)
     for component in support_library.values():
@@ -562,7 +590,16 @@ def export_callable_library(
                 },
             }
             stream = component["callable"]["stream"]
-            stream.update(parameter=signature["params"][0], element_type=signature["return_type"])
+            if loop.kind == "transform":
+                from uhls.backend.hls.streams import stream_type
+                stream.update(
+                    profile="bounded_transform_v1",
+                    parameters=[{"name": name, "direction": stream_type(type_name)[0], "element_type": stream_type(type_name)[1]}
+                                for name, type_name in zip(signature["params"], signature["param_types"], strict=True)],
+                    events=[{"operation": operation, "parameter": parameter} for _, operation, parameter in loop.stream_events],
+                )
+            else:
+                stream.update(parameter=signature["params"][0], element_type=signature["return_type"])
     local_names = {keys[procedure] for procedure in definitions}
     for name, component in components.items():
         if name not in local_names:

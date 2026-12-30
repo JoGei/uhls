@@ -281,6 +281,7 @@ def export_hierarchical_stream_model(design, *, component_library, environment="
         physical_loop = nodes[loop.loop_id].attributes.get("packaged_node_id", loop.loop_id)
         observed.update((f"loop_state_{physical_loop}_q", f"selected_{physical_loop}_q"))
         events = (loop.pop_id, getattr(loop, "load_id", None), getattr(loop, "push_id", None))
+        events += tuple(event[0] for event in getattr(loop, "stream_events", ()))
         observed.update(f"completed_{nodes[node_id].attributes.get('packaged_node_id', node_id)}_q"
                         for node_id in events if node_id is not None)
         physical_regions = [next(node for node in region.nodes if node.attributes.get("role") == "source")

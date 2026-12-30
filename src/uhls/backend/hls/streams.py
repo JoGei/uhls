@@ -18,7 +18,7 @@ class StreamConnection:
 
 @dataclass(frozen=True)
 class BoundedStreamLoop:
-    """Derived facts for retained memory-producer and accumulating consumer loops.
+    """Derived facts for retained producer, accumulator and transform loops.
 
     These facts describe actual operations, not optional saved trip-count
     annotations. The induction value starts at zero and increases by one; its
@@ -41,15 +41,24 @@ class BoundedStreamLoop:
     load_id: str | None = None
     push_id: str | None = None
     predicate_id: str | None = None
+    stream_events: tuple[tuple[str, str, str], ...] = ()
+
+
+def validate_transform_count_result(bound: int, result_type: str) -> None:
+    """The scalar transform result is the exact count, not a wrapped literal."""
+    kind = re.fullmatch(r"([iu])([1-9][0-9]*)", result_type or "")
+    if (type(bound) is not int or bound < 0 or kind is None
+            or bound.bit_length() > int(kind[2]) - int(kind[1] == "i")):
+        raise ValueError(f"bounded stream transform iteration count {bound} is not representable by return type '{result_type}'")
 
 
 def bounded_stream_loop_contracts(design, groups=None) -> dict[str, BoundedStreamLoop]:
     """Validate the first stream-loop profile from canonical region contents.
 
-    A parent forks one dedicated one-reader accumulator. A memory-producer
-    parent may feed the accumulator from its own addressed-load/push loop.
-    All loops use index=0, index<literal_bound, index+=1, with ordered
-    blocking stream events.
+    A parent forks one dedicated leaf: either a one-reader accumulator or a
+    two-reader/one-writer scalar transform. A memory-producer parent may feed
+    the accumulator from its own addressed-load/push loop. All loops use
+    index=0, index<literal_bound, index+=1, with ordered blocking stream events.
     Token counts in the parent deliberately need not match: underfeeding and
     an early join remain synthesizable deadlocks for verification to diagnose.
     """
@@ -68,7 +77,7 @@ def bounded_stream_loop_contracts(design, groups=None) -> dict[str, BoundedStrea
     if not loops and not imported_consumers:
         return {}
     if len(loops) > 2 or len({proc for proc, _, _ in loops}) != len(loops):
-        raise ValueError("stream synthesis supports one nonnested literal-bound consumer loop and an optional memory-producer loop")
+        raise ValueError("stream synthesis supports one nonnested literal-bound consumer or transform loop and an optional memory-producer loop")
     if any(node.opcode == "branch" for owned in groups.values() for region in owned for node in region.nodes):
         raise ValueError("bounded stream loops do not support branches")
     loop_procedures = {proc for proc, _, _ in loops}
@@ -76,10 +85,10 @@ def bounded_stream_loop_contracts(design, groups=None) -> dict[str, BoundedStrea
         raise ValueError("bounded stream loops require straight-line procedures outside the bounded producer and leaf")
     contracts = {loop.id: _bounded_stream_loop_contract(proc, members, loop, stage=design.stage)
                  for proc, members, loop in loops}
-    consumers = [contract for contract in contracts.values() if contract.kind == "consumer"]
+    consumers = [contract for contract in contracts.values() if contract.kind in {"consumer", "transform"}]
     producers = [contract for contract in contracts.values() if contract.kind == "producer"]
     if len(consumers) + len(imported_consumers) != 1 or len(producers) > 1:
-        raise ValueError("bounded stream loops require one consumer and at most one memory producer")
+        raise ValueError("bounded stream loops require one consumer or transform and at most one memory producer")
     # A separately compiled leaf has no incoming call in its compilation unit.
     # Its actual loop is still validated above; exporting it does not invent a
     # parent or replace its blocking stream events with an atomic call summary.
@@ -93,6 +102,9 @@ def bounded_stream_loop_contracts(design, groups=None) -> dict[str, BoundedStrea
     if len(calls) != 1 or calls[0][1].attributes.get("async_fork") is not True:
         raise ValueError(f"bounded stream loop '{consumer_id}' requires one dedicated fork from a straight-line parent or memory producer")
     if producers:
+        leaf_profile = consumers[0].kind if consumers else imported_consumers[consumer_id]["profile"]
+        if leaf_profile not in {"consumer", "bounded_consumer_v1"}:
+            raise ValueError("bounded memory producer requires the single-reader consumer profile")
         producer = producers[0]
         if calls[0][0] != producer.procedure_id:
             raise ValueError("bounded memory producer must directly fork its stream consumer")
@@ -126,10 +138,18 @@ def _bounded_stream_loop_contract(proc, members, loop, *, stage):
     owned = local_streams(source)
     endpoints = endpoint_types(source)
     readers = {name: kind for name, kind in endpoints.items() if stream_type(kind)[0] == "in"}
-    kind = "producer" if owned else "consumer"
+    kind = "producer" if owned else "transform" if len(endpoints) > 1 else "consumer"
     if kind == "consumer":
         if len(readers) != 1 or len(endpoints) != 1:
             reject("requires one formal reader endpoint and no private stream storage")
+    elif kind == "transform":
+        signature = tuple(zip(source.attributes.get("params", ()), source.attributes.get("param_types", ()), strict=True))
+        endpoint_kinds = tuple(stream_type(type_name) for _, type_name in signature)
+        if (len(signature) != 3 or len(endpoints) != 3
+                or any(endpoint is None for endpoint in endpoint_kinds)
+                or tuple(endpoint[0] for endpoint in endpoint_kinds) != ("in", "in", "out")
+                or len({endpoint[1] for endpoint in endpoint_kinds}) != 1):
+            reject("requires two reader formals followed by one writer of the same element type")
     elif len(owned) != 1 or len(endpoints) != 2 or source.attributes.get("entry") is not True:
         reject("requires one entry-owned FIFO and no external stream endpoints")
     node_regions = {node.id: region.id for region in members for node in region.nodes}
@@ -248,7 +268,38 @@ def _bounded_stream_loop_contract(proc, members, loop, *, stage):
         return BoundedStreamLoop(proc, loop.id, header_id, body_id, induction.id,
                                  increment.id, condition.id, None, None, None, bound,
                                  induction_type, kind="producer", load_id=load.id, push_id=push.id,
-                                 predicate_id=predicate.id if predicate is not None else None)
+                                 predicate_id=predicate.id if predicate is not None else None,
+                                 stream_events=((push.id, "push", push.operands[0]),))
+    if kind == "transform":
+        # Communication order is joint across ports. Scalar payload operations
+        # retain normal allocation/scheduling legality and are not recognized as
+        # a special addition/subtraction stream primitive.
+        from .sched.hierarchy import PURE_SCALAR_OPS
+
+        body_ops = operations(body)
+        events = [node for node in body_ops if is_stream_operation(node)]
+        body_source = next(node for node in body.nodes if node.attributes.get("role") == "source")
+        order = body_source.attributes.get("effect_order")
+        by_id = {node.id: node for node in events}
+        if not isinstance(order, tuple) or len(order) != 3 or set(order) != set(by_id):
+            reject("requires exactly three ordered stream events per iteration")
+        ordered = [by_id[node_id] for node_id in order]
+        expected = tuple(zip(("pop", "pop", "push"), (name for name, _ in signature), strict=True))
+        if tuple((node.opcode, node.operands[0] if node.operands else None) for node in ordered) != expected:
+            reject("requires the joint event order pop first reader, pop second reader, push writer")
+        if any(node.opcode not in PURE_SCALAR_OPS and node.id not in by_id for node in body_ops):
+            reject("requires a pure scalar payload DAG without memory, calls, carries, or nested control")
+        returns = [node for node in operations(members[0]) if node.opcode == "ret"]
+        if (len(returns) != 1 or len(returns[0].operands) != 1
+                or literal(returns[0].operands[0], source.attributes.get("return_type")) != bound
+                or {node.id for node in operations(members[0])} != {loop.id, returns[0].id}):
+            reject("must return its literal iteration bound after the loop")
+        validate_transform_count_result(bound, source.attributes.get("return_type"))
+        return BoundedStreamLoop(proc, loop.id, header_id, body_id, induction.id,
+                                 increment.id, condition.id, None, None, None, bound,
+                                 induction_type, kind="transform", push_id=ordered[-1].id,
+                                 predicate_id=predicate.id if predicate is not None else None,
+                                 stream_events=tuple((node.id, node.opcode, node.operands[0]) for node in ordered))
     accumulator = next(node for node in carries if node is not induction)
     pops = [node for node in operations(body) if node.opcode == "pop"]
     if len(pops) != 1 or pops[0].operands != (next(iter(readers)),):
@@ -273,7 +324,8 @@ def _bounded_stream_loop_contract(proc, members, loop, *, stage):
         reject("must return its final accumulator through the loop exit export")
     return BoundedStreamLoop(proc, loop.id, header_id, body_id, induction.id,
                              increment.id, condition.id, accumulator.id, accumulation.id,
-                             pop.id, bound, induction_type, predicate_id=predicate.id if predicate is not None else None)
+                             pop.id, bound, induction_type, predicate_id=predicate.id if predicate is not None else None,
+                             stream_events=((pop.id, "pop", pop.operands[0]),))
 
 
 def stream_type(type_name: object) -> tuple[str, str] | None:

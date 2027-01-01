@@ -10,7 +10,18 @@ class TypeRef:
     """One source-level type reference."""
 
     name: str
-    array_size: int | None = None
+    array_size: int | Expr | None = None
+    inner_dimensions: tuple[int | Expr | None, ...] = ()
+    omitted_outer: bool = False
+
+    @property
+    def is_array(self) -> bool:
+        return self.array_size is not None or self.omitted_outer
+
+    @property
+    def shape(self) -> tuple[int | Expr | None, ...]:
+        """Source dimensions, outermost first; empty for non-array types."""
+        return (self.array_size, *self.inner_dimensions) if self.is_array else ()
 
 
 @dataclass(frozen=True)
@@ -67,6 +78,11 @@ class ArrayRef(Expr):
 
     name: str
     index: Expr
+    extra_indices: tuple[Expr, ...] = ()
+
+    @property
+    def indices(self) -> tuple[Expr, ...]:
+        return (self.index, *self.extra_indices)
 
 
 @dataclass(frozen=True)
@@ -83,6 +99,13 @@ class CastExpr(Expr):
 
     type: TypeRef
     value: Expr
+
+
+@dataclass(frozen=True)
+class SizeofExpr(Expr):
+    """An unevaluated expression or fixed type whose byte size is constant."""
+
+    operand: Expr | TypeRef
 
 
 @dataclass(frozen=True)
@@ -138,6 +161,11 @@ class ArrayAssign(Stmt):
     target: str
     index: Expr
     value: Expr
+    extra_indices: tuple[Expr, ...] = ()
+
+    @property
+    def indices(self) -> tuple[Expr, ...]:
+        return (self.index, *self.extra_indices)
 
 
 @dataclass(frozen=True)

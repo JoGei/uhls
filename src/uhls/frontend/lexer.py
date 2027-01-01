@@ -16,6 +16,7 @@ KEYWORDS = {
     "int16_t",
     "int32_t",
     "return",
+    "sizeof",
     "true",
     "uint8_t",
     "uint16_t",

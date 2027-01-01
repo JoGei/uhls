@@ -60,10 +60,7 @@ class Parser:
                 while True:
                     param_type = self.parse_type()
                     param_name = self.expect("IDENT").text
-                    if self.match("["):
-                        size = int(self.expect("INT").text, 0)
-                        self.expect("]")
-                        param_type = ast.TypeRef(param_type.name, size)
+                    param_type = self.parse_array_dimensions(param_type)
                     params.append(ast.Param(param_name, param_type))
                     if not self.match(","):
                         break
@@ -109,17 +106,31 @@ class Parser:
     def parse_declaration(self) -> ast.Decl:
         type_ref = self.parse_type()
         name = self.expect("IDENT").text
-        if self.match("["):
-            size = int(self.expect("INT").text, 0)
-            self.expect("]")
-            type_ref = ast.TypeRef(type_ref.name, size)
+        type_ref = self.parse_array_dimensions(type_ref)
         init = None
         if self.match("="):
-            if type_ref.array_size is not None and self.peek().kind == "{":
+            if type_ref.is_array and self.peek().kind == "{":
                 init = self.parse_array_literal()
             else:
                 init = self.parse_expression()
         return ast.Decl(name, type_ref, init)
+
+    def parse_array_dimensions(self, type_ref: ast.TypeRef) -> ast.TypeRef:
+        dimensions: list[int | ast.Expr | None] = []
+        while self.match("["):
+            value = None if self.peek().kind == "]" else self.parse_expression()
+            dimensions.append(value.value if isinstance(value, ast.IntegerLiteral) else value)
+            self.expect("]")
+        if not dimensions:
+            return type_ref
+        return ast.TypeRef(type_ref.name, dimensions[0], tuple(dimensions[1:]), dimensions[0] is None)
+
+    def parse_indices(self) -> tuple[ast.Expr, ...]:
+        indices: list[ast.Expr] = []
+        while self.match("["):
+            indices.append(self.parse_expression())
+            self.expect("]")
+        return tuple(indices)
 
     def parse_assignment(self) -> ast.Assign | ast.ArrayAssign:
         name = self.expect("IDENT").text
@@ -127,12 +138,11 @@ class Parser:
             return ast.Assign(name, ast.BinaryExpr("+", ast.VarRef(name), ast.IntegerLiteral(1)))
         if self.match("--"):
             return ast.Assign(name, ast.BinaryExpr("-", ast.VarRef(name), ast.IntegerLiteral(1)))
-        if self.match("["):
-            index = self.parse_expression()
-            self.expect("]")
+        indices = self.parse_indices()
+        if indices:
             self.expect("=")
             value = self.parse_expression()
-            return ast.ArrayAssign(name, index, value)
+            return ast.ArrayAssign(name, indices[0], value, indices[1:])
         self.expect("=")
         value = self.parse_expression()
         return ast.Assign(name, value)
@@ -173,6 +183,13 @@ class Parser:
         return expr
 
     def parse_unary(self) -> ast.Expr:
+        if self.match("sizeof"):
+            if self.peek().kind == "(" and self._starts_type(self.index + 1):
+                self.advance()
+                operand = self.parse_array_dimensions(self.parse_type())
+                self.expect(")")
+                return ast.SizeofExpr(operand)
+            return ast.SizeofExpr(self.parse_unary())
         if self.peek().kind in _UNARY_OPS:
             return ast.UnaryExpr(self.advance().kind, self.parse_unary())
         if self._is_cast():
@@ -205,10 +222,9 @@ class Parser:
                             break
                 self.expect(")")
                 return ast.CallExpr(name, args)
-            if self.match("["):
-                index = self.parse_expression()
-                self.expect("]")
-                return ast.ArrayRef(name, index)
+            indices = self.parse_indices()
+            if indices:
+                return ast.ArrayRef(name, indices[0], indices[1:])
             return ast.VarRef(name)
         if token.kind == "(":
             self.advance()
@@ -222,8 +238,8 @@ class Parser:
         elements: list[ast.Expr] = []
         if self.peek().kind != "}":
             while True:
-                elements.append(self.parse_expression())
-                if not self.match(","):
+                elements.append(self.parse_array_literal() if self.peek().kind == "{" else self.parse_expression())
+                if not self.match(",") or self.peek().kind == "}":
                     break
         self.expect("}")
         return ast.ArrayLiteral(elements)
@@ -266,6 +282,11 @@ class Parser:
         if self.tokens[index].kind not in _TYPE_KEYWORDS:
             return False
         return self.tokens[index + 1].kind == ")"
+
+    def _starts_type(self, index: int) -> bool:
+        while self.tokens[index].kind == "const":
+            index += 1
+        return self.tokens[index].kind in _TYPE_KEYWORDS
 
 
 def parse_program(source: str) -> ast.Program:

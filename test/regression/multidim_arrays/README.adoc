@@ -12,6 +12,17 @@ parameter. The large stride makes a `uint8_t` row index produce addresses above
 255, checking that address arithmetic widens before multiplication. The host
 supplies and receives a flat row-major list of 514 elements.
 
+`nested_loops.c` exercises canonical row/column loops with runtime trip counts
+over two `uint16_t[2][3]` local matrices. Every iteration invokes one shared
+helper twice, first with aliased arguments and then with distinct objects.
+The parent copies all twelve elements to an observable output array. An
+independent nested-list reference checks each element and the return value,
+including zero, partial, and full loop extents, narrow-element wrapping, and
+repeated invocations. RTL checks use ASAP/binary and ALAP/one-hot configurations,
+stall memory requests and acknowledgements, allow immediate acknowledgements,
+hold the top-level response under backpressure, and reset pending work. Structural
+checks require both call sites to reuse one helper instance.
+
 To inspect the generated artifacts, run from the repository root:
 
 [source,bash]

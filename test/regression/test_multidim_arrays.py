@@ -13,6 +13,9 @@ from uhls.middleend.uir import ArrayType, format_module, parse_module, verify_mo
 
 
 FIXTURE = Path(__file__).with_name("multidim_arrays") / "multidim_arrays.c"
+LOOP_FIXTURE = FIXTURE.with_name("nested_loops.c")
+LOOP_VECTORS = tuple((seed, rows, columns) for seed in (0, 7, 65535, 0xffffffff)
+                     for rows, columns in product((0, 1, 2), (0, 1, 3)))
 VECTORS = tuple((seed, row, column) for seed in (0, 7, 65535, 0xffffffff)
                 for row, column in product(range(2), range(3)))
 EXTERNAL_COLUMNS = 257
@@ -37,6 +40,26 @@ def reference(seed, row, column):
     return aliased + distinct + sum(map(sum, tile)) + 3 * sum(map(sum, copied))
 
 
+def loop_reference(seed, rows, columns):
+    """Independent nested objects, including both helper aliasing modes."""
+    tile = [[(seed + offset) & 65535 for offset in (0, 1, 2)],
+            [(seed + offset) & 65535 for offset in (10, 11, 12)]]
+    copied = [[101, 103, 107], [109, 113, 127]]
+    total = 0
+    for row in range(rows):
+        for column in range(columns):
+            tile[row][column] = (tile[row][column] + seed + row * 17 + column * 3 + 65530) & 65535
+            aliased = 2 * tile[row][column]
+            copied[row][column] = (tile[row][column] + seed + row * 5 + column * 11 + 257) & 65535
+            distinct = tile[row][column] + copied[row][column]
+            total += aliased + 3 * distinct
+    total += sum(value * weight for values, weights in zip(tile, ((1, 2, 3), (5, 7, 11)))
+                 for value, weight in zip(values, weights))
+    total += sum(value * weight for values, weights in zip(copied, ((13, 17, 19), (23, 29, 31)))
+                 for value, weight in zip(values, weights))
+    return total & 0xffffffff, tile, copied
+
+
 def checked_module(source):
     module = verify_module(lower_source_to_uir(source), require_ssa=True)
     text = format_module(module)
@@ -47,6 +70,29 @@ def checked_module(source):
 
 
 class MultidimensionalArraySourceTests(unittest.TestCase):
+    def test_nested_runtime_loops_share_helper_and_preserve_every_element(self):
+        module = checked_module(LOOP_FIXTURE.read_text())
+        function = module.get_function("multidim_loops")
+        self.assertEqual(function.local_arrays, {
+            "multidim_loops$tile": {"element_type": "u16", "size": 6},
+            "multidim_loops$copy": {"element_type": "u16", "size": 6},
+        })
+        state = ExecutionState()
+        previous = None
+        for seed, rows, columns in LOOP_VECTORS + tuple(reversed(LOOP_VECTORS)):
+            with self.subTest(seed=seed, rows=rows, columns=columns):
+                expected, tile, copied = loop_reference(seed, rows, columns)
+                result = run_uir(function, [seed, rows, columns], arrays={"observed": [0xdeadbeef] * 12},
+                                 module=module, state=state)
+                self.assertEqual(result.return_value, expected)
+                snapshot = result.state.memory.snapshot()
+                self.assertEqual(snapshot["multidim_loops$tile"], tile[0] + tile[1])
+                self.assertEqual(snapshot["multidim_loops$copy"], copied[0] + copied[1])
+                self.assertEqual(snapshot["observed"], tile[0] + copied[0] + tile[1] + copied[1])
+                slot = state.memory.arrays["multidim_loops$tile"]
+                self.assertIsNot(slot, previous)
+                previous = slot
+
     def test_partial_initializers_aliases_and_repeated_invocations(self):
         module = checked_module(FIXTURE.read_text())
         top = module.get_function("multidim_arrays")

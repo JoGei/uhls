@@ -7,7 +7,7 @@
 .tldr:
 [quote]
 ____
-µIR is the single canonical IR of µhLS: typed, block-based, scalar-SSA, with explicit control flow, addressed memory via `load` / `store`, and blocking stream transfers via `pop` / `push`. Frontends lower directly to `.uir`; modular HLS retains supported direct calls, while the frontend/testbench subset additionally permits function-local arrays and `print`.
+µIR is the single canonical IR of µhLS: typed, block-based, scalar-SSA, with explicit control flow, addressed memory via `load` / `store`, and blocking stream transfers via `pop` / `push`. Frontends lower directly to `.uir`; modular HLS retains supported direct calls and function-local arrays. The integrated testbench subset additionally permits `print`.
 ____
 
 == Overview
@@ -279,6 +279,35 @@ Rules:
 * `T` is a scalar element type
 * local arrays are addressable memory objects and may be used by `load`, `store`, and array-valued call operands
 
+The declaration establishes an object identity and size, not initial contents.
+Initialization is represented by explicit stores in basic blocks. For example,
+the partial µC initializer `uint32_t A[3] = {value};` lowers to a declaration
+plus stores of `value`, zero, and zero at the original declaration's execution
+point. Reaching those stores again repeats initialization; the prologue itself
+does not execute stores or clear memory.
+
+Each local declaration denotes one physical object owned by its function
+instance throughout capacity-one invocations. Distinct local objects, including identically named
+objects in different functions, remain distinct. Invocation-local contents
+are undefined until explicitly written during that invocation; neither reset
+nor admission implicitly initializes the array. Residual physical bits are
+not persistent source-level state. This describes undefined element values,
+not undefined behavior for the entire program; otherwise required effects and
+control ordering remain in force.
+
+An ordinary blocking call may pass a local array to a compatible whole-array
+parameter, including an imported helper. Repeated actual arguments alias the
+same object, and nested forwarding preserves that identity. The caller retains
+ownership while the callee borrows access. The implemented synthesis profile
+supports fixed one-dimensional extents of `1..0xffffffff` elements (the `u32`
+address limit) and byte-sized integer elements;
+it excludes concurrent array borrowing through `fork` and callable export of
+functions that own local arrays. Each executed index must be within the
+declared bounds; no wrapping-address semantics is implied.
+The current SPIN hierarchy extractor rejects every procedure owning local
+arrays, including a procedure that also accesses external memory, until the
+private storage is represented in the communication model.
+
 === Function-local FIFOs
 
 A finite FIFO is declared before the first basic block:
@@ -537,8 +566,9 @@ calls. Each loop has a single entry, latch, and header-controlled exit, and may
 contain nested loops, branches, and calls. Iterations do not overlap. Functions
 require one final return. Early/multiple returns, loop-body exits, additional
 latches, and irreducible loops violate the canonical synthesis contract and
-are rejected. Addressed array parameters use the modular memory request/response
-profile. Legacy intermediate artifacts remain readable through
+are rejected. Addressed array parameters and instance-owned local arrays use
+the modular memory request/response profile; local objects remain inside the
+composition and do not become top-level memory ports. Legacy intermediate artifacts remain readable through
 their existing stage contracts. See
 xref:uhls_modular_synth_spec.adoc[the modular synthesis revision] for the complete
 target and later implementation gates.

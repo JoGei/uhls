@@ -119,6 +119,19 @@ Supported memory object types:
 * `T[]` for unsized array parameters of scalar element type `T`
 * `T[N]` for fixed-size arrays of scalar element type `T` and positive extent `N`
 
+These are flat memory types. A multidimensional source declaration such as
+`uint16_t A[2][3]` lowers to `u16[6]`; µIR does not add a nested array type or
+retain dimension/rank metadata. Source calls are checked for exact element type
+and shape before lowering. µIR and callable-library signatures expose the
+flattened extent only, so they cannot reconstruct or validate the original
+source shape. No layout conversion or transposition is implied.
+Constant-expression dimensions and an initializer-inferred outermost local
+dimension are resolved before this representation is created. Source `sizeof`
+queries lower to `u32` byte constants; they introduce no µIR opcode, memory
+access, or runtime shape calculation. The source frontend rejects bare array
+parameter `sizeof` rather than assigning a pointer-size meaning to this ABI.
+Unevaluated operands contribute no executed calls or call-graph dependencies.
+
 Supported stream endpoint types:
 
 * `istream<T>` for a reader parameter
@@ -211,6 +224,15 @@ where:
 * `idx` is an integer scalar
 * `v` has type `T`
 
+Multidimensional source indexing lowers to this same single-index form in
+row-major order. For `A[2][3]`, `A[i][j]` accesses offset `i * 3 + j`, with
+indices widened to `u32` before the stride arithmetic. The source requires
+full-rank accesses and in-bounds indices for every dimension, with total extent
+at most `0xffffffff`; no runtime bounds checks are inserted. A flat offset that
+falls within the object does not validate an out-of-bounds source dimension.
+Host memory contents use the same flat row-major order; nested host arrays are
+not part of this ABI.
+
 === Blocking stream instructions
 
 * `x:T = pop endpoint`
@@ -285,6 +307,10 @@ the partial µC initializer `uint32_t A[3] = {value};` lowers to a declaration
 plus stores of `value`, zero, and zero at the original declaration's execution
 point. Reaching those stores again repeats initialization; the prologue itself
 does not execute stores or clear memory.
+Multidimensional declarations flatten to the same prologue form, for example
+`local A[6]:u16` for `uint16_t A[2][3]`. Nested and brace-elided positional source
+initializers produce explicit row-major stores, including zero stores for
+omitted elements within each subobject. The source shape is not stored here.
 
 Each local declaration denotes one physical object owned by its function
 instance throughout capacity-one invocations. Distinct local objects, including identically named

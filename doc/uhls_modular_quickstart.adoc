@@ -124,11 +124,20 @@ The modular profile supports acyclic direct calls, canonical nested control,
 addressed memory and generated callable packages. It uses capacity-one
 invocations and nonoverlapping loop iterations. Functions require one final
 return; loops require one entry, one latch and one header-controlled exit.
-Early returns and loop-body exits are rejected. Fixed one-dimensional local
-arrays belong to their declaring function instance and support explicit
+Early returns and loop-body exits are rejected. Fixed local arrays belong to
+their declaring function instance and support explicit
 initialization, runtime indexing, and borrowing by ordinary source-built or
 imported helpers; see the
 xref:../test/regression/local_arrays/README.adoc[local arrays regression].
+Fixed multidimensional source arrays flatten row-major into the same storage
+and memory ABI. Bounds may be compile-time expressions, and a local positional
+initializer may infer an omitted outermost extent. `sizeof` is a compile-time
+byte count; runtime variable-length arrays remain unsupported.
+Accesses must supply an in-bounds index for every dimension,
+and source whole-array calls require identical shapes. Host memory remains
+flat, without automatic transposition or nested-array bindings. See the
+xref:../test/regression/multidim_arrays/README.adoc[multidimensional arrays regression]
+for source syntax and the saved-stage workflow.
 Exporting local-array owners and pipelined invocations remain unsupported.
 The current SPIN hierarchy extractor also rejects local-array owners; this
 storage support does not extend its finite stream proof model.

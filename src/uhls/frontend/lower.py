@@ -35,7 +35,7 @@ from .parser import parse_program
 from .sema import FunctionInfo, ProgramInfo, analyze_program, lowerable_type
 from .ssa import to_uir_function
 
-_UNARY_OP_MAP = {"-": "neg", "~": "not", "!": "not"}
+_UNARY_OP_MAP = {"-": "neg", "~": "not"}
 _BINARY_OP_MAP = {
     "+": "add",
     "-": "sub",
@@ -260,8 +260,12 @@ class _FunctionLowerer:
             operand = self.lower_expr(expr.operand, current)
             result_type = self.info.expr_types[id(expr)]
             temp = self.new_temp()
-            opcode = _UNARY_OP_MAP[expr.op]
-            current.instructions.append(UnaryOp(opcode, temp, result_type, operand))
+            if expr.op == "!":
+                operand_type = self.info.expr_types[id(expr.operand)]
+                current.instructions.append(CompareOp("eq", temp, operand, Literal(0, operand_type)))
+            else:
+                opcode = _UNARY_OP_MAP[expr.op]
+                current.instructions.append(UnaryOp(opcode, temp, result_type, operand))
             return Variable(temp, result_type)
         if isinstance(expr, ast.BinaryExpr):
             lhs = self.lower_expr(expr.lhs, current)
@@ -283,7 +287,7 @@ class _FunctionLowerer:
         raise ValueError(f"unsupported expression {expr!r}")
 
     def lower_array_index(self, name: str, indices: tuple[ast.Expr, ...], current: _BlockBuilder) -> object:
-        if len(indices) == 1:
+        if len(indices) == 1 and type_name(self.info.expr_types[id(indices[0])]) != "i1":
             return self.lower_expr(indices[0], current)
         # Widen before computing strides: a valid u8 row index can select a
         # flat element beyond 255. Each source index is evaluated exactly once.

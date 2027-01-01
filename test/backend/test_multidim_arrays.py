@@ -110,6 +110,7 @@ class MultidimensionalArrayHardwareTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("verilator"), "verilator is not available")
     def test_boolean_signed_and_casted_literal_indices_in_actual_rtl(self):
         source = """uint32_t md_indices(bool row, int8_t column) {
+            uint32_t line[2] = {5, 7};
             uint32_t grid[][sizeof(uint32_t) - 1] = {{11, 13, 17}, {23, 29, 31}};
             uint32_t cube[][1 + 1][sizeof(grid[0]) / sizeof(grid[0][0])] = {{{37, 41, 43}, {47, 53, 59}},
                                        {{61, 67, 71}, {73, 79, 83}}};
@@ -117,7 +118,8 @@ class MultidimensionalArrayHardwareTests(unittest.TestCase):
             uint32_t truncated = grid[(uint8_t)257][column];
             uint32_t nested = grid[(uint32_t)(uint8_t)257][column];
             uint32_t volume = cube[(uint8_t)257][row][column];
-            return dynamic + 3 * truncated + 5 * nested + 7 * volume;
+            return dynamic + 3 * truncated + 5 * nested + 7 * volume
+                 + 11 * line[row] + 13 * line[!2] + 17 * line[!0];
         }"""
         library, _ = _library_and_graph()
         fsm = _compile(self, lower_source_to_uir(source), library, top="md_indices",
@@ -134,7 +136,8 @@ class MultidimensionalArrayHardwareTests(unittest.TestCase):
                         for row in (0, 1):
                             for column in range(3):
                                 result = runner.invoke({"row_0": row, "column_0": column}, {})
-                                expected = grid[row][column] + 8 * grid[1][column] + 7 * selected_plane[row][column]
+                                expected = (grid[row][column] + 8 * grid[1][column] + 7 * selected_plane[row][column]
+                                            + 11 * [5, 7][row] + 13 * 5 + 17 * 7)
                                 self.assertEqual(result.return_value, expected,
                                                  (protocol, repeat, row, column))
                 finally:

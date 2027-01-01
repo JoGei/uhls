@@ -111,6 +111,26 @@ class MultidimensionalArrayFrontendTests(unittest.TestCase):
                 }}""")
                 self.assertEqual(run_uir(module.functions[0], module=module).return_value, expected)
 
+    def test_one_dimensional_boolean_indices_and_logical_not_use_zero_or_one(self):
+        for expression, index in (("true", 1), ("false", 0), ("(bool)3", 1),
+                                   ("!2", 0), ("!0", 1), ("!!2", 1), ("2 < 3", 1)):
+            for shape, suffix in (("[2]", ""), ("[2][1]", "[0]")):
+                with self.subTest(expression=expression, shape=shape):
+                    module = self.lower(f"""uint32_t top() {{
+                        uint32_t A{shape} = {{13, 29}};
+                        A[{expression}]{suffix} = 71;
+                        return A[0]{suffix} + 100 * A[1]{suffix};
+                    }}""")
+                    self.assertEqual(run_uir(module.functions[0], module=module).return_value,
+                                     71 + 100 * 29 if index == 0 else 13 + 100 * 71)
+        module = self.lower("""uint32_t top(uint32_t x, bool row) {
+            uint32_t A[2] = {13, 29}; return A[row] + A[!x];
+        }""")
+        for x in (0, 1, 2, 0xffffffff):
+            for row in (0, 1):
+                self.assertEqual(run_uir(module.functions[0], [x, row], module=module).return_value,
+                                 (13, 29)[row] + (29 if x == 0 else 13))
+
     def test_source_calls_reject_shape_and_element_type_mismatch_before_flattening(self):
         for declaration in ("uint8_t A[3][2]", "uint8_t A[6]", "uint8_t A[1][6]",
                             "int8_t A[2][3]", "uint16_t A[2][3]"):

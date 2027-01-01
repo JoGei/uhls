@@ -40,6 +40,27 @@ fsm.uhir
 
 instead of lowering directly from FSMD to one HDL syntax.
 
+== Generated Function Modules
+
+A `µglIR` design can contain a flat catalog of generated module definitions.
+Verilog lowering emits the root and every definition once, retaining explicit
+instances and named port connections. It validates generated interfaces before
+emission and rejects cyclic instantiation. Scheduling, invocation ownership,
+and routing must already be represented structurally; the emitter does not
+reconstruct or flatten the call graph.
+
+Verilator dependency collection traverses the root and all definitions for
+foreign primitive HDL sources. Generated definitions are supplied by the
+emitted RTL itself. Existing OBI/Wishbone adapters surround the composition;
+inter-function requests and completions use the direct hardware handshake.
+The source profile supports capacity-one procedures, canonical branches and
+loops, and addressed memory transactions with shared whole-array arguments.
+Generated callable packages support bodyless imports and preserve shared
+dependencies. Local FIFO and stream-bearing modules follow the bounded profiles
+in xref:uhls_stream_io_spec.adoc[the stream I/O specification]. Pipelined
+invocations remain outside the supported profile; see
+xref:uhls_modular_synth_spec.adoc[the modular synthesis specification].
+
 == Parameterized Foreign Modules
 
 The shared component library may describe one foreign HDL module in two layers:
@@ -590,9 +611,9 @@ integration-grade bus subsystem.
 
 == Memory Interface Interpretation
 
-The current state of the design does not yet require a fixed system-level memory
-ownership contract, because the FSMD/core does not care who provides the memory
-behind a read/write interface.
+Storage may be supplied by an external responder or a wrapper. Modular ports
+define transaction acceptance and completion independently of that choice;
+the slave RAM adapters require exclusive accelerator ownership while active.
 
 That means:
 
@@ -608,7 +629,29 @@ composition, while `rtl` stays focused on HDL emission from a fully formed
 
 For `--wrap=none --protocol=memory`, the RTL result is the bare core.
 
-In this mode, top-level `memref<T>` objects are exposed as raw memory bundles.
+For newly synthesized modular designs, top-level `memref<T>` objects expose
+`mem_A_req_valid/req_ready`, `mem_A_resp_valid/resp_ready`, `mem_A_addr`,
+`mem_A_write`, `mem_A_wdata`, `mem_A_be`, and `mem_A_rdata` for an object `A`.
+Requests carry unsigned 32-bit element indices and byte enables. Each physical
+port permits one outstanding access, including acceptance and completion on
+the same edge when empty. Request payload and response payload remain stable
+through their respective stalls. Shared callees forward captured memory-object
+bindings; transaction ownership is retained until response transfer.
+
+The OBI/Wishbone slave adapters provide wrapper-owned RAM for 32-bit elements,
+register responses, and block host access to those memory windows while the
+accelerator is active or starting. Bare memory channels also permit other
+byte-sized element widths. Accepted stores are not rolled back by reset;
+external memory and requester state require coordinated reset or quiescence.
+Each wrapper memory window owns distinct storage. The RTL runner diagnoses
+aliased host arrays bound to separate top-level windows, arrays larger than
+their declared windows, and overlapping window layouts. Copyback retains the
+host array's original length. Aliased formals inside the synthesized call graph
+route correctly to the same captured top-level object.
+
+The following raw fixed-latency bundle contract describes legacy artifacts
+without the modular callable marker. Their top-level `memref<T>` objects are
+exposed as raw memory bundles.
 
 For a memory `A`, the first-version bare core interface is:
 

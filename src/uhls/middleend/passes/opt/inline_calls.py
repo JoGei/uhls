@@ -25,6 +25,9 @@ from uhls.middleend.uir import (
     PrintOp,
     ReturnOp,
     StoreOp,
+    PopOp,
+    StreamType,
+    PushOp,
     UnaryOp,
     Variable,
     normalize_type,
@@ -44,6 +47,9 @@ def inline_calls(
     pass_args: tuple[str, ...] = (),
 ) -> Module:
     """Inline direct calls between module-local µIR functions."""
+    if any(op.opcode in {"fork", "join"} for function in module.functions
+           for block in function.blocks for op in block.instructions):
+        raise InlineError("inlining task-containing modules is unsupported; preserve fork/join ownership")
     requested_callers, requested_callees = _inline_selectors(pass_args)
     requested_caller_set = set(requested_callers)
     requested_callee_set = set(requested_callees)
@@ -146,6 +152,8 @@ def _inline_call_site(
     call = block.instructions[instruction_index]
     if not isinstance(call, CallOp):
         raise InlineError("inline target is not a call instruction")
+    if callee.local_streams:
+        raise InlineError(f"inlining function '{callee.name}' with owned local streams is unsupported")
 
     if len(call.operands) != len(callee.params):
         raise InlineError(
@@ -159,13 +167,32 @@ def _inline_call_site(
         terminator=deepcopy(block.terminator),
     )
 
+    # The original outgoing edges now leave the continuation. Its successors'
+    # phis must select the same values on those renamed predecessor edges,
+    # including a loop backedge or either arm of a conditional terminator.
+    successors: set[str] = set()
+    if isinstance(continuation.terminator, BranchOp):
+        successors.add(continuation.terminator.target)
+    elif isinstance(continuation.terminator, CondBranchOp):
+        successors.update((continuation.terminator.true_target, continuation.terminator.false_target))
+    for successor in function.blocks:
+        if successor.label not in successors:
+            continue
+        for instruction in successor.instructions:
+            if not isinstance(instruction, PhiOp):
+                break
+            instruction.incoming = [
+                replace(incoming, pred=continuation.label) if incoming.pred == block.label else incoming
+                for incoming in instruction.incoming
+            ]
+
     block.instructions = block.instructions[:instruction_index]
     block.terminator = BranchOp(f"{prefix}_{callee.entry}")
 
     name_map: dict[str, str] = {}
     array_map: dict[str, str] = {}
     for param in callee.params:
-        if isinstance(normalize_type(param.type), ArrayType):
+        if isinstance(normalize_type(param.type), (ArrayType, StreamType)):
             continue
         name_map[param.name] = f"{prefix}_{param.name}"
     for local_name, spec in callee.local_arrays.items():
@@ -185,7 +212,7 @@ def _inline_call_site(
         if callee_block.label == callee.entry:
             for param, operand in zip(callee.params, call.operands, strict=True):
                 param_type = normalize_type(param.type)
-                if isinstance(param_type, ArrayType):
+                if isinstance(param_type, (ArrayType, StreamType)):
                     array_map[param.name] = _operand_name(operand)
                     continue
                 target = name_map[param.name]
@@ -261,6 +288,16 @@ def _clone_instruction(
         return StoreOp(
             array_map.get(instruction.array, instruction.array),
             _rewrite_operand(instruction.index, name_map, array_map),
+            _rewrite_operand(instruction.value, name_map, array_map),
+        )
+    if isinstance(instruction, PopOp):
+        return PopOp(
+            name_map[instruction.dest], instruction.type,
+            array_map.get(instruction.endpoint, instruction.endpoint),
+        )
+    if isinstance(instruction, PushOp):
+        return PushOp(
+            array_map.get(instruction.endpoint, instruction.endpoint),
             _rewrite_operand(instruction.value, name_map, array_map),
         )
     if isinstance(instruction, PhiOp):

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+from uhls.backend.hls.streams import endpoint_types, is_stream_operation, stream_endpoint, stream_type
+from uhls.backend.hls.memory import is_memory_operation, local_arrays, memory_endpoint
 from pathlib import Path
 
 from uhls.middleend.uir import COMPACT_OPCODE_LABELS
@@ -541,6 +543,11 @@ def _split_node_type(text: str) -> tuple[str, str | None]:
         elif _is_nesting_close(text, index):
             depth -= 1
         elif char == ":" and depth == 0:
+            # Typed literal operands also contain colons, including void stores
+            # and calls with no trailing result type. Only a separate type
+            # separator may terminate their operand list.
+            if re.search(r"(?:^|[\s,])(?:true|false|[+-]?(?:0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+))$", text[:index]):
+                continue
             split_index = index
     if split_index is None:
         return text.strip(), None
@@ -589,6 +596,11 @@ def _parse_attrs(text: str) -> dict[str, AttributeValue]:
         key = text[key_start:index]
         if not key or index >= len(text) or text[index] != "=":
             raise UHIRParseError(f"invalid attribute spelling {text!r}")
+        # Guards/actions are expressions, where < and > are comparison or
+        # shift operators. Types/component specifications still use angle
+        # brackets for templates. Mixing the two nesting rules can silently
+        # absorb the next attribute into an otherwise valid guard string.
+        expression = _expression_attribute(key)
         index += 1
         value_start = index
         depth = 0
@@ -611,9 +623,9 @@ def _parse_attrs(text: str) -> dict[str, AttributeValue]:
             if in_string:
                 index += 1
                 continue
-            if _is_nesting_open(text, index):
+            if _is_nesting_open(text, index, angles=not expression):
                 depth += 1
-            elif _is_nesting_close(text, index):
+            elif _is_nesting_close(text, index, angles=not expression):
                 depth -= 1
             elif char.isspace() and depth == 0:
                 next_index = _skip_spaces(text, index)
@@ -621,14 +633,19 @@ def _parse_attrs(text: str) -> dict[str, AttributeValue]:
                     break
             index += 1
         value_text = text[value_start:index].strip()
-        attrs[key] = _parse_attr_value(value_text)
+        attrs[key] = _parse_attr_value(value_text, expression=expression)
     return attrs
 
 
-def _parse_attr_value(text: str) -> AttributeValue:
+def _expression_attribute(name: str) -> bool:
+    return (name in {"when", "condition", "guard", "predicate", "ready", "completion", "sel", "update"}
+            or name.endswith(("_when", "_condition")))
+
+
+def _parse_attr_value(text: str, *, expression: bool = False) -> AttributeValue:
     if text.startswith("[") and text.endswith("]"):
         inside = text[1:-1].strip()
-        return tuple(_split_top_level(inside)) if inside else ()
+        return tuple(_split_top_level(inside, angles=not expression)) if inside else ()
     if text == "true":
         return True
     if text == "false":
@@ -659,7 +676,7 @@ def _skip_spaces(text: str, index: int) -> int:
     return index
 
 
-def _split_top_level(text: str) -> list[str]:
+def _split_top_level(text: str, *, angles: bool = True) -> list[str]:
     stripped = text.strip()
     if not stripped:
         return []
@@ -667,9 +684,9 @@ def _split_top_level(text: str) -> list[str]:
     start = 0
     depth = 0
     for index, char in enumerate(text):
-        if _is_nesting_open(text, index):
+        if _is_nesting_open(text, index, angles=angles):
             depth += 1
-        elif _is_nesting_close(text, index):
+        elif _is_nesting_close(text, index, angles=angles):
             depth -= 1
         elif char == "," and depth == 0:
             items.append(text[start:index].strip())
@@ -678,20 +695,20 @@ def _split_top_level(text: str) -> list[str]:
     return items
 
 
-def _is_nesting_open(text: str, index: int) -> bool:
+def _is_nesting_open(text: str, index: int, *, angles: bool = True) -> bool:
     char = text[index]
     if char in "([":
         return True
-    if char == "<":
+    if angles and char == "<":
         return index + 1 >= len(text) or text[index + 1] != "-"
     return False
 
 
-def _is_nesting_close(text: str, index: int) -> bool:
+def _is_nesting_close(text: str, index: int, *, angles: bool = True) -> bool:
     char = text[index]
     if char in ")]":
         return True
-    if char == ">":
+    if angles and char == ">":
         return index == 0 or text[index - 1] != "-"
     return False
 
@@ -706,6 +723,17 @@ def _split_range(text: str, line_number: int) -> tuple[str, str]:
 def _validate_design(design: UHIRDesign) -> None:
     if not design.regions:
         raise UHIRParseError("µhIR design must contain at least one region")
+    from uhls.backend.hls.callable_imports import validate_imported_procedures
+
+    try:
+        imported_procedures = validate_imported_procedures(design)
+        for region in design.regions:
+            for node in region.nodes:
+                if node.attributes.get("interface") == "req_resp":
+                    local_arrays(node)
+    except ValueError as exc:
+        raise UHIRParseError(str(exc)) from exc
+    modular = design.schedule is not None and design.schedule.kind == "modular"
     if design.stage == "seq":
         if design.schedule is not None:
             raise UHIRParseError("seq µhIR must not declare a schedule block")
@@ -731,14 +759,14 @@ def _validate_design(design: UHIRDesign) -> None:
     elif design.stage == "bind":
         if design.schedule is None:
             raise UHIRParseError("bind µhIR must declare schedule kind=...")
-        if not design.resources:
+        if not design.resources and not modular:
             raise UHIRParseError("bind µhIR must declare resources")
         if design.controllers:
             raise UHIRParseError("bind µhIR must not declare controllers")
     elif design.stage == "fsm":
         if design.schedule is None:
             raise UHIRParseError("fsm µhIR must declare schedule kind=...")
-        if not design.resources:
+        if not design.resources and not modular:
             raise UHIRParseError("fsm µhIR must declare resources")
         if not design.controllers:
             raise UHIRParseError("fsm µhIR must declare at least one controller")
@@ -748,8 +776,27 @@ def _validate_design(design: UHIRDesign) -> None:
     controller_names = {controller.name for controller in design.controllers}
     if len(controller_names) != len(design.controllers):
         raise UHIRParseError("controller identifiers must be unique within one µhIR design")
+    region_by_id = {region.id: region for region in design.regions}
+    procedure_groups = {}
+    if modular and design.stage == "fsm":
+        from uhls.backend.hls.sched.regions import procedure_regions
+        try:
+            procedure_groups = procedure_regions(design)
+        except ValueError as exc:
+            raise UHIRParseError(str(exc)) from exc
     for controller in design.controllers:
-        _validate_controller(controller, design.stage)
+        _validate_controller(
+            controller, design.stage, modular=modular,
+            region=region_by_id.get(controller.attributes.get("region")),
+            regions=procedure_groups.get(controller.attributes.get("region"), ()),
+        )
+        if modular:
+            _validate_modular_transfers(design, controller, procedure_groups.get(controller.attributes.get("region"), ()))
+    if modular and design.stage == "fsm":
+        controlled_regions = [controller.attributes.get("region") for controller in design.controllers]
+        expected_regions = set(procedure_groups) - imported_procedures.keys()
+        if len(controlled_regions) != len(set(controlled_regions)) or set(controlled_regions) != expected_regions:
+            raise UHIRParseError("modular fsm µhIR must declare exactly one controller per procedure")
 
     region_ids = {region.id for region in design.regions}
     if len(region_ids) != len(design.regions):
@@ -780,7 +827,7 @@ def _validate_design(design: UHIRDesign) -> None:
                 raise UHIRParseError(f"node identifier '{node.id}' is duplicated")
             node_ids.add(node.id)
             known_endpoints.add(node.id)
-            _validate_node_for_stage(node, region_stage)
+            _validate_node_for_stage(node, region_stage, modular=modular)
             if region_stage == "exg":
                 partition = node.attributes["partition"]
                 resolved_name = _exg_vertex_name(node)
@@ -809,6 +856,9 @@ def _validate_design(design: UHIRDesign) -> None:
                         raise UHIRParseError(f"{design.stage}-stage node '{node.id}' must reference a declared resource")
                 elif bind_target is not None and (not isinstance(bind_target, str) or bind_target not in resource_ids):
                     raise UHIRParseError(f"{design.stage}-stage node '{node.id}' must reference a declared resource")
+                result_register = node.attributes.get("result_register")
+                if modular and result_register is not None and resource_kinds.get(result_register) != "reg":
+                    raise UHIRParseError(f"modular node '{node.id}' must reference a declared result register")
         if region_stage in {"seq", "alloc", "exg"}:
             if region.steps is not None or region.latency is not None or region.initiation_interval is not None:
                 raise UHIRParseError(f"{region_stage} µhIR region '{region.id}' must not contain schedule summaries")
@@ -825,7 +875,7 @@ def _validate_design(design: UHIRDesign) -> None:
                 raise UHIRParseError(f"sched µhIR region '{region.id}' has invalid latency summary")
             if region.initiation_interval is not None and not isinstance(region.initiation_interval, (int, TimingExpr)):
                 raise UHIRParseError(f"sched µhIR region '{region.id}' has invalid ii summary")
-        if region_stage == "bind":
+        if region_stage == "bind" or (region_stage == "fsm" and modular):
             if region.steps is not None:
                 start, end = region.steps
                 if not isinstance(start, (int, TimingExpr)) or not isinstance(end, (int, TimingExpr)):
@@ -836,7 +886,7 @@ def _validate_design(design: UHIRDesign) -> None:
                 raise UHIRParseError(f"bind µhIR region '{region.id}' has invalid latency summary")
             if region.initiation_interval is not None and not isinstance(region.initiation_interval, (int, TimingExpr)):
                 raise UHIRParseError(f"bind µhIR region '{region.id}' has invalid ii summary")
-        if region_stage == "fsm":
+        if region_stage == "fsm" and not modular:
             if region.steps is not None:
                 start, end = region.steps
                 if not isinstance(start, int) or not isinstance(end, int):
@@ -914,6 +964,9 @@ def _validate_design(design: UHIRDesign) -> None:
         names = ", ".join(disconnected_canonical_ops)
         raise UHIRParseError(f"executability graph leaves canonical µIR operations disconnected: {names}")
     if design.stage == "alloc" and exg_operations:
+        if any(node.attributes.get("interface") == "req_resp" for region in design.regions for node in region.nodes):
+            used_canonical_operations -= {node.opcode for region in design.regions for node in region.nodes
+                                          if (is_memory_operation(node) or is_stream_operation(node)) and node.attributes.get("class") == "CTRL"}
         missing_embedded_ops = sorted(operation for operation in used_canonical_operations if operation not in exg_connected_operations)
         if missing_embedded_ops:
             names = ", ".join(missing_embedded_ops)
@@ -926,7 +979,7 @@ def _region_stage(design_stage: str, region: UHIRRegion) -> str:
     return design_stage
 
 
-def _validate_node_for_stage(node: UHIRNode, stage: str) -> None:
+def _validate_node_for_stage(node: UHIRNode, stage: str, *, modular: bool = False) -> None:
     if stage == "exg":
         partition = node.attributes.get("partition")
         if partition not in {"fu", "op"}:
@@ -970,7 +1023,7 @@ def _validate_node_for_stage(node: UHIRNode, stage: str) -> None:
         value = node.attributes.get(name)
         if value is None:
             continue
-        if node.opcode != "branch":
+        if node.opcode != "branch" and not (node.opcode == "loop" and name == "header_label"):
             raise UHIRParseError(f"node '{node.id}' may only use {name}=... when opcode is 'branch'")
         if not isinstance(value, str) or not value:
             raise UHIRParseError(f"branch node '{node.id}' has invalid {name}=... attribute")
@@ -978,7 +1031,14 @@ def _validate_node_for_stage(node: UHIRNode, stage: str) -> None:
     class_name = node.attributes.get("class")
     initiation_interval = node.attributes.get("ii")
     delay = node.attributes.get("delay")
-    if stage in {"sched", "bind"}:
+    modular_call = modular and (
+        (node.opcode == "call" and node.attributes.get("timing") == "handshake")
+        or (node.opcode == "branch" and node.attributes.get("timing") == "branch")
+        or (node.opcode == "loop" and node.attributes.get("timing") == "loop")
+        or (is_memory_operation(node) and node.attributes.get("timing") == "memory")
+        or (is_stream_operation(node) and node.attributes.get("timing") == "stream")
+    )
+    if stage in {"sched", "bind"} or (stage == "fsm" and modular_call):
         for name in ("ii", "delay", "start", "end", "iter_latency", "iter_initiation_interval", "iter_ramp_down"):
             value = node.attributes.get(name)
             if isinstance(value, str):
@@ -994,7 +1054,7 @@ def _validate_node_for_stage(node: UHIRNode, stage: str) -> None:
     if stage == "alloc":
         if not isinstance(initiation_interval, int):
             raise UHIRParseError(f"node '{node.id}' is missing ii=...")
-    if stage in {"alloc", "fsm"}:
+    if stage in {"alloc", "fsm"} and not (stage == "fsm" and modular_call):
         if not isinstance(delay, int):
             raise UHIRParseError(f"node '{node.id}' is missing delay=...")
     if stage == "bind":
@@ -1028,9 +1088,67 @@ def _validate_node_for_stage(node: UHIRNode, stage: str) -> None:
         forbidden = [name for name in ("start", "end", "bind") if name in node.attributes]
         if forbidden:
             raise UHIRParseError(f"{stage}-stage node '{node.id}' contains forbidden attributes: {', '.join(forbidden)}")
+    if modular and stage in {"sched", "bind", "fsm"}:
+        for name in ("phase", "start", "end"):
+            value = node.attributes.get(name)
+            if type(value) is not int or value < 0:
+                raise UHIRParseError(f"modular node '{node.id}' must declare a non-negative integer {name}")
+        if is_stream_operation(node):
+            if not modular_call or node.attributes.get("handshake") != "ready_valid" or node.attributes.get("capacity") != 1:
+                raise UHIRParseError(f"stream event '{node.id}' must declare timing=stream handshake=ready_valid capacity=1")
+            if not isinstance(delay, TimingExpr) or not isinstance(initiation_interval, TimingExpr):
+                raise UHIRParseError(f"stream event '{node.id}' requires symbolic delay and ii")
+        elif node.opcode == "call" or is_memory_operation(node):
+            if not modular_call or node.attributes.get("handshake") != "req_resp" or node.attributes.get("capacity") != 1:
+                raise UHIRParseError(f"modular transaction '{node.id}' must declare matching event timing, handshake=req_resp capacity=1")
+            if not isinstance(delay, (int, TimingExpr)) or not isinstance(initiation_interval, (int, TimingExpr)):
+                raise UHIRParseError(f"modular call '{node.id}' must declare delay and ii timing expressions")
+        elif node.opcode == "phi" and "loop_owner" in node.attributes:
+            if node.attributes.get("timing") != "loop_carry" or any(node.attributes.get(key) != 0 for key in ("delay", "ii", "start", "end")):
+                raise UHIRParseError(f"modular carry '{node.id}' requires event-driven loop_carry timing")
+        elif node.attributes.get("result_register") is not None:
+            capture_step = node.attributes.get("capture_step")
+            if type(capture_step) is not int or capture_step < node.attributes["start"]:
+                raise UHIRParseError(f"modular node '{node.id}' must declare capture_step >= start")
 
 
-def _validate_controller(controller: UHIRController, stage: str) -> None:
+def _validate_modular_transfers(design, controller, regions):
+    """Transfers read held SSA values and write owned carry registers atomically."""
+    from uhls.backend.hls.alloc import _operand_type
+    from uhls.backend.hls.sched.hierarchy import _procedure_value_types
+    from uhls.backend.hls.sched.regions import is_loop_carry
+
+    if not any("transfer" in emit.attributes for emit in controller.emits):
+        return
+    if not regions:
+        raise UHIRParseError(f"controller '{controller.name}' transfers require an owning procedure")
+    source = next(node for node in regions[0].nodes if node.attributes.get("role") == "source")
+    types = _procedure_value_types(design, regions, source)
+    carries = {node.attributes.get("result_register"): node for region in regions for node in region.nodes if is_loop_carry(node)}
+    registers = {resource.id: resource.value for resource in design.resources if resource.kind == "reg"}
+    for emit in controller.emits:
+        transfers = emit.attributes.get("transfer", ())
+        if not isinstance(transfers, tuple):
+            raise UHIRParseError(f"controller '{controller.name}' must use a transfer action tuple")
+        targets = set()
+        for transfer in transfers:
+            if not isinstance(transfer, str):
+                raise UHIRParseError(f"controller '{controller.name}' has an invalid transfer")
+            target, separator, value = transfer.partition("<-")
+            if not separator or target not in carries or target not in registers or target in targets or not value:
+                raise UHIRParseError(f"controller '{controller.name}' has invalid carry transfer '{transfer}'")
+            targets.add(target)
+            actual_type = _operand_type(value, carries[target], types)
+            if value in {"true", "false"}:
+                actual_type = "i1"
+            if actual_type != registers[target]:
+                raise UHIRParseError(f"controller '{controller.name}' carry transfer '{transfer}' has an unknown or mismatched type")
+
+
+def _validate_controller(
+    controller: UHIRController, stage: str, *, modular: bool = False, region: UHIRRegion | None = None,
+    regions: tuple[UHIRRegion, ...] = (),
+) -> None:
     if stage != "fsm":
         raise UHIRParseError(f"{stage} µhIR must not declare controllers")
     encoding = controller.attributes.get("encoding")
@@ -1043,7 +1161,37 @@ def _validate_controller(controller: UHIRController, stage: str) -> None:
     if completion_order != "in_order":
         raise UHIRParseError(f"controller '{controller.name}' must declare completion_order=in_order")
     overlap = controller.attributes.get("overlap")
-    if overlap is not True:
+    if modular:
+        if overlap is not False or controller.attributes.get("capacity") != 1:
+            raise UHIRParseError(f"modular controller '{controller.name}' must declare capacity=1 overlap=false")
+        if protocol != "req_resp" or region is None or region.kind != "procedure":
+            raise UHIRParseError(f"modular controller '{controller.name}' must use req_resp for a declared procedure")
+        sources = [node for node in region.nodes if node.attributes.get("role") == "source"]
+        if (len(sources) != 1 or not isinstance(controller.attributes.get("function"), str)
+                or controller.attributes.get("function") != sources[0].attributes.get("symbol")):
+            raise UHIRParseError(f"modular controller '{controller.name}' must name its procedure function")
+        if controller.links:
+            raise UHIRParseError(f"modular controller '{controller.name}' must expose call endpoints instead of private links")
+        if controller.attributes.get("control_model") == "dependency":
+            declarations = controller.attributes.get("registers")
+            if not isinstance(declarations, tuple):
+                raise UHIRParseError(f"dependency controller '{controller.name}' must declare its progress registers")
+            registers: set[str] = set()
+            for declaration in declarations:
+                name, separator, type_name = declaration.partition(":")
+                if (not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
+                        or not re.fullmatch(r"[iu][1-9][0-9]*", type_name) or name in registers):
+                    raise UHIRParseError(f"controller '{controller.name}' has invalid progress register '{declaration}'")
+                registers.add(name)
+            for emit in controller.emits:
+                updates = emit.attributes.get("update", ())
+                if not isinstance(updates, tuple):
+                    raise UHIRParseError(f"controller '{controller.name}' must use an update action tuple")
+                for update in updates:
+                    target, separator, value = update.partition("<-")
+                    if not separator or target not in registers or not value.strip():
+                        raise UHIRParseError(f"controller '{controller.name}' has invalid progress update '{update}'")
+    elif overlap is not True:
         raise UHIRParseError(f"controller '{controller.name}' must declare overlap=true")
     if protocol == "req_resp":
         expected_inputs = [("req_valid", "i1"), ("resp_ready", "i1")]
@@ -1055,6 +1203,29 @@ def _validate_controller(controller: UHIRController, stage: str) -> None:
         expected_outputs = [("act_ready", "i1"), ("done_valid", "i1")]
         input_error = f"controller '{controller.name}' must declare inputs: act_valid:i1, done_ready:i1"
         output_error = f"controller '{controller.name}' must declare outputs: act_ready:i1, done_valid:i1"
+    if modular:
+        call_nodes = [node for member in (regions or (region,)) for node in member.nodes]
+        if controller.attributes.get("control_model") == "dependency":
+            call_nodes = sorted(call_nodes, key=lambda node: node.id)
+        for node in call_nodes:
+            if node.opcode == "call":
+                expected_inputs.extend(((f"{node.id}_req_ready", "i1"), (f"{node.id}_resp_valid", "i1")))
+                expected_outputs.extend(((f"{node.id}_req_valid", "i1"), (f"{node.id}_resp_ready", "i1")))
+            elif is_memory_operation(node):
+                endpoint = memory_endpoint(node)
+                expected_inputs.extend(((f"{endpoint}_req_ready", "i1"), (f"{endpoint}_resp_valid", "i1")))
+                expected_outputs.extend(((f"{endpoint}_req_valid", "i1"), (f"{endpoint}_resp_ready", "i1")))
+        source = next(node for node in region.nodes if node.attributes.get("role") == "source")
+        for parameter, type_name in endpoint_types(source).items():
+            endpoint_type = stream_type(type_name)
+            if endpoint_type is None:
+                continue
+            endpoint = stream_endpoint(parameter)
+            incoming, outgoing = ("valid", "ready") if endpoint_type[0] == "in" else ("ready", "valid")
+            expected_inputs.append((f"{endpoint}_{incoming}", "i1"))
+            expected_outputs.append((f"{endpoint}_{outgoing}", "i1"))
+        input_error = f"modular controller '{controller.name}' must declare the req_resp inputs and each call's ready/valid inputs"
+        output_error = f"modular controller '{controller.name}' must declare the req_resp outputs and each call's valid/ready outputs"
     if [(port.name, port.type) for port in controller.inputs] != expected_inputs:
         raise UHIRParseError(input_error)
     if [(port.name, port.type) for port in controller.outputs] != expected_outputs:

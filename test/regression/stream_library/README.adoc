@@ -1,0 +1,112 @@
+= Separately compiled stream consumer regression
+
+This extends xref:../stream_memory_loops/README.adoc[the memory/stream-loop case]
+with a consumer exported independently through `.uhlslib`. The parent owns a
+depth-one local FIFO, forks the imported consumer, loads and pushes memory words
+in its retained loop, then joins. The consumer pops and accumulates the words
+in its own retained loop. Calls and tokens use separate handshake signals.
+
+`run.py` splits the existing µIR fixture into standalone consumer and bodyless
+parent inputs. It synthesizes and exports the consumer, moves its package and
+HDL assets, and removes the original export/build directory. Only then does it
+build the parent with `consume=callable_consume`. Every saved stage round-trips;
+the generated hardware contains one parent definition and one opaque imported
+consumer instance. The package and its HDL must remain unchanged throughout.
+Allocation uses the normal CLI library loader, including physical port types
+and the comparison-result narrowing adapter; it does not omit type adaptation.
+
+== Run
+
+From the repository root:
+
+[source,bash]
+----
+PYTHONPATH=src .venv/bin/python test/regression/stream_library/run.py \
+  --case four --algorithm alap --encoding one_hot --package-polarity active_lo \
+  --rtl --spin "${UHLS_SPIN:-spin}" --eager \
+  --output stream_library_build/four-alap-one-hot-low
+
+PYTHONPATH=src .venv/bin/python -m unittest -v \
+  test.regression.test_stream_library_rtl test.regression.test_stream_library_spin
+PYTHONPATH=src .venv/bin/python -m unittest -v test.cli.test_stream_callable
+----
+
+The runner always builds both graphs and extracts their communication models.
+`--rtl` adds Verilator checks; `--spin` selects SPIN and adds both proof properties;
+`--eager` also compares deterministic model and RTL edges when SPIN is selected.
+`UHLS_SPIN` supplies the default executable when set. `--cc` or `UHLS_CC` selects
+the C compiler. Discoverable tests skip unavailable external tools; explicit
+runner checks report failures. No tool is downloaded or installed by the runner.
+
+Artifacts include both input µIR files, saved synthesis stages, the relocated
+package, packaged HDL, instrumented parent/composition RTL, simulator logs,
+models and metadata, property reports, trails and replayed blocked prefixes.
+Default outputs live under ignored `stream_library_build/` directories.
+
+The normal command workflow uses the existing commands: synthesize the standalone
+consumer through `seq`, `alloc`, `sched`, `bind`, and `fsm`, export it using
+`lib --export-callable`, then select it with:
+
+[source,bash]
+----
+./uhls seq parent.uir --top memory_loop --resources consume.uhlslib \
+  --bind-call consume=callable_consume -o parent.seq.uhir
+----
+
+Continue the ordinary saved-stage pipeline with the primitive library for
+allocation. Package provenance is retained for linking. `uhls verify` checks the
+saved parent FSM and can publish its RTL only when safety and completion pass.
+The CLI regression exercises every command with artifact-relative library paths,
+an active-low package behind an active-high top, successful checked publication,
+and preservation of that output after an underfed counterexample.
+
+== Checks
+
+The five inherited cases are zero, one, and four tokens, an underfed consumer
+(three produced/four expected), and joining before the producer loop. Successful
+RTL results are checked against the complete-source µIR interpreter and an
+independent sum. The bodyless parent has no interpreter substitute for its HDL
+consumer. Negative RTL cases check the exact accepted prefix and blocked state;
+a simulation watchdog alone is not a proof of deadlock.
+
+The RTL matrix has 32 builds: source/import pairs for four tokens across
+ASAP/ALAP, binary/one-hot encoding, and both package reset polarities, plus all
+other cases under ASAP/binary and ALAP/one-hot. The top-level reset polarity is
+always opposite the package polarity. Corresponding source/import pairs use
+matched synthesis settings and must agree on their external edge fingerprint,
+accepted memory/FIFO/call transactions, results, stalls, and reset/restart.
+
+The shared memory-loop harness varies request acceptance, same-edge or delayed
+memory responses, child admission/response, and FIFO backpressure. It checks
+payload stability, ordered values and addresses, one outstanding transaction,
+producer induction stalls, and exactly-once completion. Repeated invocations
+and reset cover pending memory, queued tokens and held responses. Imported HDL
+is used unchanged; instrumentation and sticky handshake gates are confined to
+the surrounding generated simulation design. Internal consumer register taps
+are disabled equally in both members of this comparison.
+
+SPIN checks source/import pairs for all five cases under both representative
+schedule/encoding configurations: 20 models and 40 property checks. Safety must
+pass for every case; conditional completion must pass for the valid cases and
+fail for both deliberate deadlocks. Replayed failures must have equal accepted
+prefixes. All eight package variants additionally check model extraction and
+derived budgets. Eager correspondence checks compare each model with actual RTL
+for a successful four-token run and the underfed blocked run.
+
+== Evidence and limits
+
+The recognized `bounded_consumer_v1` package carries the generated consumer's
+canonical FSM, local µglIR, frozen primitive bindings and HDL content hashes.
+Verification regenerates and checks the local model and packaged implementation,
+then expands only an analysis copy of the imported physical instance. Synthesis
+continues to use the opaque package. The proof records both actual hardware
+identity and the imported model/asset identities, and does not assume that a
+blocked consumer eventually completes.
+
+This remains a capacity-one leaf with one input stream and one literal-bound
+pop/sum loop. Private FIFOs, stream services, nested tasks, general multi-stream
+packages and pipelined invocation are not covered. The proof checks communication
+control for one reset-free invocation under explicit fair external service;
+payloads, reset/restart and HDL correspondence are separate regressions, not a
+general formal RTL-equivalence claim. See
+xref:../../../doc/uhls_stream_io_spec.adoc[the stream I/O specification].

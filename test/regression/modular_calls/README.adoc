@@ -1,0 +1,84 @@
+= Shared function synthesis
+
+`modular_calls.c` returns `6*x + 8`. Its call graph contains a diamond:
+`modular_calls` calls `left` and `right`, and both call `helper`.
+Default synthesis emits one shared `helper` instance with separate handshake
+channels for its callers. The multiplier remains a locally scheduled primitive.
+The top offers `left` and `right` independently; both can be active together.
+Their accesses to the capacity-one `helper` are arbitrated. Each caller captures
+its own result before the top joins them, so sharing the helper does not force
+the entire left and right computations to execute sequentially.
+
+The included `main` is a software testbench with 12 positive, negative, zero,
+and repeated inputs. It compares each result with a fixed expected value,
+prints any mismatch, and returns the number of failures. `seq --top modular_calls`
+keeps this testbench, including its loop and arrays, outside the synthesized design.
+
+From the repository root, use the existing stage commands. Choose a writable
+output directory for these artifacts:
+
+[source,bash]
+----
+export UHLS_ROOT="$PWD"
+mkdir -p modular_calls_build
+./uhls parse test/regression/modular_calls/modular_calls.c -o modular_calls_build/input.uir
+./uhls run modular_calls_build/input.uir --function main
+./uhls seq modular_calls_build/input.uir --top modular_calls -o modular_calls_build/seq.uhir
+./uhls alloc modular_calls_build/seq.uhir -exg src/uhls/backend/hls/impl/generic/gen.uhlslib.json -o modular_calls_build/alloc.uhir
+./uhls sched modular_calls_build/alloc.uhir --algo asap -o modular_calls_build/sched.uhir
+./uhls bind modular_calls_build/sched.uhir -o modular_calls_build/bind.uhir
+./uhls fsm modular_calls_build/bind.uhir -o modular_calls_build/fsm.uhir
+./uhls glue modular_calls_build/fsm.uhir -o modular_calls_build/design.uglir
+./uhls rtl modular_calls_build/design.uglir --hdl verilog -o modular_calls_build/design.v
+----
+
+The emitted RTL contains a composition module and four function definitions.
+The component library supplies the generic arithmetic HDL dependencies.
+Every function uses `req_valid/req_ready` and `resp_valid/resp_ready`, with one
+accepted invocation at a time. Arguments are captured on acceptance; a blocked
+response retains its result and caller routing.
+
+`sched.uhir` records `control_model=dependency` on each procedure source.
+Its `phase` numbers identify independent local timelines, not a serial execution
+order. Fixed arithmetic keeps phase-local `start`, `end`, and `capture_step`;
+calls complete on accepted responses. `contract_*` attributes distinguish exact
+leaf response timing, composition bounds, and an estimate that ignores
+contention. Composition bounds include routing/controller overhead and apply
+to this generated instance graph. Backpressure can delay response retirement
+without invalidating result storage or the already asserted response.
+
+An OBI or Wishbone adapter can be added with the existing `glue --wrap=slave`
+flow. It surrounds the composition; calls between the function units use their
+handshake directly.
+
+To run the same testbench against the generated RTL, build an OBI adapter and
+use the existing Verilator runner (requires Verilator and a C++ compiler):
+
+[source,bash]
+----
+./uhls glue modular_calls_build/fsm.uhir --wrap=slave --protocol=obi -o modular_calls_build/obi.uglir
+./uhls run modular_calls_build/input.uir --function main --backend=verilator --uglir modular_calls_build/obi.uglir
+----
+
+Both runs should print `modular_calls: all 12 cases passed` and return value `0`.
+The Verilator run also reports 12 hardware invocations. `main` runs in the
+interpreter; each call to `modular_calls` executes the generated hierarchy in
+RTL. The runner emits RTL from `obi.uglir` and resolves the generic arithmetic
+dependencies automatically. It currently requires a wrapped design; passing
+the unwrapped `design.uglir` is unsupported.
+
+The CLI prints the testbench return value; it does not use it as the process
+exit status. This is a functional vector test; the runner resets the simulation
+for each invocation. Continuous handshake, stall, and reset checks live in
+`test/backend/test_modular_rtl.py`, `test_modular_concurrency.py`, and
+`test_modular_timing.py`.
+
+The xref:../modular_branches/README.adoc[modular branches regression] additionally
+exercises nested and sequential branches with calls to a shared helper.
+The xref:../modular_loops/README.adoc[modular loops regression] adds nested loops
+with carried values and shared-helper calls. The
+xref:../modular_memory/README.adoc[modular memory regression] adds handshaked
+loads/stores and aliased array arguments. The
+xref:../modular_library/README.adoc[modular library regression] exports and imports
+callable packages while retaining one helper shared by independent callers.
+Pipelined invocation is outside the capacity-one profile.

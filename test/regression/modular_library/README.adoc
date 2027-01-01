@@ -1,0 +1,187 @@
+= Separately compiled callable library
+
+This regression case builds `helper` once, exports it, and compiles `left` and `right`
+independently against that package. Their packages retain calls to `helper` as
+external services. Linking `modular_library` creates one instance of each
+function, including one shared `helper`, and owns all call and memory routing.
+There is no bus wrapper between the functions.
+
+`helper.c` contains a retained loop with addressed loads and stores. `left`
+passes the same memory object as both `P` and `Q`, so each read following a write
+must observe that write. `right` passes different memory objects. The source
+order of these effectful calls is preserved. The result is `54 + 4*x`; the
+software testbench also checks every word in both arrays.
+
+`left.uir`, `right.uir`, and `top.uir` contain only their respective caller
+bodies. They contain no callee definition or placeholder implementation. The
+complete `reference.c` is used for the software testbench and can also be
+synthesized directly to compare the automatic whole-source flow. These µIR
+files are supplied because the current C frontend requires function definitions
+and does not accept external function prototypes.
+
+Build and test the complete regression case with one command from the repository root:
+
+[source,bash]
+----
+./test/regression/modular_library/run.sh
+----
+
+The runner builds the packages and linked RTL, then checks all six cases in both
+the interpreter and Verilator. It stops on build or testbench failures, including
+a nonzero program return value. Artifacts and fresh `interpreter.log` and
+`rtl.log` files go into `modular_library_build/`. Verilator and a C++ compiler
+are required. The script also works when invoked from another directory.
+
+To inspect or run the individual stages, use these commands from the repository root:
+
+[source,bash]
+----
+export UHLS_ROOT="$PWD"
+mkdir -p modular_library_build/packages
+
+build_fsm() {
+    local unit="$1"
+    ./uhls alloc "modular_library_build/$unit.seq.uhir" -exg src/uhls/backend/hls/impl/generic/gen.uhlslib.json -o "modular_library_build/$unit.alloc.uhir" &&
+    ./uhls sched "modular_library_build/$unit.alloc.uhir" --algo asap -o "modular_library_build/$unit.sched.uhir" &&
+    ./uhls bind "modular_library_build/$unit.sched.uhir" -o "modular_library_build/$unit.bind.uhir" &&
+    ./uhls fsm "modular_library_build/$unit.bind.uhir" -o "modular_library_build/$unit.fsm.uhir"
+}
+
+./uhls parse test/regression/modular_library/helper.c -o modular_library_build/helper.uir
+./uhls seq modular_library_build/helper.uir --top helper -o modular_library_build/helper.seq.uhir
+build_fsm helper
+./uhls lib modular_library_build/helper.fsm.uhir --export-callable -o modular_library_build/packages/helper.uhlslib
+
+for unit in left right; do
+    ./uhls seq "test/regression/modular_library/$unit.uir" --top "$unit" --resources modular_library_build/packages/helper.uhlslib --bind-call helper=callable_helper -o "modular_library_build/$unit.seq.uhir"
+    build_fsm "$unit"
+    ./uhls lib "modular_library_build/$unit.fsm.uhir" --export-callable -o "modular_library_build/packages/$unit.uhlslib"
+done
+
+./uhls lib modular_library_build/packages/left.uhlslib --merge modular_library_build/packages/right.uhlslib -o modular_library_build/packages/library.uhlslib
+./uhls seq test/regression/modular_library/top.uir --top modular_library --resources modular_library_build/packages/library.uhlslib --bind-call left=callable_left --bind-call right=callable_right -o modular_library_build/top.seq.uhir
+build_fsm top
+./uhls glue modular_library_build/top.fsm.uhir --link-report modular_library_build/link.json -o modular_library_build/design.uglir
+./uhls rtl modular_library_build/design.uglir --hdl verilog -o modular_library_build/design.v
+
+./uhls parse test/regression/modular_library/reference.c -o modular_library_build/reference.uir
+./uhls run modular_library_build/reference.uir --function main
+./uhls glue modular_library_build/top.fsm.uhir --wrap=slave --protocol=obi -o modular_library_build/obi.uglir
+./uhls run modular_library_build/reference.uir --function main --backend=verilator --uglir modular_library_build/obi.uglir
+----
+
+Both testbench runs should print `modular_library: all 6 cases passed` and return
+value `0`. The RTL run requires Verilator and a C++ compiler. `main` remains a
+software testbench; only its calls to `modular_library` execute the linked RTL.
+The CLI prints the return value rather than using it as its process exit status.
+
+To add registered request and response storage at every non-root callable,
+reuse the same FSM and packages with `--buffer-calls`:
+
+[source,bash]
+----
+./uhls glue modular_library_build/top.fsm.uhir --buffer-calls --link-report modular_library_build/buffered-link.json -o modular_library_build/buffered.uglir
+./uhls rtl modular_library_build/buffered.uglir --hdl verilog -o modular_library_build/buffered.v
+./uhls glue modular_library_build/top.fsm.uhir --buffer-calls --wrap=slave --protocol=obi -o modular_library_build/buffered-obi.uglir
+./uhls run modular_library_build/reference.uir --function main --backend=verilator --uglir modular_library_build/buffered-obi.uglir
+----
+
+The same six results and array checks must pass. Each shared callee gains one
+composition-owned buffer, with one registered stage in each direction. The
+buffer reserves the complete invocation until its upstream response retires,
+so capacity stays one even after the callee becomes idle. There is no bypass or
+same-edge replacement acceptance. The imported HDL and source function
+definitions are unchanged; the extra latency belongs to the composition.
+Top-level ports and addressed-memory channels are unchanged, including support
+for immediate memory responses. This option applies when composing modular FSM
+input and does not add source-visible FIFOs or pipelined invocation.
+
+`link.json` identifies the selected implementation, component, HDL module,
+physical instance, and retained region provenance for every function. It should
+list `modular_library` as source and `left`, `right`, and `helper` as imported.
+The helper has a single instance owned by the top composition, even though both
+independent caller packages carry its definition. Identical callable definitions
+merge; incompatible definitions under the same component key are rejected.
+Region provenance currently records region identifiers, not the full original
+control tree. Saved µglIR pins the chosen component and its contract identity;
+imported packages declare synchronous active-high or active-low reset. Composition
+adapts polarity to the selected top-level reset while retaining synchronous
+reset semantics.
+With `--buffer-calls`, each buffered unit also has a `call_buffer` entry naming
+its module and instance, capacity one, and registered request/response channels.
+`buffered-link.json` records `composed_timing.kind=unknown` with reason
+`registered_call_buffers`. The input FSM's unbuffered composition bounds do not
+describe the buffered link's performance.
+
+Each exported `.uhlslib` travels with its adjacent `<name>_assets/` directory.
+It contains relative paths to the local function RTL and copied primitive or
+imported HDL dependencies. Exported callers include their service-component
+closure. The merged `library.uhlslib` references those callers' asset directories,
+so move the entire `packages/` directory together. `design.v` contains the
+composition and newly synthesized local definitions; imported HDL dependencies
+must also be supplied to an external simulator or synthesis tool. The CLI runner
+resolves them from the recorded component libraries.
+
+An explicit `--bind-call symbol=component` selects the package even if a matching
+source body is present. Positional argument and return types must match. Without
+an explicit binding, the normal reachable-source synthesis flow still applies.
+Imported functions retain the capacity-one request/response contract and expose
+memory requests and outgoing calls to the linker; their internal schedule is
+opaque and their timing is recorded as unknown. The callable profile supports generated
+Verilog packages. Pipelined invocation and arbitrary foreign HDL callable
+contracts remain outside this regression case. HDL dependencies using include directories
+or `` `include`` directives are rejected by the current exporter.
+
+`test/backend/test_callable_linking.py` checks package relocation, bodyless
+imports, explicit source override, one shared instance in a diamond, and the same
+reference vectors as whole-source synthesis. Its memory test additionally applies
+same-cycle responses, randomized request/response stalls, repeated invocations,
+and reset during pending transactions, including stores held before acceptance
+and stores awaiting their completion response. The CLI test moves each stage to a
+different output directory to check component-library path preservation.
+
+The separate scalar imported-graph stress gate is run from the repository root:
+
+[source,bash]
+----
+PYTHONPATH=src .venv/bin/python -m unittest -v test.backend.test_callable_stress
+----
+
+This gate uses independently packaged `left` and `right` callers with retained
+loops issuing three and four helper calls, plus two direct top-level helper
+calls. All callers share one imported helper. It monitors six call-site
+boundaries and three callee intake boundaries, with independent request and
+response stall gates. A gate masks valid and ready together and stays open
+until the transfer or reset, preserving a presented transaction. Monitors on
+both sides check transfer agreement, stable valid/payload, exactly-once
+completion, capacity-one admission, retained response ownership, and progress
+after finite stalls, alongside result checks, reset, and repeated invocations.
+
+The imported packages themselves are built using all four combinations of
+binary/one-hot encoding and ASAP/ALAP scheduling, with ALAP slack two. The same
+caller HDL is linked against native, fixed-long, and data-dependent-latency
+helper implementations obeying the same registered-response contract, in both
+direct and buffered compositions. Completed invocation traces must agree across
+these variants; monitors account for transactions held in the buffers. A zero
+injected stall does not allow a callable response on its request-acceptance edge.
+
+The default run uses 100 reproducible seeds, independent 0..31-cycle injected
+delays, and directed holds. To replay a seed reported by a failure:
+
+[source,bash]
+----
+UHLS_STRESS_SEED=42 UHLS_STRESS_SEEDS=1 PYTHONPATH=src .venv/bin/python -m unittest -v test.backend.test_callable_stress
+----
+
+This is the scoped A22 scalar callable acceptance gate in
+`doc/uhls_modular_synth_spec.adoc`. It does not cover source-visible FIFO or
+ordered-stream accesses or pipelined invocation; those
+retain separate contracts and acceptance criteria.
+
+Focused A21 buffer coverage is available with
+`PYTHONPATH=src .venv/bin/python -m unittest -v test.backend.test_callable_buffers`.
+It checks signed and wide payloads, multiple arguments and memory selectors,
+void completion, stable held transactions, capacity while a response is blocked,
+and reset during each occupied stage. The imported-memory test in
+`test_callable_linking` additionally compares buffered and direct executions
+under memory stalls and reset without replaying stores.

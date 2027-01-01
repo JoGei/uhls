@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 
 
 @dataclass(slots=True, frozen=True)
@@ -120,6 +121,29 @@ class UGLIRDesign:
     attachments: list[UGLIRAttach] = field(default_factory=list)
     muxes: list[UGLIRMux] = field(default_factory=list)
     seq_blocks: list[UGLIRSeqBlock] = field(default_factory=list)
+    modules: list[UGLIRDesign] = field(default_factory=list)
+
+
+def generated_module_catalog(design: UGLIRDesign) -> dict[str, UGLIRDesign]:
+    """Return the root and its generated definitions, independent of instances.
+
+    Definitions live in one artifact-wide namespace. Physical hierarchy is
+    represented by ``inst`` resources, not by nesting definition catalogs.
+    """
+    catalog: dict[str, UGLIRDesign] = {}
+    for module in [design, *design.modules]:
+        if not re.fullmatch(r"[A-Za-z_][\w$]*", module.name):
+            raise ValueError(f"invalid generated module name '{module.name}'")
+        if module.name in catalog:
+            raise ValueError(f"duplicate generated module name '{module.name}'")
+        catalog[module.name] = module
+    for module in design.modules:
+        if module.modules:
+            raise ValueError(
+                f"generated module '{module.name}' has a nested definition catalog; "
+                "declare definitions on the root design"
+            )
+    return catalog
 
 
 def to_uglir_design(design) -> UGLIRDesign:
@@ -161,6 +185,7 @@ def to_uglir_design(design) -> UGLIRDesign:
             )
             for seq_block in design.seq_blocks
         ],
+        modules=[to_uglir_design(module) for module in getattr(design, "modules", ())],
     )
 
 
@@ -178,4 +203,5 @@ __all__ = [
     "UGLIRSeqBlock",
     "UGLIRSeqUpdate",
     "to_uglir_design",
+    "generated_module_catalog",
 ]

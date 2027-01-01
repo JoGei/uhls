@@ -34,6 +34,7 @@ from uhls.backend.hls.uhir.timing import TimingExpr
 from uhls.utils.graph import greedy_color_graph, intervals_overlap
 
 from ..interfaces import BindingOccurrence, OperationBinderBase, OperationBindingResult
+from ..modular import bind_modular_operations
 
 
 @dataclass(slots=True, frozen=True)
@@ -71,6 +72,8 @@ class CompatibilityBinder(OperationBinderBase):
     flatten: bool = False
 
     def bind_operations(self, design: UHIRDesign) -> OperationBindingResult:
+        if design.schedule is not None and design.schedule.kind == "modular":
+            return bind_modular_operations(design, flatten=self.flatten)
         self.validate_sched_stage(design)
         if self.flatten:
             raise ValueError("compat binding does not support --flatten; use left_edge for fully static flattened binding")

@@ -8,6 +8,8 @@ from typing import Any, Mapping, Sequence
 from uhls.backend.hls.lib import resolve_component_definition
 from uhls.backend.hls.uglir import UGLIRDesign
 
+from .hierarchy import collect_physical_uglir_contents
+
 
 @dataclass(slots=True, frozen=True)
 class MacroCollateral:
@@ -46,7 +48,8 @@ def _collect_generic_macros(
     component_library: Mapping[str, Mapping[str, object]],
 ) -> tuple[MacroCollateral, ...]:
     collaterals: list[MacroCollateral] = []
-    for resource in design.resources:
+    resources, _muxes = collect_physical_uglir_contents(design)
+    for resource in resources:
         if resource.kind != "inst":
             continue
         component_spec = resource.target if resource.target is not None else resource.value

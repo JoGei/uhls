@@ -364,6 +364,47 @@ class RTLLoweringTests(unittest.TestCase):
         self.assertIn("assign obi_rvalid_o = obi_rsp_pending_q | (A_bus_read_pending_q);", verilog)
         self.assertIn("assign A_rdata = A_mem_rdata_n;", verilog)
 
+    def test_wrapper_memory_reset_contract_survives_both_bus_and_physical_polarities(self) -> None:
+        from uhls.backend.hls.uglir import format_uglir
+
+        design = parse_uglir("""
+design memcore
+stage uglir
+input clk : clock
+input rst : i1
+input req_valid : i1
+input resp_ready : i1
+input A_rdata : i32
+output req_ready : i1
+output resp_valid : i1
+output A_addr : u2
+output A_wdata : i32
+output A_we : i1
+resources {
+  port A : VENDOR_MEM<word_t=i32,word_len=4> A
+}
+assign req_ready = true
+assign resp_valid = false
+assign A_addr = 0:u2
+assign A_wdata = 0:i32
+assign A_we = false
+""")
+        for protocol in ("obi", "wishbone"):
+            for active in ("hi", "lo"):
+                with self.subTest(protocol=protocol, memory_reset=active):
+                    library = self._vendor_memory_component_library()
+                    library["VENDOR_MEM"]["ports"]["A_RESET"] = {
+                        "dir": "input", "type": "reset", "kind": "sync", "active": active,
+                    }
+                    wrapped = wrap_uglir_design(design, wrap="slave", protocol=protocol, component_library=library)
+                    saved = parse_uglir(format_uglir(wrapped))
+                    # In particular, a low-reset wrapper memory needs a real
+                    # inversion net, not an attachment to undeclared rst_n.
+                    for reset in ("sync+active_hi", "sync+active_lo"):
+                        self.assertIn(".A_RESET(", lower_uglir_to_rtl(saved, "verilog", reset=reset))
+                    with self.assertRaisesRegex(ValueError, "requires sync reset"):
+                        lower_uglir_to_rtl(saved, "verilog", reset="async+active_lo")
+
     def test_lower_uglir_to_verilog_instantiates_selected_generic_ff_wrapper_memory(self) -> None:
         uglir_design = parse_uglir(
             """

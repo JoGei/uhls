@@ -12,6 +12,8 @@ from uhls.middleend.uir import (
     Block,
     BranchOp,
     CallOp,
+    ForkOp,
+    JoinOp,
     CompareOp,
     CondBranchOp,
     ConstOp,
@@ -25,6 +27,9 @@ from uhls.middleend.uir import (
     PrintOp,
     ReturnOp,
     StoreOp,
+    PopOp,
+    StreamType,
+    PushOp,
     UnaryOp,
     Variable,
     normalize_type,
@@ -70,7 +75,7 @@ def to_uir_function(function: Function) -> Function:
     renamed_params: list[Parameter] = []
     for param in working.params:
         param_type = normalize_type(param.type)
-        if isinstance(param_type, ArrayType):
+        if isinstance(param_type, (ArrayType, StreamType)):
             renamed_params.append(param)
             continue
         versioned = _new_name(param.name, counters, stacks)
@@ -113,7 +118,7 @@ def _scalar_symbol_types(function: Function) -> dict[str, Any]:
     symbol_types: dict[str, Any] = {}
     for param in function.params:
         param_type = normalize_type(param.type)
-        if isinstance(param_type, ArrayType):
+        if isinstance(param_type, (ArrayType, StreamType)):
             continue
         symbol_types[param.name] = param.type
     for block in function.blocks:
@@ -219,6 +224,11 @@ def _rename_block(
 
 
 def _rename_instruction_operands(instruction: object, stacks: dict[str, list[str]]) -> None:
+    if isinstance(instruction, PopOp):
+        return
+    if isinstance(instruction, PushOp):
+        instruction.value = _rewrite_operand(instruction.value, stacks)
+        return
     if isinstance(instruction, ConstOp):
         return
     if isinstance(instruction, UnaryOp):
@@ -241,7 +251,7 @@ def _rename_instruction_operands(instruction: object, stacks: dict[str, list[str
         return
     if isinstance(instruction, PhiOp):
         return
-    if isinstance(instruction, CallOp):
+    if isinstance(instruction, (CallOp, ForkOp)):
         instruction.operands = [_rewrite_operand(operand, stacks) for operand in instruction.operands]
         return
     if isinstance(instruction, PrintOp):
@@ -268,7 +278,7 @@ def _rewrite_operand(operand: object, stacks: dict[str, list[str]]) -> object:
             return replace(operand)
         return Variable(_current_name(name, stacks), operand.type)
     if isinstance(operand, Parameter):
-        if isinstance(normalize_type(operand.type), ArrayType) or operand.name not in stacks:
+        if isinstance(normalize_type(operand.type), (ArrayType, StreamType)) or operand.name not in stacks:
             return replace(operand)
         return Variable(_current_name(operand.name, stacks), operand.type)
     if isinstance(operand, str):

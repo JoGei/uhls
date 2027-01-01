@@ -7,7 +7,7 @@
 .tldr:
 [quote]
 ____
-µIR is the single canonical IR of µhLS: typed, block-based, scalar-SSA, with explicit control flow and explicit memory via `load` / `store`. Frontends lower directly to `.uir`; the HLS flow uses a call-free kernel subset, while the extended frontend/testbench subset also permits direct calls, function-local arrays, and `print`.
+µIR is the single canonical IR of µhLS: typed, block-based, scalar-SSA, with explicit control flow, addressed memory via `load` / `store`, and blocking stream transfers via `pop` / `push`. Frontends lower directly to `.uir`; modular HLS retains supported direct calls and function-local arrays. The integrated testbench subset additionally permits `print`.
 ____
 
 == Overview
@@ -52,6 +52,7 @@ Its role is to provide one explicit, typed, SSA-based compiler IR for µhLS:
 * named basic blocks
 * explicit control flow
 * explicit memory operations via `load` and `store`
+* directional stream endpoints and explicit blocking token transfers
 
 µhLS uses a single canonical intermediate representation:
 
@@ -67,8 +68,8 @@ The IR has the following properties:
 * allow *no implicit fallthrough*
 * model memory explicitly via `load` and `store`
 
-The core HLS flow uses the call-free subset.
-An extended form supports direct calls plus testbench-oriented `local` and `print`.
+The modular HLS flow admits statically resolved direct calls.
+The software/testbench subset also supports `local` and `print`.
 
 == µIR Specification
 
@@ -85,7 +86,7 @@ A function contains:
 * a name
 * typed parameters
 * a return type
-* zero or more `local` array declarations
+* zero or more `local` array or finite FIFO declarations
 * a sequence of named basic blocks
 
 === Basic blocks
@@ -101,7 +102,6 @@ Allowed terminators:
 * `br target`
 * `cbr cond, true_blk, false_blk`
 * `ret v`
-* `ret` for `void` functions
 
 *No implicit fallthrough is allowed.*
 Every control-flow edge must be explicit in a terminator.
@@ -119,7 +119,41 @@ Supported memory object types:
 * `T[]` for unsized array parameters of scalar element type `T`
 * `T[N]` for fixed-size arrays of scalar element type `T` and positive extent `N`
 
-Function return types may additionally use `void`.
+These are flat memory types. A multidimensional source declaration such as
+`uint16_t A[2][3]` lowers to `u16[6]`; µIR does not add a nested array type or
+retain dimension/rank metadata. Source calls are checked for exact element type
+and shape before lowering. µIR and callable-library signatures expose the
+flattened extent only, so they cannot reconstruct or validate the original
+source shape. No layout conversion or transposition is implied.
+Constant-expression dimensions and an initializer-inferred outermost local
+dimension are resolved before this representation is created. Source `sizeof`
+queries lower to `u32` byte constants; they introduce no µIR opcode, memory
+access, or runtime shape calculation. The source frontend rejects bare array
+parameter `sizeof` rather than assigning a pointer-size meaning to this ABI.
+Unevaluated operands contribute no executed calls or call-graph dependencies.
+
+Supported stream endpoint types:
+
+* `istream<T>` for a reader parameter
+* `ostream<T>` for a writer parameter
+
+`T` is a supported scalar type, for example `istream<u8>` or `ostream<i32>`.
+The Python representation is `StreamType("in", "u8")` or
+`StreamType("out", "i32")`. Stream endpoints are parameter identities or
+projections of a declared local FIFO, not scalar SSA values or memory references.
+An endpoint type alone does not allocate storage. Endpoints cannot be instruction
+results, arrays, function results, scalar operands, or indexed memory objects.
+Scalar results read from a stream obey normal SSA.
+The endpoint type specifies direction and token type only; blocking behavior
+belongs to the operation contract, not the endpoint type.
+
+The invocation-handle type `task<T>` is used only for the result of an explicit
+`fork`, where `T` is its child's scalar return type. It is consumed by one `join`
+and is not a scalar, endpoint, memory object, or hardware thread identifier.
+It is not a parameter or function return type in the current profile.
+
+Function return types must be supported scalar types; `void` and bare `ret`
+are not supported in source µIR.
 
 === Values
 
@@ -190,6 +224,73 @@ where:
 * `idx` is an integer scalar
 * `v` has type `T`
 
+Multidimensional source indexing lowers to this same single-index form in
+row-major order. For `A[2][3]`, `A[i][j]` accesses offset `i * 3 + j`, with
+indices widened to `u32` before the stride arithmetic. The source requires
+full-rank accesses and in-bounds indices for every dimension, with total extent
+at most `0xffffffff`; no runtime bounds checks are inserted. A flat offset that
+falls within the object does not validate an out-of-bounds source dimension.
+The frontend rejects statically known invalid source indices before lowering;
+µIR retains only the flat extent and cannot recover the original dimension bounds.
+Host memory contents use the same flat row-major order; nested host arrays are
+not part of this ABI.
+
+=== Blocking stream instructions
+
+* `x:T = pop endpoint`
+* `push endpoint, value`
+
+A `pop` requires an `istream<T>` endpoint, consumes one token, and
+produces one scalar of type `T`. A `push` requires an `ostream<T>`
+endpoint and a scalar value of exactly type `T`; it produces no scalar result.
+An endpoint is a matching parameter or a local FIFO name such as `q`.
+`pop q` selects its reader and `push q, value` selects its writer. Explicit
+`q.reader` / `q.writer` projections remain accepted and must match the operation.
+Widths and signedness must match; an explicit scalar conversion must precede
+a write when needed. Neither operation has an address operand.
+
+The Python instruction objects are `PopOp(dest, type, endpoint)` and
+`PushOp(endpoint, value)`. Their text forms round-trip through the
+canonical parser and formatter.
+
+[source,text]
+----
+func relay(input:istream<u8>, output:ostream<u8>) -> u8
+
+block entry:
+    value_0:u8 = pop input
+    push output, value_0
+    ret value_0
+----
+
+Both instructions MUST be blocking effects. A `pop` completes only when one
+input token is accepted; a `push` completes only when one output token is
+accepted. Otherwise the operation remains pending. A blocked `push` retains
+its offered value. A completed `pop`'s scalar result remains available to its
+consumers. Endpoint types MUST NOT implicitly change these completion rules.
+
+*Deferred:* nonblocking `try_pop` / `try_push` would make one transfer attempt
+and return a success status. A popped value would be usable only on success;
+failure would transfer no token. These are distinct effectful operations that
+require their own typing, control lowering, and communication-model semantics.
+They are not implemented; no result representation or accepted syntax is defined
+here.
+
+The instruction sequence records joint access order across all stream ports,
+including operations on different endpoints. DCE must retain an unused read;
+CSE must not merge repeated reads or writes; scalar rewrites must preserve the
+values consumed by writes. Scheduling must preserve this joint effect order,
+rather than deriving independent orders for each port. Endpoint identity is
+unchanged by scalar SSA renaming.
+
+Finite FIFO storage, connection ownership, and concurrent execution are
+specified separately from these operations. µIR declares local FIFO storage
+and uses explicit `fork` / `join` instructions below. External stage composition
+also remains available through the Python descriptor. A sequence of ordinary
+`call` instructions does not imply concurrent execution. See
+xref:uhls_stream_io_spec.adoc[the stream I/O specification] for composition and
+proof obligations.
+
 === Function-local arrays
 
 Function-local arrays are declared before the first basic block:
@@ -201,6 +302,70 @@ Rules:
 * `N` is a positive integer constant
 * `T` is a scalar element type
 * local arrays are addressable memory objects and may be used by `load`, `store`, and array-valued call operands
+
+The declaration establishes an object identity and size, not initial contents.
+Initialization is represented by explicit stores in basic blocks. For example,
+the partial µC initializer `uint32_t A[3] = {value};` lowers to a declaration
+plus stores of `value`, zero, and zero at the original declaration's execution
+point. Reaching those stores again repeats initialization; the prologue itself
+does not execute stores or clear memory.
+Multidimensional declarations flatten to the same prologue form, for example
+`local A[6]:u16` for `uint16_t A[2][3]`. Nested and brace-elided positional source
+initializers produce explicit row-major stores, including zero stores for
+omitted elements within each subobject. The source shape is not stored here.
+
+Each local declaration denotes one physical object owned by its function
+instance throughout capacity-one invocations. Distinct local objects, including identically named
+objects in different functions, remain distinct. Invocation-local contents
+are undefined until explicitly written during that invocation; neither reset
+nor admission implicitly initializes the array. Residual physical bits are
+not persistent source-level state. This describes undefined element values,
+not undefined behavior for the entire program; otherwise required effects and
+control ordering remain in force.
+
+An ordinary blocking call may pass a local array to a compatible whole-array
+parameter, including an imported helper. Repeated actual arguments alias the
+same object, and nested forwarding preserves that identity. The caller retains
+ownership while the callee borrows access. The implemented synthesis profile
+supports fixed one-dimensional extents of `1..0xffffffff` elements (the `u32`
+address limit) and byte-sized integer elements;
+it excludes concurrent array borrowing through `fork` and callable export of
+functions that own local arrays. Each executed index must be within the
+declared bounds; no wrapping-address semantics is implied.
+The current SPIN hierarchy extractor rejects every procedure owning local
+arrays, including a procedure that also accesses external memory, until the
+private storage is represented in the communication model.
+
+=== Function-local FIFOs
+
+A finite FIFO is declared before the first basic block:
+
+* `local q:stream<T> depth=D`
+
+`T` is a scalar integer token type and `D` is a positive compile-time integer.
+The Python representation is
+`Function.local_streams["q"] = {"element_type": "u8", "depth": 4}`.
+The object is distinct from scalar SSA and addressed arrays. Its name `q`
+selects the reader in `pop q`, the writer in `push q, value`, and the direction
+of the callee's `istream<T>` / `ostream<T>` formal in `call child(q)` or
+`fork child(q)`. A call therefore requires a known stream parameter to infer
+the direction; a bare FIFO cannot be passed to an unknown or scalar parameter.
+Forwarding preserves FIFO identity and does not copy queued tokens.
+
+Internally, the reader and writer remain distinct capabilities. The explicit
+spellings `q.reader` and `q.writer` remain accepted and resolve to those same
+identities; changing the spelling cannot bypass alias or borrowing checks.
+Passing `q` to one input and one output formal selects complementary sides;
+passing it twice to input formals aliases one reader and is rejected. The object
+cannot be used as a scalar, an indexed memory reference, or a return value.
+
+Each function activation owns its declared FIFOs. They are empty on entry and
+must be drained before normal completion; return does not discard residual
+tokens. Hardware retains finite registered storage without empty bypass or
+full-FIFO replacement on a simultaneous read. Reset clears occupancy and aborts
+the activation. The interpreter allocates fresh owned queues per activation and
+checks the same empty-completion condition; its instruction scheduling is not
+cycle-accurate.
 
 === Additional instruction
 
@@ -225,9 +390,12 @@ Extended µIR may include direct calls:
 
 Semantics:
 
-* arguments may be scalar SSA values or array objects
+* arguments may be scalar SSA values, array objects, or named directional stream endpoints
 * scalar arguments are evaluated before the call
 * array arguments name an existing array parameter or `local` array object
+* stream arguments name endpoint parameters or local FIFO projections of
+  exactly matching direction and element type; one call cannot alias an endpoint
+  across multiple formals
 * `f` is a statically named function
 * the call returns zero or one scalar value
 * the call may have side effects unless otherwise specified
@@ -239,6 +407,87 @@ Restrictions:
 * no variadic calls
 * no aggregate return values
 * no function pointers
+
+=== Explicit fork/join instructions
+
+* `job:task<u32> = fork consume(q, scalar)`
+* `result:u32 = join job`
+
+The Python objects are `ForkOp(handle, type, callee, operands)`, with
+`type=TaskType(result_type)`, and `JoinOp(handle, dest, type)` for the joined
+scalar result. The typed left-hand side keeps the same
+result/operation/arguments layout as a call. `task<T>` denotes
+one outstanding invocation that will produce `T`, not a scalar or a hardware
+thread ID. The declared type must match the callee's return and the join result.
+Each unique function-local handle has exactly one later matching join; only that
+join may consume it. Handles cannot be used in arithmetic, copied, stored,
+passed as arguments, or returned.
+The current profile requires a typed scalar join matching the child's return;
+void or discarded-result joins are rejected.
+
+A fork posts one child invocation after its arguments and preceding ordered
+effects are ready. The parent may continue even while the child request is
+unaccepted. A join waits for the child's response, exposes its retained scalar
+result, and orders subsequent effects and return. Ordinary `call` instructions
+retain blocking semantics. Neither fork nor call transfers a stream token.
+
+Forwarding an endpoint delegates that direction to the child until the matching
+join. The parent may use the complementary endpoint but cannot access or
+redelegate the same direction in that interval. Direction and token type must
+match exactly; distinct formals cannot alias the same endpoint. Task-containing
+functions require a straight-line block or the canonical task lifetime used by
+the bounded memory producer: fork before the loop, one matching join outside
+it on every returning path, and neither operation on a backedge. The hardware profile
+also requires a dedicated stream-bearing child without addressed
+memory, nested tasks, or branches throughout its callees. In addition to
+straight-line children, the bounded consumer profile permits one canonical
+loop with a zero-based unit induction, a literal upper bound, one blocking pop,
+and a zero-initialized scalar sum returned at exit. Its parent may retain a
+second canonical literal-bound loop loading `memory[index]` and pushing the
+loaded value into its local FIFO before joining the child. A bounded transform
+leaf instead accepts two readers followed by one writer of the same element
+type. Each iteration performs `pop A`, `pop B`, pure scalar computation, then
+`push C, value`; it returns the literal bound. This profile requires a
+straight-line parent and has only the induction carry, without an accumulation
+carry or payload-dependent control. Other stream loops remain
+unsupported; see xref:uhls_stream_io_spec.adoc[the stream I/O specification]. Stream-bearing
+descendants also require dedicated physical callsites. The parent may perform
+addressed memory operations while that child executes. Static hardware routing
+currently requires one direct actor for each physical reader and writer, and
+one physical binding per endpoint formal.
+
+A bounded consumer or transform may instead be selected from a generated
+`.uhlslib` package with the recognized `bounded_consumer_v1` or
+`bounded_transform_v1` stream profile respectively. Its typed signature
+resolves a bodyless `fork`, including the direction of a bare local FIFO
+argument. Verification uses that header for task result types and endpoint
+borrowing; it does not insert an executable source body. The µIR interpreter
+still requires the child's source implementation for functional execution.
+
+[source,text]
+----
+func parent(value:u32) -> u32
+local q:stream<u32> depth=1
+block entry:
+    worker:task<u32> = fork consume(q)
+    push q, value
+    result:u32 = join worker
+    ret result
+
+func consume(input:istream<u32>) -> u32
+block entry:
+    value:u32 = pop input
+    ret value
+----
+
+Ordinary calls retain source effect order. If `consume` needs one token, then
+`call consume(q)` before the first `push` deadlocks: the parent waits for the
+child, and the child waits for a token the parent has not produced. Prefilling
+with `push q, value` before the call succeeds when that token fits and suffices
+for the child's reads. Prefilling more tokens than the FIFO can hold also
+blocks before the child starts. Use `fork`, produce tokens, then `join` when
+the producer and consumer need to overlap. Neither scheduling nor FIFO creation
+implicitly converts an ordinary call into concurrent execution.
 
 === Extended frontend/testbench instruction
 
@@ -305,6 +554,11 @@ A µIR function is well-formed iff:
 * `local` declarations, if present, appear before the first basic block
 * array-valued call operands refer to array parameters or `local` arrays
 * direct call targets refer to valid function symbols or declared externals
+* stream reads and writes refer to endpoint parameters or local FIFO projections
+  of the required direction and exact element type, and do not treat endpoints
+  as scalar values
+* each task handle has one fork and one later typed join, and delegated endpoint
+  directions remain exclusive until that join
 * canonical µIR contains no `param` instructions
 
 === Intended use
@@ -327,15 +581,52 @@ A µIR function is well-formed iff:
 
 For HLS scheduling, binding, and FSM generation:
 
-* all user-visible computation is single-procedure
-* non-inlined calls are not allowed
-* extended-call µIR must be transformed before HLS proper
-* calls must be:
-** inlined, or
-** rejected, or
-** replaced by modeled intrinsics
+* direct calls form an acyclic call graph and retain function boundaries by default
+* each reachable call requires a definition or a supported explicit hardware contract
+* repeated calls share one function instance under the selected allocation policy
+* inlining and loop unrolling require explicit input optimization transforms
+* unsupported recursion, missing implementations, and control/storage shapes
+  receive diagnostics; synthesis must not silently erase their boundaries
 
-This keeps the HLS backend simple and algorithm-focused.
+The executable modular profile accepts scalar straight-line bodies, nested and
+sequential branches with scalar merges, structured pre-test loops, and capacity-one
+calls. Each loop has a single entry, latch, and header-controlled exit, and may
+contain nested loops, branches, and calls. Iterations do not overlap. Functions
+require one final return. Early/multiple returns, loop-body exits, additional
+latches, and irreducible loops violate the canonical synthesis contract and
+are rejected. Addressed array parameters and instance-owned local arrays use
+the modular memory request/response profile; local objects remain inside the
+composition and do not become top-level memory ports. Legacy intermediate artifacts remain readable through
+their existing stage contracts. See
+xref:uhls_modular_synth_spec.adoc[the modular synthesis revision] for the complete
+target and later implementation gates.
+
+=== Stream synthesis and verification profiles
+
+Straight-line procedures support endpoint parameters, finite local FIFOs,
+blocking transfers, scalar computation, and statically bound endpoint forwarding.
+Explicit fork/join provides parent/child overlap under the restrictions above,
+including a parent that loads addressed memory and pushes tokens to its child.
+Stream-bearing synthesis supports the bounded producer/consumer and transform
+loops above, including generated leaf packages with `bounded_consumer_v1` or
+`bounded_transform_v1` evidence.
+It still rejects branches, other stream loops, general imported stream units,
+and dynamic selection among physical endpoint bindings.
+
+The independent-stage SPIN profile uses endpoint-only procedures and an external
+composition descriptor for channels and concurrent dispatch. A separate local
+hierarchy profile extracts communication control from the generated composed
+µglIR, preserving call/memory routers and FIFO ownership gates. It checks one
+reset-free activation, excludes datapath-dependent communication, and makes
+completion conditional on explicit fair external stream/memory service. Payload
+correctness and general RTL equivalence are outside that proof. See
+xref:uhls_stream_io_spec.adoc[the stream I/O specification] for both profiles.
+
+The µIR interpreter executes local FIFOs, blocking transfers, ordinary calls,
+and explicit fork/join with a deterministic cooperative scheduler. It reports
+a deadlock when all unfinished activations are blocked and retains the existing
+step limit. It is a functional reference, not a cycle model or a general liveness
+proof. The µhIR interpreter still diagnoses streams/tasks as unsupported.
 
 === Software backend subset
 

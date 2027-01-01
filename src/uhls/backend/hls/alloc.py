@@ -8,6 +8,8 @@ import re
 
 from uhls.backend.hls.impl import MemoryPolicy, select_memory_implementation
 from uhls.backend.hls.lib import format_component_spec, parse_component_spec
+from uhls.backend.hls.streams import endpoint_types, is_stream_operation, stream_type
+from uhls.backend.hls.memory import is_memory_operation, memory_byte_count, memory_element_type, memory_types
 from uhls.backend.hls.uhir.model import (
     UHIRConstant,
     UHIRDesign,
@@ -38,6 +40,8 @@ _FIXED_ALLOCATIONS = {
     "loop": (_CONTROL_FU, 0, 0),
     "CALL": (_CONTROL_FU, 0, 0),
     "call": (_CONTROL_FU, 0, 0),
+    "pop": (_CONTROL_FU, 0, 0),
+    "push": (_CONTROL_FU, 0, 0),
     "PHI": (_CONTROL_FU, 0, 0),
     "phi": (_CONTROL_FU, 0, 0),
     "PRINT": (_CONTROL_FU, 0, 0),
@@ -54,9 +58,9 @@ _FIXED_ALLOCATIONS = {
 }
 _ALLOCATION_ALGORITHMS = frozenset({"min_delay", "min_ii"})
 _STRUCTURAL_EXECUTABILITY_OPS = frozenset(
-    {"nop", "branch", "loop", "call", "phi", "print", "const", "param", "sel", "ret"}
+    {"nop", "branch", "loop", "call", "phi", "print", "const", "param", "sel", "ret", "pop", "push"}
 ) | _ADAPTER_OPS
-_IMPLICIT_EXECUTABILITY_OPS = frozenset({"br", "cbr", "call", "const", "param", "phi", "print", "ret"})
+_IMPLICIT_EXECUTABILITY_OPS = frozenset({"br", "cbr", "fork", "join", "call", "const", "param", "phi", "print", "ret", "pop", "push"})
 
 
 def dummy_executability_graph() -> ExecutabilityGraph:
@@ -213,13 +217,18 @@ def lower_seq_to_alloc(
     memory_vendor_components: Mapping[str, Mapping[str, object]] | None = None,
 ) -> UHIRDesign:
     """Annotate one seq-stage design with chosen resource types and delays."""
+    from .callable_imports import validate_imported_procedures
+
+    validate_imported_procedures(design)
     if design.stage != "seq":
         raise ValueError(f"alloc lowering expects seq-stage µhIR input, got stage '{design.stage}'")
 
     graph = _normalize_executability_graph(executability_graph)
-    candidates = _validate_and_collect_allocations(graph, algorithm=algorithm)
+    modular = any(node.attributes.get("interface") == "req_resp" for region in design.regions for node in region.nodes)
+    candidates = _validate_and_collect_allocations(graph, algorithm=algorithm, dynamic_memory=modular)
     value_types = _design_value_types(design)
-    memory_impls = _design_memory_implementations(
+    region_value_types = _region_value_types(design, value_types)
+    memory_impls = {} if modular else _design_memory_implementations(
         design,
         memory_policy=memory_policy,
         memory_vendor_components=memory_vendor_components,
@@ -232,7 +241,8 @@ def lower_seq_to_alloc(
     allocated.schedule = _clone_schedule(design.schedule)
     allocated.resources = [_clone_resource(resource) for resource in design.resources]
     allocated.regions = [
-        _allocate_region(region, candidates, value_types, memory_impls, algorithm=algorithm) for region in design.regions
+        _allocate_region(region, candidates, region_value_types[region.id], memory_impls, algorithm=algorithm, modular=modular)
+        for region in design.regions
     ]
     allocated.regions.extend(
         _embed_executability_regions(
@@ -307,6 +317,7 @@ def _validate_and_collect_allocations(
     graph: ExecutabilityGraph,
     *,
     algorithm: str,
+    dynamic_memory: bool = False,
 ) -> dict[str, list[AllocationCandidate]]:
     if algorithm not in _ALLOCATION_ALGORITHMS:
         supported = ", ".join(sorted(_ALLOCATION_ALGORITHMS))
@@ -351,6 +362,7 @@ def _validate_and_collect_allocations(
         operation
         for operation in _UIR_LANGUAGE_OPCODES
         if operation not in _IMPLICIT_EXECUTABILITY_OPS and not executable_on.get(operation)
+        and not (dynamic_memory and operation in {"load", "store"})
     )
     if missing:
         names = ", ".join(missing)
@@ -457,6 +469,8 @@ def _used_executability_operations(regions: list[UHIRRegion]) -> set[str]:
         if region.kind == "executability":
             continue
         for node in region.nodes:
+            if (is_memory_operation(node) or is_stream_operation(node)) and node.attributes.get("class") == _CONTROL_FU:
+                continue  # Transaction ports do not require a physical memory FU.
             operation = _embedded_executability_opcode(node.opcode)
             if operation is not None:
                 operations.add(operation)
@@ -480,6 +494,7 @@ def _allocate_region(
     memory_impls: dict[str, object],
     *,
     algorithm: str,
+    modular: bool = False,
 ) -> UHIRRegion:
     allocated = UHIRRegion(id=region.id, kind=region.kind, parent=region.parent)
     allocated.region_refs = [UHIRRegionRef(ref.target) for ref in region.region_refs]
@@ -491,10 +506,19 @@ def _allocate_region(
 
     local_value_types = dict(value_types)
     for node in region.nodes:
+        if node.opcode == "nop" and node.attributes.get("role") == "source":
+            params = node.attributes.get("params", ())
+            param_types = node.attributes.get("param_types", ())
+            if isinstance(params, tuple) and isinstance(param_types, tuple):
+                local_value_types.update(zip(params, param_types))
+                local_value_types.update(endpoint_types(node))
+                local_value_types.update(memory_types(node))
+    for node in region.nodes:
         if node.result_type is None:
             continue
+        local_value_types[node.id] = node.result_type
         for source_id in source_ids_by_node.get(node.id, ()):
-            local_value_types.setdefault(source_id, node.result_type)
+            local_value_types[source_id] = node.result_type
 
     value_rewrites: dict[str, str] = {}
     final_node_by_original: dict[str, str] = {}
@@ -504,14 +528,37 @@ def _allocate_region(
 
     for node in region.nodes:
         rewritten_operands = tuple(value_rewrites.get(operand, operand) for operand in node.operands)
-        working_node = UHIRNode(node.id, node.opcode, rewritten_operands, node.result_type, dict(node.attributes))
-        allocated_node, adapters = _allocate_node_with_adapters(
-            working_node,
-            candidates,
-            local_value_types,
-            memory_impls,
-            algorithm=algorithm,
-        )
+        attributes = dict(node.attributes)
+        # Control selections mirror scalar operands and must follow the same
+        # return adapters. Keep region/owner IDs and predecessor labels intact.
+        for key in ("true_operand", "false_operand", "initial_operand", "backedge_operand"):
+            operand = attributes.get(key)
+            if isinstance(operand, str):
+                attributes[key] = value_rewrites.get(operand, operand)
+        working_node = UHIRNode(node.id, node.opcode, rewritten_operands, node.result_type, attributes)
+        if is_stream_operation(working_node):
+            if not modular:
+                raise ValueError("blocking streams require modular synthesis")
+            endpoint_type = stream_type(local_value_types.get(working_node.operands[0])) if working_node.operands else None
+            if endpoint_type is None:
+                raise ValueError(f"stream operation '{working_node.id}' requires a directional endpoint parameter")
+            working_node.attributes.update({"class": _CONTROL_FU, "ii": 0, "delay": 0, "stream_type": endpoint_type[1]})
+            allocated_node, adapters = working_node, ()
+        elif modular and is_memory_operation(working_node):
+            element = memory_element_type(local_value_types.get(working_node.operands[0])) if working_node.operands else None
+            if element is None:
+                raise ValueError(f"modular memory '{working_node.id}' requires a whole-array memref parameter or local object")
+            memory_byte_count(element)
+            working_node.attributes.update({"class": _CONTROL_FU, "ii": 0, "delay": 0, "memory_type": element})
+            allocated_node, adapters = working_node, ()
+        else:
+            allocated_node, adapters = _allocate_node_with_adapters(
+                working_node,
+                candidates,
+                local_value_types,
+                memory_impls,
+                algorithm=algorithm,
+            )
         pre_adapters = [adapter for adapter in adapters if adapter.binding_name.startswith("operand")]
         return_adapters = [adapter for adapter in adapters if adapter.binding_name == "return"]
 
@@ -800,6 +847,40 @@ def _infer_memory_candidate_plan(
             f"no typed memory allocation available for node '{node.id}' with resource '{memory_choice.component_spec}'"
         )
     return plan
+
+
+def _region_value_types(design: UHIRDesign, fallback: dict[str, str]) -> dict[str, dict[str, str]]:
+    """Keep ancestor/live-in scalar types in their owning function's scope."""
+    by_id = {region.id: region for region in design.regions}
+    groups: dict[str, list[UHIRRegion]] = {}
+    owners: dict[str, str] = {}
+    for region in design.regions:
+        root = region
+        visited: set[str] = set()
+        while root.parent in by_id:
+            if root.id in visited:
+                raise ValueError(f"cyclic region ownership at '{root.id}'")
+            visited.add(root.id)
+            root = by_id[root.parent]
+        owners[region.id] = root.id
+        groups.setdefault(root.id, []).append(region)
+    scopes: dict[str, dict[str, str]] = {}
+    for root_id, members in groups.items():
+        scope = dict(fallback)
+        for node in by_id[root_id].nodes:
+            if node.attributes.get("role") == "source":
+                scope.update(zip(node.attributes.get("params", ()), node.attributes.get("param_types", ())))
+                scope.update(endpoint_types(node))
+                scope.update(memory_types(node))
+        for member in members:
+            nodes = {node.id: node for node in member.nodes}
+            scope.update((node.id, node.result_type) for node in member.nodes if node.result_type is not None)
+            for mapping in member.mappings:
+                node = nodes.get(mapping.node_id)
+                if node is not None and node.result_type is not None:
+                    scope[mapping.source_id] = node.result_type
+        scopes[root_id] = scope
+    return {region_id: scopes[owner] for region_id, owner in owners.items()}
 
 
 def _design_value_types(design: UHIRDesign) -> dict[str, str]:

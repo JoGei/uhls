@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from uhls.middleend.uir import (
     BinaryOp,
     CallOp,
+    ForkOp,
+    JoinOp,
     CompareOp,
     CondBranchOp,
     Function,
@@ -17,6 +19,8 @@ from uhls.middleend.uir import (
     PrintOp,
     ReturnOp,
     StoreOp,
+    PopOp,
+    PushOp,
     UnaryOp,
     Variable,
 )
@@ -87,6 +91,8 @@ def build_block_dfg(function: Function, block_label: str) -> BasicBlockDFG:
     last_scalar_def: dict[str, str] = {}
     # Conservatively serialize repeated accesses to the same named array.
     last_memory_access: dict[str, str] = {}
+    # Blocking access order is joint across ports, not one order per endpoint.
+    last_stream_access: str | None = None
 
     for index, instruction in enumerate(block.instructions):
         node_id = f"{block.label}:{index}"
@@ -107,6 +113,10 @@ def build_block_dfg(function: Function, block_label: str) -> BasicBlockDFG:
             _instruction_memory_arrays(instruction),
             last_memory_access,
         )
+        if isinstance(instruction, (PopOp, PushOp, ForkOp, JoinOp)):
+            if last_stream_access is not None:
+                _append_edge(edges, seen_edges, last_stream_access, node_id, "stream", "order")
+            last_stream_access = node_id
         for name in node.defines:
             last_scalar_def[name] = node_id
 
@@ -203,6 +213,8 @@ def _connect_terminator_convergence(
 
 
 def _instruction_defines(instruction: object) -> tuple[str, ...]:
+    if isinstance(instruction, ForkOp):
+        return (instruction.handle,)
     dest = getattr(instruction, "dest", None)
     if isinstance(dest, str):
         return (dest,)
@@ -210,6 +222,8 @@ def _instruction_defines(instruction: object) -> tuple[str, ...]:
 
 
 def _instruction_uses(instruction: object) -> tuple[str, ...]:
+    if isinstance(instruction, JoinOp):
+        return (instruction.handle,)
     if isinstance(instruction, PhiOp):
         return ()
     if isinstance(instruction, UnaryOp):
@@ -220,7 +234,11 @@ def _instruction_uses(instruction: object) -> tuple[str, ...]:
         return _operand_names(instruction.index)
     if isinstance(instruction, StoreOp):
         return _operand_names(instruction.index) + _operand_names(instruction.value)
-    if isinstance(instruction, CallOp):
+    if isinstance(instruction, PopOp):
+        return (instruction.endpoint,)
+    if isinstance(instruction, PushOp):
+        return (instruction.endpoint,) + _operand_names(instruction.value)
+    if isinstance(instruction, (CallOp, ForkOp)):
         names: list[str] = []
         for operand in instruction.operands:
             names.extend(_operand_names(operand))

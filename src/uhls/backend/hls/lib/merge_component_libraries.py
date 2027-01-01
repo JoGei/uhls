@@ -54,6 +54,18 @@ def merged_component_library_payload(input_paths: list[Path], output_path: Path)
                     hdl["gds_files"] = [
                         _rewrite_path(entry, library_path.parent, out_root) for entry in hdl["gds_files"]
                     ]
+            previous = components.get(str(name))
+            if isinstance(previous, dict) and ("callable" in previous or "callable" in copied):
+                from uhls.backend.hls.lib.callable import callable_implementation_identity
+
+                # Independent packages may share a transitive callable. Resolve
+                # paths first and compare implementation bytes, so relocating
+                # an identical package does not create a spurious conflict.
+                if ("callable" not in previous or "callable" not in copied
+                        or callable_implementation_identity(previous, out_root)
+                        != callable_implementation_identity(copied, out_root)):
+                    raise ValueError(f"conflicting callable component '{name}' while merging '{library_path}'")
+                continue
             components[str(name)] = copied
     return merged
 

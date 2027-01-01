@@ -4,9 +4,11 @@ import unittest
 from dataclasses import dataclass, field
 from textwrap import dedent
 
-from uhls.backend.hls.uhir import create_builtin_gopt_pass, lower_module_to_seq, parse_uhir, run_gopt_passes
-from uhls.interpreter import run_uhir, run_uir
+from uhls.backend.hls.uhir import create_builtin_gopt_pass, format_uhir, lower_module_to_seq, parse_uhir, run_gopt_passes
+from uhls.frontend import lower_source_to_uir
+from uhls.interpreter import InterpreterError, UHIRInterpreter, run_uhir, run_uir
 from uhls.middleend.uir import BinaryOp, Block as UIRBlock, CallOp, Function as UIRFunction, Module, Parameter, ReturnOp, parse_module
+from test.backend.legacy_uhir import lower_legacy_seq_fixture
 
 
 @dataclass
@@ -558,7 +560,9 @@ class InterpreterTests(unittest.TestCase):
         )
 
         design = run_gopt_passes(
-            lower_module_to_seq(module, top="dot4"),
+            # These passes transform the historical loop dialect. The default
+            # retained-loop representation is covered by the tests above.
+            lower_legacy_seq_fixture(module, top="dot4"),
             [
                 create_builtin_gopt_pass("infer_loops"),
                 create_builtin_gopt_pass("translate_loop_dialect"),
@@ -572,6 +576,123 @@ class InterpreterTests(unittest.TestCase):
         )
 
         self.assertEqual(result.return_value, 10)
+
+    def test_uhir_retained_loop_carries_update_simultaneously(self) -> None:
+        module = parse_module(dedent("""
+            func swap(n:i32, a:i32, b:i32) -> i32
+            block entry:
+                br header
+            block header:
+                i:i32 = phi(entry: 0:i32, body: next)
+                left:i32 = phi(entry: a, body: right)
+                right:i32 = phi(entry: b, body: left)
+                keep:i1 = lt i, n
+                cbr keep, body, exit
+            block body:
+                next:i32 = add i, 1:i32
+                br header
+            block exit:
+                scaled:i32 = mul left, 100:i32
+                result:i32 = add scaled, right
+                ret result
+        """))
+        design = lower_module_to_seq(module)
+        for candidate in (design, parse_uhir(format_uhir(design))):
+            interpreter = UHIRInterpreter()
+            for n in (-2, 0, 1, 2, 5, 0):
+                with self.subTest(n=n):
+                    result = interpreter.run(candidate, {"n": n, "a": 7, "b": 3})
+                    self.assertEqual(result.return_value, 703 if n <= 0 or n % 2 == 0 else 307)
+
+    def test_uhir_retained_nested_loops_reenter_with_branches_and_calls(self) -> None:
+        module = lower_source_to_uir("""
+            int32_t helper(int32_t x) { return x * 3 + 1; }
+            int32_t nested(int32_t n) {
+                int32_t i; int32_t j; int32_t total = 2;
+                for (i = 0; i < n; i = i + 1) {
+                    int32_t row = 0;
+                    if (i > 0) {
+                        for (j = 0; j < i; j = j + 1) {
+                            if (j < 2) { row = row + helper(i + j); }
+                            else { row = row - 1; }
+                        }
+                    }
+                    total = total + row + helper(i);
+                }
+                if (total > 5) { total = total * 2; }
+                return total;
+            }
+            int32_t twice(int32_t n) { return nested(n) + nested(n + 1); }
+        """)
+        design = lower_module_to_seq(module, top="twice")
+
+        def expected(n):
+            total = 2
+            for i in range(n):
+                row = sum((i + j) * 3 + 1 if j < 2 else -1 for j in range(i))
+                total += row + i * 3 + 1
+            return total * 2 if total > 5 else total
+
+        for candidate in (design, parse_uhir(format_uhir(design))):
+            for n in (-3, 0, 1, 2, 4, 6):
+                with self.subTest(n=n):
+                    result = run_uhir(candidate, {"n_0": n})
+                    self.assertEqual(result.return_value, expected(n) + expected(n + 1))
+
+    def test_uhir_retained_inverted_loop_uses_final_header_values(self) -> None:
+        module = parse_module(dedent("""
+            func countdown(n:i32) -> i32
+            block entry:
+                br header
+            block header:
+                current:i32 = phi(entry: n, body: next)
+                next:i32 = sub current, 1:i32
+                finished:i1 = lt current, 1:i32
+                cbr finished, exit, body
+            block body:
+                br header
+            block exit:
+                ret current
+        """))
+        design = lower_module_to_seq(module)
+        for candidate in (design, parse_uhir(format_uhir(design))):
+            for n in (-2, 0, 1, 4):
+                with self.subTest(n=n):
+                    self.assertEqual(run_uhir(candidate, {"n": n}).return_value, min(n, 0))
+
+    def test_uhir_retained_loop_calls_header_on_final_false_test(self) -> None:
+        module = lower_source_to_uir("""
+            int32_t limit(int32_t x) { return x; }
+            int32_t count(int32_t n) {
+                int32_t i; int32_t total = 0;
+                for (i = 0; limit(i) < n; i = i + 1) { total = total + i + 1; }
+                return total;
+            }
+        """)
+        design = parse_uhir(format_uhir(lower_module_to_seq(module, top="count")))
+        for n in (-2, 0, 1, 4):
+            with self.subTest(n=n):
+                result = run_uhir(design, {"n_0": n}, trace=True)
+                calls = [event for event in result.state.trace if event.kind == "call" and event.opcode == "call"]
+                count = max(n, 0)
+                self.assertEqual(result.return_value, count * (count + 1) // 2)
+                self.assertEqual(len(calls), count + 1)
+
+    def test_uhir_retained_empty_literal_loop_honors_step_limit(self) -> None:
+        module = parse_module(dedent("""
+            func forever() -> i32
+            block entry:
+                br header
+            block header:
+                cbr 1:i1, body, exit
+            block body:
+                br header
+            block exit:
+                ret 0:i32
+        """))
+        design = lower_module_to_seq(module)
+        with self.assertRaisesRegex(InterpreterError, "step limit exceeded"):
+            run_uhir(design, step_limit=20)
 
     def test_uhir_executes_interprocedural_call_with_inferred_live_ins(self) -> None:
         """Seq-stage µhIR should infer callee live-ins for procedure calls."""

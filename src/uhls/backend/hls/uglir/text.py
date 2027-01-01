@@ -19,11 +19,14 @@ from .model import (
     UGLIRResource,
     UGLIRSeqBlock,
     UGLIRSeqUpdate,
+    generated_module_catalog,
 )
 
 _IDENT_RE = r"[A-Za-z_][\w$]*"
+_TYPED_INT_RE = re.compile(r"(?<![\w$])(-?\d+):(i|u)(\d+)\b")
 _RESOURCE_VALUE_RE = r"[A-Za-z_][\w$]*(?:<[^>\n]+>)?"
 _DESIGN_RE = re.compile(rf"^design\s+({_IDENT_RE})$")
+_MODULE_RE = re.compile(rf"^module\s+({_IDENT_RE})\s*\{{$")
 _STAGE_RE = re.compile(r"^stage\s+(uglir)$")
 _COMPONENT_LIBRARY_RE = re.compile(r"^component_library\s+(.+)$")
 _PORT_RE = re.compile(rf"^(input|output)\s+({_IDENT_RE})\s*:\s*(.+)$")
@@ -66,9 +69,29 @@ def parse_uglir(text: str) -> UGLIRDesign:
     index += 1
 
     design = UGLIRDesign(name=name, stage=stage)
+    _parse_module_body(lines, index, design, is_root=True)
+    try:
+        catalog = generated_module_catalog(design)
+    except ValueError as exc:
+        raise UGLIRParseError(str(exc)) from exc
+    for module in catalog.values():
+        _validate_uglir_design(module, require_resources=module is design)
+    return design
+
+
+def _parse_module_body(lines: list[str], index: int, design: UGLIRDesign, *, is_root: bool) -> int:
     while index < len(lines):
         line = lines[index]
         line_number = index + 1
+        if not is_root and line == "}":
+            return index + 1
+        if match := _MODULE_RE.fullmatch(line):
+            if not is_root:
+                raise UGLIRParseError("generated module definitions must be declared on the root design")
+            module = UGLIRDesign(name=match.group(1))
+            index = _parse_module_body(lines, index + 1, module, is_root=False)
+            design.modules.append(module)
+            continue
         if component_library := _try_parse_component_library(line):
             design.component_libraries.append(component_library)
             index += 1
@@ -112,8 +135,9 @@ def parse_uglir(text: str) -> UGLIRDesign:
             continue
         raise UGLIRParseError(f"unsupported top-level µglIR syntax at line {line_number}: {line!r}")
 
-    _validate_uglir_design(design)
-    return design
+    if not is_root:
+        raise UGLIRParseError(f"unterminated generated module '{design.name}'")
+    return index
 
 
 def parse_uglir_file(path: str | Path) -> UGLIRDesign:
@@ -344,7 +368,20 @@ def _parse_seq_block(lines: list[str], index: int) -> tuple[UGLIRSeqBlock, int]:
         raise UGLIRParseError(f"unterminated seq block '{seq_block.clock}'")
     line = lines[index]
     if_match = _IF_RE.fullmatch(line)
+    # A resetless block may start with a guarded update. Only a leading
+    # if/else pair denotes reset; a plain if remains an update enable.
+    has_else = False
     if if_match is not None:
+        depth = 1
+        for end in range(index + 1, len(lines)):
+            if depth == 1 and lines[end] == "} else {":
+                has_else = True
+                break
+            depth += lines[end].count("{") - lines[end].count("}")
+            if depth == 0:
+                has_else = end + 1 < len(lines) and lines[end + 1] == "else {"
+                break
+    if if_match is not None and has_else:
         seq_block.reset = _unwrap_parenthesized_expr(if_match.group(1).strip())
         index += 1
         seq_block.reset_updates, index = _parse_seq_updates_until(lines, index, "}")
@@ -528,10 +565,10 @@ def _is_nesting_close(text: str, index: int) -> bool:
     return False
 
 
-def _validate_uglir_design(design: UGLIRDesign) -> None:
+def _validate_uglir_design(design: UGLIRDesign, *, require_resources: bool = True) -> None:
     if design.stage != "uglir":
         raise UGLIRParseError(f"µglIR parser expects stage 'uglir', got stage '{design.stage}'")
-    if not design.resources:
+    if require_resources and not design.resources:
         raise UGLIRParseError("µglIR design must declare resources")
 
     resource_ids = {resource.id for resource in design.resources}
@@ -586,7 +623,8 @@ def _split_seq_target(target: str) -> tuple[str, str | None]:
 
 def _validate_uglir_expr_identifiers(expr: str, signal_names: set[str], prefix: str) -> None:
     allowed = signal_names | {"true", "false"}
-    for ident in _UGLIR_EXPR_IDENT_RE.findall(expr):
+    # Literal type suffixes are not signal references (including in enables).
+    for ident in _UGLIR_EXPR_IDENT_RE.findall(_TYPED_INT_RE.sub("", expr)):
         if ident not in allowed:
             raise UGLIRParseError(f"{prefix} references unknown signal")
 

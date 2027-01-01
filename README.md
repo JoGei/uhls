@@ -159,9 +159,15 @@ Helpful for common workflows:
 
 - `dot` from Graphviz for `uhls view --dot` and the `make views` targets
 - `verilator` for `uhls run --backend=verilator`
+- SPIN 6.5.2+ in the 6.x series and a GCC/Clang-compatible C compiler for `uhls verify`
 - `yosys` plus an OpenROAD Flow setup for the ASIC-oriented `make asic` flow
 
 ## usage
+
+The [modular synthesis quickstart](doc/uhls_modular_quickstart.adoc) covers the
+v0.1.0 scope, C-to-RTL execution, callable packages, and checked stream designs.
+See the specifications for [scope and limitations](doc/uhls_modular_synth_spec.adoc)
+and the [stream proof boundary](doc/uhls_stream_io_spec.adoc).
 
 The fastest way to explore the tool is to run the repository-local CLI:
 
@@ -169,76 +175,176 @@ The fastest way to explore the tool is to run the repository-local CLI:
 ./uhls --help
 ```
 
-A minimal frontend flow from C to RTL (via C->µIR->µhIR->µglIR->.v):
-
-**frontend**
-
-```bash
-./uhls parse examples/dot4_relu/dot4_relu.c -o dot4_relu.uir
-./uhls opt dot4_relu.uir -p inline,prune,dce,cse,copy_prop,const_prop,dce -o dot4_relu.opt.uir
-./uhls run dot4_relu.opt.uir
-```
-
-**midend**
+A minimal C-to-RTL flow preserves callable function units. The
+[modular_calls regression case](test/regression/modular_calls/README.adoc)
+has two different callers sharing one `helper` instance. Run this from the repository root:
 
 ```bash
-./uhls seq dot4_relu.opt.uir --top dot4_relu -o dot4_relu.uhir
-./uhls gopt dot4_relu.uhir -p infer_loops,translate_loop_dialect,infer_static,simplify_static_control,predicate,fold_predicates -o dot4_relu.opt.uhir
-./uhls alloc dot4_relu.opt.uhir -exg src/uhls/backend/hls/impl/generic/gen.uhlslib.json --mem=autoram+1024 --vendor=src/uhls/backend/hls/impl/vendor/ihp130/ihp130.uhlslib.json -o dot4_relu.alloc.uhir
-./uhls sched --algo asap dot4_relu.alloc.uhir -o dot4_relu.sched.uhir
-./uhls bind dot4_relu.sched.uhir --algo left_edge --flatten -o dot4_relu.bind.uhir
-./uhls fsm dot4_relu.bind.uhir --encoding=binary -o dot4_relu.fsm.uhir
+export UHLS_ROOT="$PWD"
+mkdir -p modular_calls_build
+./uhls parse test/regression/modular_calls/modular_calls.c -o modular_calls_build/input.uir
+./uhls run modular_calls_build/input.uir --function modular_calls --arg x_0=3
+./uhls seq modular_calls_build/input.uir --top modular_calls -o modular_calls_build/seq.uhir
+./uhls alloc modular_calls_build/seq.uhir -exg src/uhls/backend/hls/impl/generic/gen.uhlslib.json -o modular_calls_build/alloc.uhir
+./uhls sched modular_calls_build/alloc.uhir --algo asap -o modular_calls_build/sched.uhir
+./uhls bind modular_calls_build/sched.uhir -o modular_calls_build/bind.uhir
+./uhls fsm modular_calls_build/bind.uhir -o modular_calls_build/fsm.uhir
+./uhls glue modular_calls_build/fsm.uhir -o modular_calls_build/design.uglir
+./uhls rtl modular_calls_build/design.uglir --hdl verilog -o modular_calls_build/design.v
 ```
 
-**backend**
+The interpreter returns `26` for `x=3`; the frontend names that parameter `x_0`
+in µIR. The RTL contains four callable function
+definitions and a composition module; each function accepts one invocation at
+a time through `req_valid/req_ready` and `resp_valid/resp_ready`. The generic
+component library supplies the arithmetic HDL dependencies.
+
+The modular profile supports scalar procedures with nested and
+sequential branches and loops, scalar merges, and acyclic direct calls. Each branch runs
+only its selected arm, including calls to shared helpers. See the runnable
+[modular branches regression case](test/regression/modular_branches/README.adoc).
+The [modular loops regression case](test/regression/modular_loops/README.adoc)
+adds retained loops with atomic carried-value updates and one active iteration at a time.
+Canonical control is required: loops exit through their header condition and
+functions have one final return. Early returns and other noncanonical control
+are rejected. The [modular memory regression case](test/regression/modular_memory/README.adoc)
+adds addressed loads/stores, aliased array arguments, and shared helpers with
+separate memory request/response handshakes, including same-cycle completion.
+The [modular library regression case](test/regression/modular_library/README.adoc)
+exports a loop-and-memory helper, compiles callers without its body, and links independently
+exported callers to one shared helper. Run its build and software/RTL checks with
+`./test/regression/modular_library/run.sh`. The
+[local arrays regression](test/regression/local_arrays/README.adoc) adds fixed
+one-dimensional instance-owned storage, explicit initialization, runtime indexing,
+and borrowing by ordinary source-built or imported helpers. The
+[multidimensional arrays regression](test/regression/multidim_arrays/README.adoc)
+covers fixed source shapes such as `uint16_t A[2][3]`, full-rank indexing, and
+positional initializers. Dimensions may use compile-time expressions; local
+initializers may infer the outermost extent, and `sizeof` produces a compile-time
+byte count. Runtime variable-length arrays remain unsupported.
+These lower row-major into the same flat µIR and memory
+ABI; source calls require matching shapes and host arrays remain flat.
+Exporting functions that own local arrays and pipelined invocation remain
+unsupported. Scheduling diagnoses unsupported constructs. Inlining and unrolling
+are explicit source transformations, and `bind --flatten` is reserved for old
+static artifacts. See the [modular synthesis specification](doc/uhls_modular_synth_spec.adoc)
+for the broader requirements and acceptance goals.
+
+The [stream ordering regression](test/regression/stream_ordering/README.adoc)
+synthesizes straight-line C stages with typed blocking stream ports, connects
+them through registered FIFOs, and extracts their controller behavior for SPIN.
+It detects an ordering deadlock and verifies repairs by FIFO depth or source
+access order. Its runner saves the generated models, reports, and passing RTL;
+the tests also compare model and RTL transfers. See the
+[stream I/O specification](doc/uhls_stream_io_spec.adoc) for the current limits.
+The [local stream regression](test/regression/local_streams/README.adoc) uses
+µIR local FIFO declarations and explicit `fork`/`join` to overlap a memory
+producer with a stream consumer. The µIR interpreter provides a functional
+reference. Its SPIN profile extracts the composed µglIR communication control,
+including FIFO lifetime and call/memory routers. Safety covers arbitrary stalls;
+completion assumes explicitly fair external stream and memory service for one
+reset-free activation. Payload correctness and reset/restart use separate RTL
+checks.
+
+The [bounded stream-loop regression](test/regression/stream_loops/README.adoc)
+adds a retained canonical consumer loop behind a local FIFO: one blocking pop
+and scalar accumulation per iteration, with a literal trip count. It covers
+zero/one/four tokens, underfeeding, and joining before production. RTL checks
+exercise stalls and reset; generated SPIN models retain loop control and derive
+transfer counts from iterations. General stream loops remain outside this
+bounded profile. The [memory/stream-loop regression](test/regression/stream_memory_loops/README.adoc)
+adds a retained parent loop loading memory into that FIFO while the child runs.
+It checks immediate and delayed memory responses, preservation of loaded values
+under FIFO backpressure, and a fork/join lifetime spanning the producer loop.
+
+The [stream library regression](test/regression/stream_library/README.adoc)
+exports that bounded consumer as a relocatable `.uhlslib` package and builds the
+parent without the child's source. RTL uses the packaged module directly; SPIN
+includes its validated generated control model. Source-built and imported
+compositions are compared under stalls, reset, and deliberate deadlocks.
+
+The [two-input stream regression](test/regression/stream_join/README.adoc)
+adds a bounded read/read/compute/write stage with two readers and one writer.
+It covers source-built and separately packaged children, including access-order
+and output-backpressure deadlocks and their FIFO-depth or ordering repairs.
+The generated SPIN model keeps the joint order across all three endpoints;
+arithmetic payload values remain covered by interpreter and RTL checks.
+
+Optional outer bus adapters use the existing commands:
 
 ```bash
-./uhls glue --wrap=slave --protocol=obi dot4_relu.fsm.uhir -o dot4_relu.obi_slave.uglir
-./uhls rtl dot4_relu.obi_slave.uglir --hdl=verilog -o dot4_relu.obi_slave.v
-./uhls drv dot4_relu.obi_slave.uglir --lang=c -o dot4_relu.obi_slave.h
-# to ASIC handoff:
-mkdir -p build/asic
-./uhls asic dot4_relu.obi_slave.uglir --target=ihp130 --outdir build/asic
-# for yosys openroad see examples/Makefile
+./uhls glue modular_calls_build/fsm.uhir --wrap=slave --protocol=obi -o modular_calls_build/obi.uglir
+./uhls rtl modular_calls_build/obi.uglir --hdl verilog -o modular_calls_build/obi.v
+./uhls drv modular_calls_build/obi.uglir --lang=c -o modular_calls_build/obi.h
 ```
 
-To run the frontend->middleend->backend pipeline above on the example `dot4_relu` through the example Makefile and emit generated artifacts under `./build/` in the directory you invoked `make` from:
+Calls between function units use their handshake directly; the bus adapter
+surrounds the composition. Source and graph inspection remain available through
+`uhls view`:
 
 ```bash
-make -C examples [STEM=dot4_relu]
+./uhls view modular_calls_build/input.uir --what cdfg --dot -o modular_calls_build/source.dot
+dot -Tsvg modular_calls_build/source.dot > modular_calls_build/source.svg
 ```
 
-To additionally render the standard graphs and wrapped backend artifact (e.g., SoC interconnect WB/OBI):
+For supported local FIFO/fork hierarchies, `uhls verify saved.fsm.uhir
+--resources library.json -o proof_build` checks safety and conditional completion
+with SPIN. Add `--rtl checked.v` to generate RTL only after both checks pass.
+Checked output accepts `--reset=sync+active_hi` (default) or `sync+active_lo`.
+Each attempt retains fresh evidence and assumptions; the proof covers one
+reset-free invocation's communication control. See the
+[local stream regression guide](test/regression/local_streams/README.adoc) for
+a runnable example and the supported scope.
+
+## release verification
+
+With SPIN, Verilator, Yosys, GNU Make and C/C++ tools available, run:
 
 ```bash
-make -C examples [STEM=dot4_relu] views wrapped
+python3 scripts/release_check.py
 ```
 
-To try full ASIC synthesis with [OpenROAD](https://github.com/the-openroad-project/openroad-flow-scripts) and [Yosys](https://github.com/yosyshq/yosys) using [IHP's 130nm BiCMOS open PDK](https://github.com/IHP-GmbH/IHP-Open-PDK):
+The v0.1.0 gate discovers all Python tests, rejects skipped checks, and executes
+the modular CLI workflows with ASAP and ALAP. It retains a coverage inventory,
+tool versions, results and logs under `release_check_build/`. Physical ASIC and
+the existing example matrix run in separate CI jobs. See the
+[regression guide](test/regression/README.adoc) for coverage and tool selection.
 
-> **Note**
-> Please install [OpenROAD](https://github.com/the-openroad-project/openroad-flow-scripts) according to their user guide.
+<details>
+<summary>Example builds and ASIC flow</summary>
+
+The example Makefile uses the modular synthesis flow by default. It preserves
+retained control through the graph stage and binds without flattening. Source
+inlining and unrolling remain explicit `OPT_PASSES` and `OPT2_PASSES` choices.
+`GOPT_PASSES` and `BIND_FLATTEN=1` are explicit controls for compatible legacy
+artifacts; applying legacy predication or flattening to modular IR is unsupported.
+
+Build and run the reference and RTL testbenches with generic storage:
 
 ```bash
-export ORFS_ROOT=/path/to/OpenROAD-flow-scripts/
-export YOSYS_EXE=$ORFS_ROOT/dependencies/bin/yosys
-make -C examples [STEM=dot4_relu] asic
+export UHLS_ROOT="$PWD"
+make -C examples STEM=dot4_relu VENDOR_RES= ALLOC_MEM=ffonly
 ```
 
-To inspect artifacts directly from the CLI:
+Artifacts are written under `build/` in the directory from which Make was
+invoked; `BUILD_DIR` selects another directory. `STEM=dot4_i8_i32_relu_packed`
+selects the packed-input example. The build retains the IR stages, generated
+RTL, and selected OBI or Wishbone adapter for inspection.
+
+For the IHP130 ASIC flow, provide the vendor PDK, Yosys, and OpenROAD Flow
+installation and use the default vendor resource library:
 
 ```bash
-./uhls view dot4_relu.opt.uir --what cdfg --dot -o dot4_relu.cdfg.dot
-dot -Tsvg dot4_relu.cdfg.dot > dot4_relu.cdfg.svg
+export IHP130_PDK_ROOT=/path/to/IHP-Open-PDK
+export ORFS_ROOT=/path/to/OpenROAD-flow-scripts
+export YOSYS_EXE=/path/to/yosys
+make -C examples STEM=dot4_relu asic
 ```
 
-To run artifacts directly from the CLI with the interpreter. `--uhir/--uglir` hooks hardware IRs into the µIR interpreter for co-simulation:
+The [regression guide](test/regression/README.adoc) distinguishes compiler/RTL
+checks from the separate physical ASIC CI job and its external tool requirements.
 
-```bash
-./uhls run build/dot4_relu.uir
-./uhls run build/dot4_relu.uir --uhir dot4_relu.seq.uhir
-./uhls run dot4_relu.opt.uir --backend=verilator --uglir dot4_relu.obi_slave.uglir
-```
+</details>
 
 ## quick start with Docker:
 
@@ -254,7 +360,6 @@ docker run --rm -it --network host \
   bash
 . /eda-osic-tools/env.sh
 pip install -r requirements.txt
-# done - run a full asic flow (takes a while... grab your/pref/beverage ☕️):
 make -C examples STEM=dot4_relu asic
 ```
 
@@ -285,7 +390,3 @@ python3 -m unittest discover -s test -v
 ```
 
 To try the notebook workflow, open `doc/notebooks/frontend_lab.ipynb` and run the setup cell.
-
-> **Warning**
-> This project started as a baseline project to teach university-level courses on HLS algorithms and hardware compilers and heavily relied on LLM-based coding agents to "glue" together the different tools, abstraction levels, and rapidly building the µhLS framework. As such many design decisions, such as "*why python only?*" might seem off, but µhLS *tries* to keep it simple.
-> More detailed specifications and reasonings can be found in `doc/*spec.adoc`.

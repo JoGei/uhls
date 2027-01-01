@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 
+from test.backend.legacy_uhir import as_legacy_seq_artifact, lower_legacy_seq_fixture
 from uhls.backend.hls import SGUScheduleResult, lower_alloc_to_sched
 from uhls.backend.hls.uhir import (
     ExecutabilityGraph,
@@ -15,7 +16,11 @@ from uhls.backend.hls.uhir.timing import parse_timing_expr
 from uhls.frontend import lower_source_to_uir
 from uhls.middleend.passes.opt import CanonicalizeLoopsPass, ConstPropPass, CopyPropPass, DCEPass, UnrollLoopsPass
 from uhls.middleend.passes.util import PassManager
-from uhls.middleend.uir import BinaryOp, Block, CallOp, CompareOp, CondBranchOp, Function, Module, Parameter, ReturnOp
+from uhls.middleend.uir import BinaryOp, Block, BranchOp, CallOp, CompareOp, CondBranchOp, Function, Module, Parameter, PhiOp, ReturnOp
+
+
+def _legacy_seq(module, top=None):
+    return lower_legacy_seq_fixture(module, top=top)
 
 
 def _full_executability_graph() -> ExecutabilityGraph:
@@ -71,6 +76,8 @@ class _FixedScheduler:
                     starts[node.id] = (1, 1)
                 elif node.opcode == "ret":
                     starts[node.id] = (2, 2)
+                elif node.attributes.get("role") == "sink":
+                    starts[node.id] = (3, 3)
             return SGUScheduleResult(region.id, starts, latency=3)
         if region.id == "proc_caller":
             for node in region.nodes:
@@ -78,6 +85,8 @@ class _FixedScheduler:
                     starts[node.id] = (5, 7)
                 elif node.opcode == "ret":
                     starts[node.id] = (9, 9)
+                elif node.attributes.get("role") == "sink":
+                    starts[node.id] = (10, 10)
             return SGUScheduleResult(region.id, starts, latency=10)
         raise AssertionError(f"unexpected region {region.id}")
 
@@ -98,7 +107,7 @@ class SchedulingLoweringTests(unittest.TestCase):
     @staticmethod
     def _infer_static(design):
         return run_gopt_passes(
-            design,
+            as_legacy_seq_artifact(design),
             [
                 create_builtin_gopt_pass("infer_loops"),
                 create_builtin_gopt_pass("loop_dialect"),
@@ -132,7 +141,7 @@ class SchedulingLoweringTests(unittest.TestCase):
         ret_node = next(node for node in proc.nodes if node.opcode == "ret")
 
         self.assertEqual(sched_design.stage, "sched")
-        self.assertEqual(sched_design.schedule.kind, "hierarchical")
+        self.assertEqual(sched_design.schedule.kind, "modular")
         self.assertEqual(add_node.attributes["start"], 0)
         self.assertEqual(add_node.attributes["end"], 0)
         self.assertEqual(ret_node.attributes["start"], 1)
@@ -169,7 +178,7 @@ class SchedulingLoweringTests(unittest.TestCase):
 
         caller = sched_design.get_region("proc_caller")
         callee = sched_design.get_region("proc_callee")
-        self.assertEqual(scheduler.calls, ["proc_callee", "proc_caller"])
+        self.assertEqual(scheduler.calls, ["proc_caller", "proc_callee"])
         self.assertIsNotNone(caller)
         self.assertIsNotNone(callee)
         assert caller is not None
@@ -179,15 +188,16 @@ class SchedulingLoweringTests(unittest.TestCase):
         ret_node = next(node for node in caller.nodes if node.opcode == "ret")
         callee_add = next(node for node in callee.nodes if node.opcode == "add")
 
-        self.assertEqual(call_node.attributes["delay"], 3)
-        self.assertEqual(call_node.attributes["ii"], 3)
-        self.assertEqual(call_node.attributes["start"], 5)
-        self.assertEqual(call_node.attributes["end"], 7)
+        self.assertEqual(str(call_node.attributes["delay"]), f"symb_delay_{call_node.id}")
+        self.assertEqual(str(call_node.attributes["ii"]), f"symb_ii_{call_node.id}")
+        self.assertEqual(call_node.attributes["start"], 0)
+        self.assertEqual(call_node.attributes["end"], 0)
+        self.assertEqual(call_node.attributes["timing"], "handshake")
         self.assertEqual(ret_node.attributes["start"], 9)
-        self.assertEqual(callee_add.attributes["start"], 6)
-        self.assertEqual(callee_add.attributes["end"], 6)
+        self.assertEqual(callee_add.attributes["start"], 1)
+        self.assertEqual(callee_add.attributes["end"], 1)
         self.assertEqual(callee.latency, 3)
-        self.assertEqual(caller.latency, 10)
+        self.assertEqual(str(caller.latency), "symb_delay_proc_caller")
 
     def test_lower_alloc_to_sched_instantiates_shared_call_regions(self) -> None:
         alloc_design = parse_uhir(
@@ -238,7 +248,7 @@ class SchedulingLoweringTests(unittest.TestCase):
 
     def test_lower_alloc_to_sched_accepts_symbolic_schedule_result_for_flat_region(self) -> None:
         alloc_design = lower_seq_to_alloc(
-            lower_module_to_seq(
+            _legacy_seq(
                 Module(
                     name="demo",
                     functions=[
@@ -269,7 +279,7 @@ class SchedulingLoweringTests(unittest.TestCase):
     def test_lower_alloc_to_sched_accepts_statically_bounded_loops(self) -> None:
         alloc_design = lower_seq_to_alloc(
             self._infer_static(
-                lower_module_to_seq(
+                lower_legacy_seq_fixture(
                 lower_source_to_uir(
                     """
                     int32_t dot4(int32_t A[4], int32_t B[4]) {
@@ -357,7 +367,7 @@ class SchedulingLoweringTests(unittest.TestCase):
             ]
         ).run(lower_source_to_uir(source))
         seq_design = run_gopt_passes(
-            lower_module_to_seq(optimized_module, top="add8"),
+            _legacy_seq(optimized_module, top="add8"),
             [
                 create_builtin_gopt_pass("infer_loops"),
                 create_builtin_gopt_pass("translate_loop_dialect"),
@@ -405,7 +415,7 @@ class SchedulingLoweringTests(unittest.TestCase):
 
     def test_lower_alloc_to_sched_uses_max_child_latency_for_branches(self) -> None:
         alloc_design = lower_seq_to_alloc(
-            lower_module_to_seq(
+            _legacy_seq(
                 Module(
                     name="demo",
                     functions=[
@@ -422,7 +432,7 @@ class SchedulingLoweringTests(unittest.TestCase):
                                 Block(
                                     "then_blk",
                                     instructions=[BinaryOp("add", "then_val", "i32", "x", 1)],
-                                    terminator=ReturnOp("then_val"),
+                                    terminator=BranchOp("join"),
                                 ),
                                 Block(
                                     "else_blk",
@@ -430,8 +440,10 @@ class SchedulingLoweringTests(unittest.TestCase):
                                         BinaryOp("add", "tmp", "i32", "x", "y"),
                                         BinaryOp("add", "else_val", "i32", "tmp", 1),
                                     ],
-                                    terminator=ReturnOp("else_val"),
+                                    terminator=BranchOp("join"),
                                 ),
+                                Block("join", instructions=[PhiOp("chosen", "i32", [("then_blk", "then_val"), ("else_blk", "else_val")])],
+                                      terminator=ReturnOp("chosen")),
                             ],
                         )
                     ],

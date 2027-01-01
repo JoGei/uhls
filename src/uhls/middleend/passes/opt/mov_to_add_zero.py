@@ -40,6 +40,7 @@ def mov_to_add_zero_function(function: Function) -> Function:
         return_type=function.return_type,
         entry=function.entry,
         local_arrays=deepcopy(function.local_arrays),
+        local_streams=deepcopy(function.local_streams),
     )
 
 

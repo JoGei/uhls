@@ -81,6 +81,7 @@ def _canonicalize_multi_latch_loop(function: Function, header_label: str, in_loo
 def _collect_used_symbols(function: Function) -> set[str]:
     used = {parameter.name for parameter in function.params}
     used.update(function.local_arrays)
+    used.update(function.local_streams)
     for block in function.blocks:
         for instruction in block.instructions:
             dest = getattr(instruction, "dest", None)

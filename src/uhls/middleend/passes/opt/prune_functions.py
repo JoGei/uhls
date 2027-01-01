@@ -5,7 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass
 
-from uhls.middleend.uir import CallOp, Function, Module
+from uhls.middleend.uir import CallOp, ForkOp, Function, Module
 from uhls.middleend.passes.util.pass_manager import PassContext
 
 
@@ -53,7 +53,7 @@ def _called_internal_functions(function: Function, function_map: dict[str, Funct
     called: set[str] = set()
     for block in function.blocks:
         for instruction in block.instructions:
-            if isinstance(instruction, CallOp) and instruction.callee in function_map:
+            if isinstance(instruction, (CallOp, ForkOp)) and instruction.callee in function_map:
                 called.add(instruction.callee)
     return called
 

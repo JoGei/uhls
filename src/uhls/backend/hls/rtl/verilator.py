@@ -12,6 +12,7 @@ from typing import Mapping, Sequence
 
 from uhls.backend.hls.lib import parse_component_spec, resolve_component_definition
 from uhls.backend.hls.uglir import UGLIRAddressMap, UGLIRAddressMapEntry, UGLIRAssign, UGLIRDesign, UGLIRPort
+from uhls.backend.hls.uglir.model import generated_module_catalog
 from uhls.interpreter import CallHookResult
 
 from .lower import lower_uglir_to_rtl
@@ -88,6 +89,16 @@ class VerilatorWrappedRunner:
             pass
 
     def invoke(self, scalar_arguments: Mapping[str, int], arrays_by_alias: Mapping[str, Sequence[int]]) -> CallHookResult:
+        windows = {window.name: window for window in self.memory_windows}
+        for name, values in arrays_by_alias.items():
+            window = windows.get(name)
+            if window is None:
+                raise ValueError(f"hardware memory argument '{name}' has no wrapper window")
+            if len(values) > window.depth:
+                raise ValueError(
+                    f"hardware memory argument '{name}' has {len(values)} elements, "
+                    f"exceeding its wrapper window capacity of {window.depth}"
+                )
         self._ensure_built()
         assert self._tempdir is not None
         assert self._binary_path is not None
@@ -115,9 +126,15 @@ class VerilatorWrappedRunner:
             detail = stderr or stdout or str(exc)
             raise ValueError(f"Verilator execution failed: {detail}") from exc
         response = _decode_response(response_path.read_text(encoding="utf-8"))
+        # A wrapper window may be larger than the caller's actual object, in
+        # particular for an unsized parameter. Preserve that object's length.
+        returned_arrays = {
+            name: values[:len(arrays_by_alias[name])] if name in arrays_by_alias else values
+            for name, values in response["arrays"].items()
+        }
         return CallHookResult(
             return_value=response["return_value"],
-            updated_arrays=response["arrays"],
+            updated_arrays=returned_arrays,
             metadata={
                 "backend": "verilator",
                 "cycles": response["cycles"],
@@ -680,16 +697,68 @@ def _collect_verilog_support_assets(
     include_dirs: list[Path] = []
     defines: list[str] = []
     seen_sources: set[Path] = set()
+    seen_source_contents: set[bytes] = set()
     seen_include_dirs: set[Path] = set()
     seen_defines: set[str] = set()
-    for resource in design.resources:
+    catalog = generated_module_catalog(design)
+    imports = {
+        (module.name, resource.target): parse_component_spec(resource.value)[1]
+        for module in catalog.values() for resource in module.resources
+        if resource.kind == "port" and resource.value.startswith("callable_import<")
+    }
+    primitive_resets: dict[tuple[str, str], list[dict[str, str]]] = {}
+    for module in catalog.values():
+        for metadata in module.resources:
+            if metadata.kind == "port" and metadata.value.startswith("instance_reset<"):
+                primitive_resets.setdefault((module.name, metadata.target), []).append(
+                    parse_component_spec(metadata.value)[1]
+                )
+    selected_modules: set[str] = set()
+    resources = ((module, resource) for module in catalog.values() for resource in module.resources)
+    for module, resource in resources:
         if resource.kind != "inst":
+            continue
+        module_name, _params = parse_component_spec(resource.value)
+        if module_name in catalog:
             continue
         if component_library is None:
             raise ValueError(
                 f"Verilator run backend requires --resources for instance '{resource.id}: {resource.value}'"
             )
-        base_name, component = _resolve_instance_component(component_library, resource.value)
+        selection = imports.get((module.name, resource.id))
+        if selection is not None:
+            import hashlib
+            import json
+            from uhls.backend.hls.lib.callable import validate_callable_component
+            selected = selection.get("component")
+            if selected not in component_library:
+                raise ValueError(f"imported instance '{resource.id}' requires component '{selected}'")
+            base_name, component = selected, component_library[selected]
+            contract = validate_callable_component(base_name, component, component_library)
+            contract_id = hashlib.sha256(json.dumps(contract, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            if selection.get("profile") != "req_resp_v1" or selection.get("contract") != contract_id:
+                raise ValueError(f"imported instance '{resource.id}' has a stale callable contract; rerun seq/glue")
+            reset_fields = {key for key in ("reset_kind", "reset_active") if key in selection}
+            declared_reset = (selection.get("reset_kind", "sync"), selection.get("reset_active", "hi"))
+            contract_reset = contract["protocol"]["reset"]
+            if ((reset_fields and len(reset_fields) != 2)
+                    or declared_reset != (contract_reset["kind"], contract_reset["active"])):
+                raise ValueError(f"imported instance '{resource.id}' has stale callable reset metadata; rerun glue")
+            if component["hdl"]["module"] != module_name:
+                raise ValueError(f"imported instance '{resource.id}' has a stale HDL module selection")
+            selected_modules.add(module_name)
+        else:
+            base_name, component = _resolve_instance_component(component_library, resource.value)
+            if "callable" in component:
+                raise ValueError(f"imported callable instance '{resource.id}' requires callable_import contract metadata; rerun glue")
+            expected_resets = {
+                name: {"port": name, "kind": port["kind"], "active": port["active"]}
+                for name, port in component.get("ports", {}).items() if port.get("type") == "reset"
+            }
+            recorded_resets = primitive_resets.get((module.name, resource.id), [])
+            actual_resets = {metadata.get("port"): metadata for metadata in recorded_resets}
+            if (len(actual_resets) != len(recorded_resets) or actual_resets != expected_resets):
+                raise ValueError(f"primitive instance '{module.name}.{resource.id}' has missing or stale instance_reset metadata; rerun glue")
         hdl = component.get("hdl")
         if not isinstance(hdl, dict):
             raise ValueError(
@@ -715,7 +784,13 @@ def _collect_verilog_support_assets(
                 )
             if source_path not in seen_sources:
                 seen_sources.add(source_path)
-                sources.append(source_path)
+                # Portable packages copy shared primitive HDL. Compile an
+                # identical file only once even when source and package roots
+                # differ, otherwise the HDL tool sees duplicate modules.
+                contents = source_path.read_bytes()
+                if contents not in seen_source_contents:
+                    seen_source_contents.add(contents)
+                    sources.append(source_path)
         for include_dir_text in _collect_hdl_include_dirs(hdl):
             include_dir = Path(include_dir_text)
             if not include_dir.is_absolute():
@@ -731,6 +806,26 @@ def _collect_verilog_support_assets(
             if define not in seen_defines:
                 seen_defines.add(define)
                 defines.append(define)
+    if imports:
+        # A package and its caller may bring different versions of the same
+        # primitive HDL. File-content deduplication handles identical copies;
+        # conflicting definitions must never depend on compiler file order.
+        from uhls.backend.hls.lib.importer import _iter_verilog_modules, _strip_verilog_comments
+        module_sources: dict[str, Path] = {}
+        for source in sources:
+            for name, _body in _iter_verilog_modules(_strip_verilog_comments(source.read_text(encoding="utf-8"))):
+                if name in module_sources or name in catalog:
+                    raise ValueError(f"callable link has conflicting HDL module '{name}' in '{source}'")
+                module_sources[name] = source
+        missing = selected_modules - module_sources.keys()
+        if missing:
+            raise ValueError(f"callable HDL sources do not define selected module(s): {', '.join(sorted(missing))}")
+        macros: dict[str, str] = {}
+        for define in defines:
+            name = define.partition("=")[0]
+            if name in macros and macros[name] != define:
+                raise ValueError(f"callable link has conflicting HDL define '{name}'")
+            macros[name] = define
     return _VerilogSupportAssets(tuple(sources), tuple(include_dirs), tuple(defines))
 
 
@@ -770,6 +865,7 @@ def _resolve_instance_component(
         return base_name, component
     except ValueError:
         module_name, _params = parse_component_spec(instance_spec)
+        matches = []
         for component_name, component in component_library.items():
             if not isinstance(component, dict):
                 continue
@@ -777,7 +873,13 @@ def _resolve_instance_component(
             if not isinstance(hdl, dict):
                 continue
             if str(hdl.get("module", "")) == module_name:
-                return str(component_name), component
+                matches.append((str(component_name), component))
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1 and any("callable" in component for _, component in matches):
+            raise ValueError(f"HDL module '{module_name}' has ambiguous component linkage: {', '.join(name for name, _ in matches)}")
+        if matches:
+            return matches[0]
         raise
 
 

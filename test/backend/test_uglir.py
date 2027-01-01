@@ -4,6 +4,8 @@ import json
 import unittest
 from pathlib import Path
 
+from test.backend.legacy_uhir import lower_legacy_seq_fixture
+
 from uhls.backend.hls import lower_alloc_to_sched, lower_bind_to_fsm, lower_fsm_to_uglir, lower_sched_to_bind
 from uhls.backend.hls.bind.builtin.left_edge import LeftEdgeBinder
 from uhls.backend.hls.uglir import format_uglir, parse_uglir
@@ -133,7 +135,7 @@ def _lower_unrolled_example_to_uglir(
         post_unroll_pipeline.extend([ConstPropPass(), CopyPropPass(), DCEPass()])
     optimized_module = PassManager(post_unroll_pipeline).run(optimized_module)
     seq_design = run_gopt_passes(
-        lower_module_to_seq(optimized_module, top=stem),
+        lower_legacy_seq_fixture(optimized_module, top=stem),
         [
             create_builtin_gopt_pass("infer_loops"),
             create_builtin_gopt_pass("translate_loop_dialect"),
@@ -160,7 +162,7 @@ def _lower_hierarchical_unrolled_example_to_uglir(stem: str, *, factor: int):
     module = PassManager([UnrollLoopsPass("1", factor), CanonicalizeLoopsPass()]).run(module)
     component_library = _generic_component_library()
     seq_design = run_gopt_passes(
-        lower_module_to_seq(module, top=stem),
+        lower_legacy_seq_fixture(module, top=stem),
         [
             create_builtin_gopt_pass("infer_loops"),
             create_builtin_gopt_pass("translate_loop_dialect"),
@@ -210,7 +212,7 @@ def _lower_example_to_uglir(
             ]
         ).run(optimized_module)
     seq_design = run_gopt_passes(
-        lower_module_to_seq(optimized_module, top=stem),
+        lower_legacy_seq_fixture(optimized_module, top=stem),
         [
             create_builtin_gopt_pass("infer_loops"),
             create_builtin_gopt_pass("translate_loop_dialect"),
@@ -251,7 +253,7 @@ def _lower_example_to_fsm(
             ]
         ).run(optimized_module)
     seq_design = run_gopt_passes(
-        lower_module_to_seq(optimized_module, top=stem),
+        lower_legacy_seq_fixture(optimized_module, top=stem),
         [
             create_builtin_gopt_pass("infer_loops"),
             create_builtin_gopt_pass("translate_loop_dialect"),
@@ -336,7 +338,7 @@ class UGLIRLoweringTests(unittest.TestCase):
         self.assertIn(("req_ready", "state_q == 1"), assign_pairs)
         self.assertIn(("resp_valid", "state_q == 16"), assign_pairs)
         self.assertIn(
-            ("next_state_n", "(state_q == 1 && req_fire_n) ? 2 : state_q == 2 ? 4 : state_q == 4 ? 8 : state_q == 8 ? 16 : (state_q == 16 && resp_fire_n) ? 1 : 1"),
+            ("next_state_n", "(state_q == 1 && req_fire_n) ? 2 : state_q == 2 ? 4 : state_q == 4 ? 8 : state_q == 8 ? 16 : (state_q == 16 && resp_fire_n) ? 1 : state_q"),
             assign_pairs,
         )
         self.assertIn(("ewms0", "go", "ewms0_go_n"), [(attachment.instance, attachment.port, attachment.signal) for attachment in uglir_design.attachments])
@@ -1033,6 +1035,13 @@ class UGLIRLoweringTests(unittest.TestCase):
         self.assertIn("assign latch_r_i32_0_n = state_q == 4", rendered)
         self.assertIn("assign sel_r_i32_0_n = state_q == 4 ? SRC_V1 : HOLD", rendered)
         self.assertIn("assign sel_alu0_a_n = state_q == 8 ? SRC_R_I32_0 : ZERO", rendered)
+        reset_metadata = next(resource for resource in parse_uglir(rendered).resources
+                              if resource.value.startswith("instance_reset<"))
+        self.assertEqual(reset_metadata.target, "mul0")
+        self.assertEqual(reset_metadata.value, "instance_reset<port=rst, kind=sync, active=hi>")
+        del component_library["PMUL"]["ports"]["rst"]["kind"]
+        with self.assertRaisesRegex(ValueError, "reset port 'rst' requires kind"):
+            lower_fsm_to_uglir(fsm_design, component_library=component_library)
 
     def test_lower_fsm_to_uglir_lowers_recursive_controller_links_to_nets(self) -> None:
         fsm_design = parse_uhir(
@@ -2265,7 +2274,7 @@ class UGLIRSyntaxTests(unittest.TestCase):
                   "kind": "pipelined",
                   "ports": {
                     "clk": { "dir": "input", "type": "clock" },
-                    "rst": { "dir": "input", "type": "reset", "active": "hi" },
+                    "rst": { "dir": "input", "type": "reset", "kind": "sync", "active": "hi" },
                     "a": { "dir": "input", "type": "i32" },
                     "b": { "dir": "input", "type": "i32" },
                     "y": { "dir": "output", "type": "i32" }
@@ -2376,7 +2385,7 @@ class UGLIRSyntaxTests(unittest.TestCase):
                   "kind": "pipelined",
                   "ports": {
                     "clk": { "dir": "input", "type": "clock" },
-                    "rst": { "dir": "input", "type": "reset", "active": "hi" },
+                    "rst": { "dir": "input", "type": "reset", "kind": "sync", "active": "hi" },
                     "a": { "dir": "input", "type": "i32" },
                     "b": { "dir": "input", "type": "i32" },
                     "y": { "dir": "output", "type": "i32" }

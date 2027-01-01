@@ -1,0 +1,71 @@
+= Synchronous stream verification fixtures
+
+These hand-written Promela fixtures exercise the finite transition semantics
+described in `doc/uhls_stream_io_spec.adoc`. They model one region activation
+whose actors have already been admitted, with initially empty point-to-point
+FIFOs. They are prototypes for a later compiler model exporter; a successful
+check does not establish correspondence with generated RTL.
+
+Each logical clock step calculates every transfer from the old state and then
+commits all updates in one deterministic `d_step`. For a FIFO of depth `D`, a
+write requires old occupancy below `D`, and a read requires old occupancy above
+zero. An empty FIFO cannot bypass a write to its reader, and a full FIFO cannot
+replace a token on the same edge that removes it. At intermediate occupancy,
+simultaneous reads and writes are allowed; reads observe the old stored token.
+
+[cols="1,2,2",options="header"]
+|===
+|Model |Behavior |Expected checks
+|`relay.pml`
+|One producer, one registered bounded FIFO, and one consumer.
+|Safety and `completion` pass at depths 1 and 2.
+|`join.pml`
+|Independent producers feed two FIFOs. The consumer reads A, retains that
+operand while waiting for B, and combines matching positions.
+|Safety and `completion` pass at depths 1 and 2, including zero tokens.
+|`ordering_deadlock.pml`
+|The producer writes all A tokens before any B tokens; the consumer reads all
+B tokens before any A tokens. Counts agree on both channels.
+|With two tokens and depth 1, safety passes but `completion` has an acceptance
+cycle. Depth 2 allows completion.
+|===
+
+All fixtures expose the named claim `ltl completion { <> done }`. Safety and
+completion are separate checks. In the deliberate deadlock, the logical clock
+continues advancing with no transfers, so an invalid-end-state check alone
+cannot detect the communication deadlock. The replay shows `blocked = 1`,
+`q_a = 1`, `q_b = 0`, `produced_a = 1`, and all other transfer counts zero.
+
+`TOKEN_COUNT` and `FIFO_DEPTH` can be defined before the fixture text. Supported
+finite bounds are token counts 0 through 4 and depths 1 through 3. Relay and
+join default to three tokens and depth 1; the ordering example defaults to two
+tokens and depth 1. Assertions check these bounds, FIFO conservation, token
+order, final results, and, for the join, ownership and stability of its retained
+operand.
+
+Relay and join independently choose a local delay of 0, 1, or 2 edges for each
+producer write and consumer read. Each delay is chosen once per operation;
+waiting on another actor cannot repeatedly resample it and postpone progress
+forever. These nondeterministic choices occur outside `d_step`, before the
+deterministic edge calculation. Once a producer offers a token, its offer and
+payload remain stable until transfer. There is no unbounded environment stall
+and no fairness assumption needed to remove one. The ordering example has no
+added local stalls.
+
+These models do not cover reset, region dispatch, shared call arbitration,
+addressed memory, overlapping invocations, or internal pipelines. They do not
+extract access patterns from source or verify imported implementations. Their
+proof scope is the selected finite fixture, macro values, and property only.
+
+Run the integration checks with an external SPIN installation and C compiler:
+
+[source,shell]
+----
+PYTHONPATH=src .venv/bin/python -m unittest -v test.backend.test_spin
+----
+
+Set `UHLS_SPIN` and `UHLS_CC` to select executables explicitly; otherwise the
+tests use `spin` and `cc` from `PATH`. Real-tool checks are skipped when either
+is unavailable. The SPIN adapter retains the exact model, tool commands and
+versions, search logs, and replayed counterexample trails in each verification
+output directory.

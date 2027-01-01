@@ -1,0 +1,128 @@
+= Concurrent memory/stream-loop regression
+
+`memory_loop.uir` retains two canonical loops and one depth-one local FIFO.
+The parent forks a dedicated consumer, loads `memory[index]` and pushes one
+word per iteration, then joins. The child pops and accumulates the words in
+its own loop. Both inductions start at zero and increment by one up to a
+literal bound; the compiler retains both controllers and one child instance.
+
+This extends xref:../stream_loops/README.adoc[the consumer-loop regression]
+with a task lifetime across the parent's loop, dynamic addressed accesses,
+and loaded data that must survive FIFO backpressure. There is one static load,
+push, and pop in the source; iteration counts do not duplicate those operations.
+
+== Cases and reference checks
+
+`cases.py` derives five variants from the source fixture:
+
+[cols="1,1,1,3",options="header"]
+|===
+|Case |Producer bound |Consumer bound |Expected outcome
+|`zero` |0 |0 |One fork/join, no memory or stream transfer, result zero.
+|`one` |1 |1 |Read address zero once; result equals that word.
+|`four` |4 |4 |Read addresses zero through three once each; return their sum modulo `2**32`.
+|`underfed` |3 |4 |Three loads and push/pop pairs, then an empty-pop/join deadlock.
+|`early_join` |4 |4 |Join precedes the producer loop: no memory or stream transfer, despite balanced declared counts.
+|===
+
+[source,bash]
+----
+PYTHONPATH=src .venv/bin/python -m unittest -v test.regression.test_stream_memory_loops
+----
+
+The reference checks verify SSA and text roundtrips, retained loop structure,
+memory addresses and unchanged contents, accepted token order, FIFO occupancy,
+scalar results, exactly one fork/join, and both final false header evaluations.
+Vectors include distinct and reordered words, zeros, and arithmetic overflow.
+Negative cases must report a stream/task deadlock with the expected accepted
+prefix; an execution-limit error does not count as success. The cooperative
+interpreter is a functional reference, not a proof over all interleavings.
+
+== RTL checks
+
+[source,bash]
+----
+PYTHONPATH=src .venv/bin/python -m unittest -v test.regression.test_stream_memory_loops_rtl
+PYTHONPATH=src .venv/bin/python test/regression/stream_memory_loops/rtl.py \
+  --case four --algorithm alap --encoding one_hot --reset sync+active_lo \
+  --output stream_memory_loops_build/four-alap-one-hot-low
+----
+
+Verilator and a C++ compiler are required. The matrix contains 32 builds:
+three successful cases across ASAP/ALAP, binary/one-hot, and both synchronous
+reset polarities; two negative cases across ASAP/binary and ALAP/one-hot with
+both polarities. Logical traces must agree across reset polarities.
+
+The harness independently delays child admission/response and FIFO push/pop
+using protocol-preserving sticky gates on a simulation copy. A memory agent
+varies request acceptance and provides responses either on the request edge
+or after a delay. Directed holds and seeded random delays check actual
+backpressure, stable stalled payloads, and exactly-once transfers.
+
+An independent scoreboard checks ascending addresses, one outstanding memory
+request, response before the corresponding push, ordered FIFO values, and no
+next load until the previous iteration's push. A full FIFO must preserve the
+loaded word and parent induction; a blocked pop must preserve the consumer's
+induction and sum. Repeated invocations and reset/restart cover pending memory,
+queued tokens, blocked iterations, and held responses. The memory agent resets
+with the design, canceling pending responses; these tests do not promise
+recovery from unsolicited responses from a separately reset memory system.
+
+Artifacts under `stream_memory_loops_build/rtl-*` include source, saved stages,
+canonical and instrumented RTL, testbench, build logs, results, and `run.json`.
+Simulation watchdogs bound runtime and do not establish deadlock freedom.
+
+== SPIN checks
+
+Provide SPIN and a C compiler on `PATH`, or select executables using
+`UHLS_SPIN` / `UHLS_CC`. Discoverable tests skip external-tool checks when the
+tools are unavailable; the standalone runner reports a failure instead.
+
+[source,bash]
+----
+PYTHONPATH=src .venv/bin/python -m unittest -v test.regression.test_stream_memory_loops_spin
+PYTHONPATH=src .venv/bin/python test/regression/stream_memory_loops/verify.py \
+  --algorithm asap --encoding binary --rtl --output stream_memory_loops_proof_build
+----
+
+Omit scheduler/encoding options to run all four combinations. `--case`,
+`--spin`, and `--cc` select a fixture or executable. `--rtl` also requires
+Verilator and compares every eager-model edge against generated RTL, including
+both loops' actual induction and controller storage and memory handshakes.
+
+The `local_fifo_bounded_loop_v1` model records producer/consumer roles and derives
+each bound from retained operations. The producer's bound contributes both
+memory transactions and FIFO writes; the consumer's bound contributes reads.
+Invocation counts remain one. Both actual induction dependency cones are kept,
+with range assertions preserving declared register widths and validated
+dedicated arithmetic primitives whose semantics remain trusted.
+
+Safety includes arbitrary external stalls. Completion assumes independent fair,
+nonfaulting, address-independent memory service and top-level response
+acceptance; it does not assume internal FIFO progress or child completion.
+Memory can accept and respond on one edge or hold a transaction over many
+edges. The proof covers one reset-free invocation. Payload values, memory
+contents, and reset/restart correctness are checked separately in RTL.
+
+The suite proves the three successful cases under all four schedule/encoding
+combinations, replays both negative cases under ASAP/binary and ALAP/one-hot,
+and compares eager model/RTL edges for all five. Both deliberate deadlocks must
+pass safety and fail completion with a replayable liveness cycle. Replayed
+memory requests/responses and pushes/pops must each total three for `underfed`
+and zero for `early_join`, leaving one admitted child without a response.
+
+The runner retains models, metadata, property reports, trails, replay,
+`blocked_prefix.json`, and eager correspondence artifacts. Search limits or
+unsupported models are not proof passes. Checked RTL publication through
+`uhls verify --rtl` still requires both safety and completion to pass.
+
+== Scope
+
+The producer has one load followed by one push per iteration; the consumer has
+one pop and scalar accumulation. Their literal bounds are independent of
+payloads, and the task operations execute once outside the loop. Runtime bounds,
+nested stream loops, stores or extra producer-body operations, nested tasks,
+early exits, and pipelined invocation remain outside this profile. The separate
+xref:../stream_library/README.adoc[stream library regression] extends it to a
+generated bounded consumer imported through `.uhlslib`. See
+xref:../../../doc/uhls_stream_io_spec.adoc[the stream I/O specification].

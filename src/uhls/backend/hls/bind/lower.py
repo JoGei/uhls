@@ -45,6 +45,14 @@ def lower_sched_to_bind(
     bound.resources = [UHIRResource(resource.kind, resource.id, resource.value, resource.target) for resource in binding.resources]
     bound.resources.extend(_infer_memory_port_resources(design, binding.resources, binding.node_bindings))
     bound.regions = [_clone_bind_region(region, binding.node_bindings, binding.value_bindings) for region in design.regions]
+    result_registers = binding.metadata.get("result_registers", {})
+    if not isinstance(result_registers, dict):
+        raise ValueError("binding result_registers metadata must be a mapping")
+    for region in bound.regions:
+        for node in region.nodes:
+            register_id = result_registers.get(node.id)
+            if register_id is not None:
+                node.attributes["result_register"] = register_id
     return bound
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .types import ScalarType, TypeLike, normalize_scalar_type
+from .types import ScalarType, TaskType, TypeLike, normalize_scalar_type, normalize_type
 from .values import IncomingValue
 
 COMPACT_OPCODE_LABELS = {
@@ -30,6 +30,10 @@ COMPACT_OPCODE_LABELS = {
     "const": "const",
     "load": "ld",
     "store": "st",
+    "pop": "pop",
+    "push": "push",
+    "fork": "fork",
+    "join": "join",
     "phi": "phi",
     "call": "call",
     "print": "print",
@@ -138,6 +142,66 @@ class StoreOp:
 
 
 @dataclass(slots=True)
+class PopOp:
+    """A blocking, effectful read from one named input endpoint."""
+
+    dest: str
+    type: ScalarType | str
+    endpoint: str
+    opcode: str = field(default="pop", init=False)
+
+    def __post_init__(self) -> None:
+        self.type = normalize_scalar_type(self.type)
+
+    @property
+    def operands(self) -> list[object]:
+        return [self.endpoint]
+
+
+@dataclass(slots=True)
+class PushOp:
+    """``push endpoint, value``; a blocking, effectful stream write."""
+
+    endpoint: str
+    value: object
+    opcode: str = field(default="push", init=False)
+
+    @property
+    def operands(self) -> list[object]:
+        return [self.endpoint, self.value]
+
+
+@dataclass(slots=True)
+class ForkOp:
+    """Explicitly fork one statically named task; the handle is not a value."""
+
+    handle: str
+    type: TaskType | str
+    callee: str
+    operands: list[object]
+    opcode: str = field(default="fork", init=False)
+
+    def __post_init__(self) -> None:
+        self.type = normalize_type(self.type)
+        if not isinstance(self.type, TaskType):
+            raise ValueError("fork requires a task<T> handle type")
+
+
+@dataclass(slots=True)
+class JoinOp:
+    """Wait for a forked task and define its scalar result."""
+
+    handle: str
+    dest: str | None = None
+    type: ScalarType | str | None = None
+    opcode: str = field(default="join", init=False)
+
+    def __post_init__(self) -> None:
+        if self.type is not None:
+            self.type = normalize_scalar_type(self.type)
+
+
+@dataclass(slots=True)
 class PhiOp:
     """``x:T = phi(pred1: v1, ..., predN: vN)``."""
 
@@ -231,6 +295,10 @@ Instruction = (
     | CompareOp
     | LoadOp
     | StoreOp
+    | PopOp
+    | PushOp
+    | ForkOp
+    | JoinOp
     | PhiOp
     | CallOp
     | PrintOp

@@ -21,6 +21,10 @@ from .ops import (
     PrintOp,
     ReturnOp,
     StoreOp,
+    PopOp,
+    PushOp,
+    ForkOp,
+    JoinOp,
     UnaryOp,
 )
 from .types import type_name
@@ -62,6 +66,17 @@ def format_instruction(instruction: Any) -> str:
         )
     if isinstance(instruction, StoreOp):
         return f"store {instruction.array}[{format_operand(instruction.index)}], {format_operand(instruction.value)}"
+    if isinstance(instruction, PopOp):
+        return f"{instruction.dest}:{type_name(instruction.type)} = pop {instruction.endpoint}"
+    if isinstance(instruction, PushOp):
+        return f"push {instruction.endpoint}, {format_operand(instruction.value)}"
+    if isinstance(instruction, ForkOp):
+        operands = ", ".join(format_operand(value) for value in instruction.operands)
+        return f"{instruction.handle}:{type_name(instruction.type)} = fork {instruction.callee}({operands})"
+    if isinstance(instruction, JoinOp):
+        if instruction.dest is None:
+            return f"join {instruction.handle}"
+        return f"{instruction.dest}:{type_name(instruction.type)} = join {instruction.handle}"
     if isinstance(instruction, PhiOp):
         incoming = ", ".join(
             f"{item.pred}: {format_operand(item.value)}"
@@ -118,10 +133,20 @@ def format_function(function: Function) -> str:
         f"local {name}[{spec['size']}]:{type_name(spec['element_type'])}"
         for name, spec in sorted(function.local_arrays.items())
     )
-    blocks = "\n\n".join(format_block(block) for block in function.blocks)
+    streams_text = "\n".join(
+        f"local {name}:stream<{type_name(spec['element_type'])}> depth={spec['depth']}"
+        for name, spec in sorted(function.local_streams.items())
+    )
+    # Textual µIR takes its entry from the first block declaration. Preserve
+    # the explicit in-memory entry even when transformations reorder blocks.
+    ordered = [block for block in function.blocks if block.label == function.entry]
+    ordered.extend(block for block in function.blocks if block.label != function.entry)
+    blocks = "\n\n".join(format_block(block) for block in ordered)
     sections = [head]
     if locals_text:
         sections.append(locals_text)
+    if streams_text:
+        sections.append(streams_text)
     if blocks:
         sections.append(blocks)
     return "\n\n".join(sections)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from uhls.backend.hls.impl.macros import MacroCollateral
+from uhls.backend.hls.impl.hierarchy import collect_physical_uglir_contents
 from uhls.backend.hls.lib import resolve_component_definition
 from uhls.backend.hls.uglir import UGLIRDesign
 
@@ -15,7 +16,8 @@ def collect_ihp130_macros(
 ) -> tuple[MacroCollateral, ...]:
     """Collect instantiated IHP130 macros from one µglIR design."""
     collaterals: list[MacroCollateral] = []
-    for resource in design.resources:
+    resources, _muxes = collect_physical_uglir_contents(design)
+    for resource in resources:
         if resource.kind != "inst":
             continue
         component_spec = resource.target if resource.target is not None else resource.value

@@ -49,6 +49,7 @@ class ExecutionState:
     predecessor_block: str | None = None
     returned: bool = False
     return_value: int | None = None
+    stream_transfers: list[dict[str, Any]] = field(default_factory=list)
 
     def bind_scalar(self, name: str, value: int, type_hint: Any | None = None) -> None:
         """Bind or overwrite one scalar name in the environment.
@@ -116,6 +117,7 @@ class ExecutionState:
             "memory": self.memory.snapshot(),
             "pending_params": list(self.pending_params),
             "stdout": list(self.stdout),
+            "stream_transfers": list(self.stream_transfers),
             "steps": self.steps,
             "current_block": self.current_block,
             "predecessor_block": self.predecessor_block,

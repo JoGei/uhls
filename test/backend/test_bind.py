@@ -4,6 +4,8 @@ import re
 import unittest
 from pathlib import Path
 
+from test.backend.legacy_uhir import lower_legacy_seq_fixture
+
 from uhls.backend.hls import bind_dump_to_dot, binding_to_dot, format_bind_dump, lower_alloc_to_sched, lower_sched_to_bind, parse_bind_dump_spec
 from uhls.backend.hls.bind.analysis import _BoundOccurrence, _collapse_template_bound_entries
 from uhls.backend.hls.bind.builtin import CompatibilityBinder, LeftEdgeBinder
@@ -56,7 +58,7 @@ class BindingLoweringTests(unittest.TestCase):
             ]
         ).run(lower_source_to_uir(source), context)
         seq_design = run_gopt_passes(
-            lower_module_to_seq(optimized_module, top="dot4_relu"),
+            lower_legacy_seq_fixture(optimized_module, top="dot4_relu"),
             [
                 create_builtin_gopt_pass("infer_loops"),
                 create_builtin_gopt_pass("translate_loop_dialect"),
@@ -894,7 +896,7 @@ class BindingLoweringTests(unittest.TestCase):
         bind_design = lower_sched_to_bind(
             lower_alloc_to_sched(
                 lower_seq_to_alloc(
-                    self._infer_static(lower_module_to_seq(lower_source_to_uir(source), top="dot4")),
+                    self._infer_static(lower_legacy_seq_fixture(lower_source_to_uir(source), top="dot4")),
                     executability_graph=self._full_executability_graph(),
                 )
             )
@@ -995,7 +997,7 @@ class BindingLoweringTests(unittest.TestCase):
             ]
         ).run(lower_source_to_uir(source))
         seq_design = run_gopt_passes(
-            lower_module_to_seq(optimized_module, top="add8"),
+            lower_legacy_seq_fixture(optimized_module, top="add8"),
             [
                 create_builtin_gopt_pass("infer_loops"),
                 create_builtin_gopt_pass("translate_loop_dialect"),

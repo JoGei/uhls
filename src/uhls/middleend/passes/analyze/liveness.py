@@ -8,6 +8,8 @@ from uhls.middleend.uir import (
     ArrayType,
     BinaryOp,
     CallOp,
+    ForkOp,
+    JoinOp,
     CompareOp,
     CondBranchOp,
     Function,
@@ -17,6 +19,8 @@ from uhls.middleend.uir import (
     PhiOp,
     ReturnOp,
     StoreOp,
+    StreamType,
+    PushOp,
     UnaryOp,
     Variable,
     normalize_type,
@@ -115,7 +119,7 @@ def liveliness_pass(key: str = "liveliness") -> AnalysisPass:
 def _scalar_symbol_names(function: Function) -> set[str]:
     names: set[str] = set()
     for param in function.params:
-        if not isinstance(normalize_type(param.type), ArrayType):
+        if not isinstance(normalize_type(param.type), (ArrayType, StreamType)):
             names.add(param.name)
     for block in function.blocks:
         for instruction in block.instructions:
@@ -138,7 +142,9 @@ def _instruction_uses(instruction: object, symbol_names: set[str]) -> set[str]:
         return _operand_scalar_names(instruction.index, symbol_names) | _operand_scalar_names(
             instruction.value, symbol_names
         )
-    if isinstance(instruction, CallOp):
+    if isinstance(instruction, PushOp):
+        return _operand_scalar_names(instruction.value, symbol_names)
+    if isinstance(instruction, (CallOp, ForkOp)):
         used: set[str] = set()
         for operand in instruction.operands:
             used |= _operand_scalar_names(operand, symbol_names)

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from math import ceil, log2
 import re
 from typing import TYPE_CHECKING
 
 from uhls.backend.hls.lib import parse_component_spec
-from uhls.backend.hls.uglir.model import UGLIRDesign, UGLIRMux, UGLIRPort, UGLIRResource, UGLIRSeqBlock, UGLIRSeqUpdate
+from uhls.backend.hls.uglir.model import UGLIRAssign, UGLIRAttach, UGLIRDesign, UGLIRMux, UGLIRPort, UGLIRResource, UGLIRSeqBlock, UGLIRSeqUpdate, generated_module_catalog
+from uhls.backend.hls.uglir.validate import validate_uglir_for_rtl
 
 if TYPE_CHECKING:
     from .lower import ResetSpec
@@ -41,13 +43,137 @@ def emit_uglir_to_verilog(
     module_parameters: list[str] | None = None,
     reset: "ResetSpec | None" = None,
 ) -> str:
-    """Render one uglir design as Verilog."""
+    """Render the root and every generated module definition exactly once."""
+    # Callable export invokes this entry point directly, without the generic
+    # lowering dispatcher. Retained instance reset contracts must still be checked.
+    validate_uglir_for_rtl(design)
+    catalog = generated_module_catalog(design)
+    if reset is None:
+        from .lower import ResetSpec
+
+        reset = ResetSpec(kind="sync", polarity="active_hi")
+    _validate_instance_resets(catalog, reset)
+    reset_ports = _generated_reset_ports(catalog)
+    instantiated_modules = {
+        parse_component_spec(resource.value)[0]
+        for module in catalog.values() for resource in module.resources if resource.kind == "inst"
+    }
+    if module_name is not None and module_name != design.name and module_name in (catalog.keys() | instantiated_modules):
+        raise ValueError(f"root module override '{module_name}' collides with a generated definition or linked instance module")
+    rendered = [_emit_module_to_verilog(design, module_name, module_parameters, reset, reset_ports)]
+    rendered.extend(_emit_module_to_verilog(module, reset=reset, reset_ports=reset_ports) for module in design.modules)
+    return "\n\n".join(rendered)
+
+
+def _validate_instance_resets(catalog: dict[str, UGLIRDesign], reset: "ResetSpec") -> None:
+    for module in catalog.values():
+        for resource in module.resources:
+            if resource.kind != "port":
+                continue
+            if resource.value.startswith("callable_import<"):
+                _, metadata = parse_component_spec(resource.value)
+                # Saved artifacts predating explicit reset metadata used this
+                # fixed synchronous, active-high callable profile.
+                kind = metadata.get("reset_kind", "sync")
+            elif resource.value.startswith("instance_reset<"):
+                _, metadata = parse_component_spec(resource.value)
+                kind = metadata["kind"]
+            else:
+                continue
+            if kind != reset.kind:
+                raise ValueError(
+                    f"opaque instance '{module.name}.{resource.target}' requires {kind} reset; "
+                    f"cannot retarget its HDL to {reset.kind} reset by changing polarity"
+                )
+
+
+def _generated_reset_ports(catalog: dict[str, UGLIRDesign]) -> dict[str, set[str]]:
+    """Find canonical asserted-high reset inputs, including pass-through wrappers."""
+    ports = {}
+    for name, module in catalog.items():
+        inputs = {port.name for port in module.inputs}
+        ports[name] = ({"rst"} | {block.reset for block in module.seq_blocks}) & inputs
+    changed = True
+    while changed:
+        changed = False
+        for name, module in catalog.items():
+            inputs = {port.name for port in module.inputs}
+            instances = {resource.id: parse_component_spec(resource.value)[0]
+                         for resource in module.resources if resource.kind == "inst"}
+            for attachment in module.attachments:
+                child = instances[attachment.instance]
+                if (attachment.port in ports.get(child, ()) and attachment.signal in inputs
+                        and attachment.signal not in ports[name]):
+                    ports[name].add(attachment.signal)
+                    changed = True
+    return ports
+
+
+def _normalize_active_low_reset(design: UGLIRDesign, reset_ports: dict[str, set[str]]) -> UGLIRDesign:
+    """Keep every internal expression canonical while lowering physical pins.
+
+    Generated children are emitted with the same physical polarity. Opaque
+    children retain the polarity already encoded by their canonical bindings.
+    """
+    lowered = deepcopy(design)
+    occupied = {port.name for port in (*design.inputs, *design.outputs)}
+    occupied.update(resource.id for resource in design.resources)
+    occupied.update(constant.name for constant in design.constants)
+    aliases = {}
+    for name in sorted(reset_ports[design.name]):
+        alias = f"__uhls_reset_active_{name}"
+        while alias in occupied:
+            alias += "_"
+        occupied.add(alias)
+        aliases[name] = alias
+
+    def rewrite(expression: str) -> str:
+        return _IDENT_RE.sub(lambda match: aliases.get(match.group(0), match.group(0)), expression)
+
+    lowered.assigns = [UGLIRAssign(assign.target, rewrite(assign.expr)) for assign in design.assigns]
+    for mux in lowered.muxes:
+        mux.select = rewrite(mux.select)
+        mux.cases = [type(case)(case.key, rewrite(case.source)) for case in mux.cases]
+    for block in lowered.seq_blocks:
+        # A reset input itself remains physical for the emitted edge/condition.
+        # Derived resets are internal canonical expressions, so do not invert
+        # them a second time when formatting the sequential block.
+        if block.reset is not None and block.reset not in aliases:
+            block.reset = rewrite(block.reset)
+        for field in ("updates", "reset_updates"):
+            setattr(block, field, [UGLIRSeqUpdate(rewrite(update.target), rewrite(update.value),
+                                                None if update.enable is None else rewrite(update.enable))
+                                   for update in getattr(block, field)])
+    instances = {resource.id: parse_component_spec(resource.value)[0]
+                 for resource in design.resources if resource.kind == "inst"}
+    lowered.attachments = []
+    for attachment in design.attachments:
+        signal = rewrite(attachment.signal)
+        if attachment.port in reset_ports.get(instances[attachment.instance], ()):
+            signal = attachment.signal if attachment.signal in aliases else f"!({signal})"
+        lowered.attachments.append(UGLIRAttach(attachment.instance, attachment.port, signal))
+    lowered.resources.extend(UGLIRResource("net", alias, "i1") for alias in aliases.values())
+    lowered.assigns[0:0] = [UGLIRAssign(alias, f"!{name}") for name, alias in aliases.items()]
+    return lowered
+
+
+def _emit_module_to_verilog(
+    design: UGLIRDesign,
+    module_name: str | None = None,
+    module_parameters: list[str] | None = None,
+    reset: "ResetSpec | None" = None,
+    reset_ports: dict[str, set[str]] | None = None,
+) -> str:
     if design.stage != "uglir":
         raise ValueError(f"verilog emission expects uglir input, got stage '{design.stage}'")
     if reset is None:
         from .lower import ResetSpec as _ResetSpec
 
         reset = _ResetSpec(kind="sync", polarity="active_hi")
+    if reset_ports is None:
+        reset_ports = _generated_reset_ports(generated_module_catalog(design))
+    if reset.polarity == "active_lo":
+        design = _normalize_active_low_reset(design, reset_ports)
     rendered_module_name = design.name if module_name is None else module_name
     if module_parameters is None:
         module_parameters = _infer_module_parameters(design)
@@ -137,7 +263,12 @@ def emit_uglir_to_verilog(
         lines.append("")
 
     for seq_block in design.seq_blocks:
-        lines.extend(_format_seq_block(seq_block, ctrl_enums, reset))
+        block_reset = reset
+        if seq_block.reset not in reset_ports[design.name]:
+            from .lower import ResetSpec
+
+            block_reset = ResetSpec(kind=reset.kind, polarity="active_hi")
+        lines.extend(_format_seq_block(seq_block, ctrl_enums, block_reset))
         lines.append("")
 
     if lines[-1] == "":

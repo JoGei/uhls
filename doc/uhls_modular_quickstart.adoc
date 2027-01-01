@@ -1,0 +1,165 @@
+= Modular synthesis quickstart
+:toc:
+
+This guide covers the v0.1.0 modular synthesis profile. Commands run from the
+repository root and use existing regression inputs so their expected results
+are reproducible. Replace the input path and `--top` function to synthesize
+your own supported program.
+
+== Setup
+
+Create and activate a Python environment:
+
+[source,bash]
+----
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install -r requirements.txt
+export UHLS_ROOT="$PWD"
+----
+
+RTL simulation requires Verilator, GNU Make and a C++ compiler. Communication
+verification requires SPIN 6.5.2 or newer in the 6.x series and a GCC/Clang-compatible
+C compiler. Tools are external dependencies. SPIN and the C compiler may be
+selected with `UHLS_SPIN` / `UHLS_CC` or the `verify --spin` / `--cc` options;
+otherwise they are found on `PATH`.
+
+== Synthesize and execute a function hierarchy
+
+The fixture has two callers sharing one helper. Its top-level function computes
+`6*x + 8`; its software `main` checks twelve inputs. The following commands
+preserve the function hierarchy:
+
+[source,bash]
+----
+mkdir -p modular_quickstart_build
+./uhls parse test/regression/modular_calls/modular_calls.c -o modular_quickstart_build/input.uir
+./uhls run modular_quickstart_build/input.uir --function main
+./uhls seq modular_quickstart_build/input.uir --top modular_calls -o modular_quickstart_build/seq.uhir
+./uhls alloc modular_quickstart_build/seq.uhir -exg src/uhls/backend/hls/impl/generic/gen.uhlslib.json -o modular_quickstart_build/alloc.uhir
+./uhls sched modular_quickstart_build/alloc.uhir --algo asap -o modular_quickstart_build/sched.uhir
+./uhls bind modular_quickstart_build/sched.uhir -o modular_quickstart_build/bind.uhir
+./uhls fsm modular_quickstart_build/bind.uhir -o modular_quickstart_build/fsm.uhir
+./uhls glue modular_quickstart_build/fsm.uhir -o modular_quickstart_build/design.uglir
+./uhls rtl modular_quickstart_build/design.uglir --hdl verilog -o modular_quickstart_build/design.v
+----
+
+`design.v` contains a composition and separate function modules. The helper has
+one shared instance. Calls transfer arguments and results over request/response
+handshakes; each instance accepts one invocation at a time. Independent callers
+can execute concurrently. Saved IR files expose each synthesis stage.
+
+The Verilator runner uses a bus-wrapped composition. Generate that adapter and
+execute the same software testbench against the hardware:
+
+[source,bash]
+----
+./uhls glue modular_quickstart_build/fsm.uhir --wrap=slave --protocol=obi -o modular_quickstart_build/obi.uglir
+./uhls run modular_quickstart_build/input.uir --function main --backend=verilator --uglir modular_quickstart_build/obi.uglir
+----
+
+Both runs must print `modular_calls: all 12 cases passed` and return value `0`.
+The CLI prints the program return value; it does not use it as its own process
+exit status. The release regression runner checks that value explicitly.
+Only calls to the selected hardware function execute in RTL; `main` remains a
+software testbench. The OBI adapter is external to the function-call hierarchy.
+
+The generated top-level Verilog file is accompanied by primitive and imported
+HDL dependencies referenced by its component libraries. The CLI simulation flow
+resolves them automatically; external simulator or synthesis invocations must
+include those dependencies.
+
+== Compile and reuse callable packages
+
+Run the separately compiled library workflow:
+
+[source,bash]
+----
+./test/regression/modular_library/run.sh
+----
+
+It synthesizes and exports a loop-and-memory helper, builds two callers using
+that package, and links a parent without callee source bodies. The composition
+retains one helper instance shared by both callers. Interpreter and RTL runs
+must report `modular_library: all 6 cases passed` and return value `0`.
+
+The xref:../test/regression/modular_library/README.adoc[callable library guide]
+lists the individual `lib --export-callable`, `seq --resources --bind-call`, and
+linking commands. Move each `.uhlslib` with its adjacent asset directory and
+referenced package assets. C external prototypes are unsupported; bodyless
+callers use µIR. A package supplies hardware and its contract, not an interpreter
+implementation, so the software reference uses complete source.
+
+== Verify local FIFO communication
+
+Local FIFO declarations and explicit `fork` / `join` use µIR syntax. Synthesize
+the supplied local-stream fixtures and verify the memory-fed child:
+
+[source,bash]
+----
+PYTHONPATH=src python3 -m test.regression.local_streams.run --output modular_quickstart_build/streams
+./uhls verify modular_quickstart_build/streams/memory_to_child/fsm.uhir \
+  --resources src/uhls/backend/hls/impl/generic/gen.uhlslib.json \
+  -o modular_quickstart_build/streams/proofs \
+  --rtl modular_quickstart_build/streams/checked.v
+----
+
+`verify` checks safety and conditional completion. It publishes `checked.v`
+only after both properties prove; a failed or incomplete attempt preserves an
+existing file and returns a nonzero exit status. Inspect the new report to
+distinguish a counterexample, unsupported profile, resource limit, or tool error.
+Recorded assumptions and model scope are part of the result.
+
+The proof covers communication control for one reset-free activation under
+declared external service assumptions. It does not prove payload arithmetic or
+general RTL equivalence. Interpreter and RTL regressions separately exercise
+payloads, reset and repeated invocation. The
+xref:../test/regression/stream_join/README.adoc[two-input stream guide] covers
+bounded read/read/compute/write stages, imported packages, and deliberate
+deadlocks repaired by access ordering or FIFO depth.
+
+== Scope and limitations
+
+The modular profile supports acyclic direct calls, canonical nested control,
+addressed memory and generated callable packages. It uses capacity-one
+invocations and nonoverlapping loop iterations. Functions require one final
+return; loops require one entry, one latch and one header-controlled exit.
+Early returns and loop-body exits are rejected. Fixed local arrays belong to
+their declaring function instance and support explicit
+initialization, runtime indexing, and borrowing by ordinary source-built or
+imported helpers; see the
+xref:../test/regression/local_arrays/README.adoc[local arrays regression].
+Fixed multidimensional source arrays flatten row-major into the same storage
+and memory ABI. Bounds may be compile-time expressions, and a local positional
+initializer may infer an omitted outermost extent. `sizeof` is a compile-time
+byte count; runtime variable-length arrays remain unsupported.
+Accesses must supply an in-bounds index for every dimension,
+and source whole-array calls require identical shapes. Host memory remains
+flat, without automatic transposition or nested-array bindings. See the
+xref:../test/regression/multidim_arrays/README.adoc[multidimensional arrays regression]
+for source syntax and the saved-stage workflow.
+Exporting local-array owners and pipelined invocations remain unsupported.
+The current SPIN hierarchy extractor also rejects local-array owners; this
+storage support does not extend its finite stream proof model.
+
+Streaming uses static point-to-point endpoints, blocking transfers and finite
+registered FIFOs. Supported retained stream loops have literal bounds and the
+specific producer, consumer or two-input transform shape defined in
+xref:uhls_stream_io_spec.adoc[the stream I/O specification]. General stream-bearing
+branches, runtime stream bounds and arbitrary composite stream packages are
+unsupported. See xref:uhls_modular_synth_spec.adoc[the modular synthesis
+specification] for the complete release scope and interface contracts.
+
+== Release verification
+
+Run the complete required-tool gate from the repository root:
+
+[source,bash]
+----
+python3 scripts/release_check.py
+----
+
+The xref:../test/regression/README.adoc[regression guide] documents the required-tool
+release command, covered workflows, retained reports and separate ASIC checks.
+Developer runs may skip tool-dependent tests; a release gate must require those
+tools and reject skipped checks.

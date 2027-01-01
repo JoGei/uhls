@@ -442,7 +442,7 @@ def lint_cmd(input_path: Path) -> None:
     "lib",
     context_settings={"allow_extra_args": True},
     help=(
-        "Import foreign HDL module interfaces and merge component-library JSON files.\n"
+        "Export callable RTL packages, import foreign HDL interfaces, and merge component libraries.\n"
         "\n"
         "Examples:\n"
         "\n"
@@ -454,10 +454,17 @@ def lint_cmd(input_path: Path) -> None:
         "\n"
         "\b\n"
         "  uhls lib resources.json --merge vendor.json -o merged.json\n"
+        "\n"
+        "\b\n"
+        "  uhls lib kernel.fsm.uhir --export-callable -o kernel.uhlslib\n"
     ),
 )
 @click.pass_context
-@click.argument("input_path", metavar="input.json", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.argument("input_path", metavar="input", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--export-callable", is_flag=True, help="Export fsm-stage modular µhIR as a portable callable library and HDL assets; requires -o.")
+@click.option("--resources", "resources_path", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Component library for callable export; otherwise use the input artifact's library provenance.")
+@click.option("--reset", "reset_name", type=click.Choice(["sync+active_hi", "sync+active_lo"]),
+              help="Reset convention for exported callable definitions; defaults to sync+active_hi. Requires --export-callable.")
 @click.option(
     "--import",
     "import_paths",
@@ -470,7 +477,7 @@ def lint_cmd(input_path: Path) -> None:
     "merge_paths",
     multiple=True,
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help="Additional component-library JSON to merge into the base input. Later files win on name collisions.",
+    help="Additional component-library JSON to merge. Conflicting callable definitions are rejected; later primitive definitions win.",
 )
 @click.option(
     "--module",
@@ -494,6 +501,9 @@ def lint_cmd(input_path: Path) -> None:
 def lib_cmd(
     ctx: click.Context,
     input_path: Path,
+    export_callable: bool,
+    resources_path: Path | None,
+    reset_name: str | None,
     import_paths: tuple[Path, ...],
     merge_paths: tuple[Path, ...],
     module_name: str,
@@ -501,7 +511,23 @@ def lib_cmd(
     component_kind: str,
     output: Path | None,
 ) -> None:
-    """Extend one component-library JSON with one imported HDL module stub."""
+    """Export generated callables, merge libraries, or import foreign HDL stubs."""
+    if export_callable:
+        if output is None:
+            raise CLIError("'lib --export-callable' requires -o <package.uhlslib>")
+        if import_paths or merge_paths or module_name or ops or ctx.args:
+            raise CLIError("'lib --export-callable' cannot be combined with HDL-stub import or library merge options")
+        from uhls.backend.hls.lib.callable import export_callable_library
+        design = parse_uhir_file(input_path)
+        library, library_root = _resolve_component_library_for_design(
+            design, explicit_path=resources_path, artifact_path=input_path,
+        )
+        export_callable_library(design, output, library or {}, library_root, reset=reset_name or "sync+active_hi")
+        return
+    if resources_path is not None:
+        raise CLIError("'lib --resources' requires --export-callable")
+    if reset_name is not None:
+        raise CLIError("'lib --reset' requires --export-callable")
     if not import_paths and not merge_paths:
         raise CLIError("'lib' requires at least one --import <hdl.v> or --merge <library.json>")
     if import_paths and not module_name:
@@ -643,18 +669,42 @@ def view_cmd(
 
 @cli.command("seq")
 @click.argument("input_path", metavar="input", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.option("--top", "top_name", help="Root function to lower when the input µIR module has multiple functions.")
+@click.option("--top", "top_name", help="Entry function to synthesize with its reachable procedures retained as callable units.")
+@click.option("--resources", "resources_path", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Callable library used by explicit --bind-call selections.")
+@click.option("--bind-call", "call_binding_specs", multiple=True, help="Select symbol=component from --resources, overriding a matching source body. Repeat for multiple symbols.")
 @click.option("-o", "--output", type=click.Path(dir_okay=False, path_type=Path))
 def seq_cmd(
     input_path: Path,
     top_name: str | None,
+    resources_path: Path | None,
+    call_binding_specs: tuple[str, ...],
     output: Path | None,
 ) -> None:
-    """Lower canonical µIR to seq-stage µhIR."""
+    """Lower canonical µIR to modular seq-stage µhIR.
+
+    Functions remain shared across calls. The executable backend currently
+    supports structured branches, retained loops, and handshaked memory through
+    whole-array parameters. Use explicit source inline/unroll transforms
+    when those hierarchy changes are desired.
+    """
     module = _load_ir_file(input_path)
     if not hasattr(module, "functions"):
         raise CLIError(f"'seq' expects canonical µIR input, got {type(module).__name__}")
-    design = lower_module_to_seq(module, top=top_name)
+    bindings = {}
+    for spec in call_binding_specs:
+        symbol, separator, component = spec.partition("=")
+        if not separator or not symbol.strip() or not component.strip():
+            raise CLIError("'seq --bind-call' expects <symbol>=<component>")
+        symbol, component = symbol.strip(), component.strip()
+        if symbol in bindings:
+            raise CLIError(f"duplicate callable binding for '{symbol}'")
+        bindings[symbol] = component
+    if bindings and resources_path is None:
+        raise CLIError("'seq --bind-call' requires --resources <package.uhlslib>")
+    library = None if resources_path is None else _load_component_library(resources_path)
+    design = lower_module_to_seq(module, top=top_name, call_bindings=bindings, component_library=library)
+    if resources_path is not None:
+        design.component_libraries = _record_component_library_provenance([str(resources_path)], output)
     _write_or_print_text(format_uhir(design), output)
 
 
@@ -1238,6 +1288,24 @@ def _emit_asic_bundle(
     sdc_path.write_text(emit_sdc(target, clock_port="clk", clock_name="clk", clock_period_ns=clock_period_ns), encoding="utf-8")
 
     macro_collaterals = collect_flow_macros(target, design, {} if component_library is None else component_library)
+    from uhls.backend.hls.uglir.model import generated_module_catalog
+    if any(resource.kind == "port" and resource.value.startswith("callable_import<")
+           for module in generated_module_catalog(design).values() for resource in module.resources):
+        from uhls.backend.hls.rtl.verilator import _collect_verilog_support_assets
+
+        support = _collect_verilog_support_assets(design, component_library, library_root)
+        canonical_sources = {source.read_bytes(): str(source.resolve()) for source in support.sources}
+        normalized_collaterals = []
+        for collateral in macro_collaterals:
+            sources = []
+            for source in collateral.verilog_sources:
+                path = Path(source)
+                path = (path if path.is_absolute() else library_root / path).resolve()
+                sources.append(canonical_sources.get(path.read_bytes(), str(path)))
+            normalized_collaterals.append(replace(collateral, verilog_sources=tuple(dict.fromkeys(sources))))
+        # Preserve physical instance collateral while making copied package
+        # dependencies converge to one path for ORFS's global source dedup.
+        macro_collaterals = tuple(normalized_collaterals)
     macro_collaterals_outdir = _rebase_macro_collaterals(macro_collaterals, base_root=library_root, out_root=outdir.resolve())
     macro_collaterals_orfs = _rebase_macro_collaterals(macro_collaterals, base_root=library_root, out_root=orfs_dir.resolve())
     macros_payload = [
@@ -1326,11 +1394,11 @@ def _emit_asic_bundle(
 @click.option(
     "--algo",
     required=True,
-    help="Flat SGU scheduler name or external /path/to/scheduler.py:Symbol.",
+    help="Flat SGU scheduler name or external /path/to/scheduler.py:Symbol. Modular designs schedule each local static phase separately.",
 )
 @click.option(
     "--sgu_latency_max",
-    help="External scheduler latency target map: region:value,... or asap[+slack].",
+    help="Scheduler latency target map: region:value,... or asap[+slack]. In modular designs the bound applies to each static phase, excluding call, branch, loop and memory waits.",
 )
 @click.option("-o", "--output", type=click.Path(dir_okay=False, path_type=Path))
 def sched_cmd(input_path: Path, algo: str | None, sgu_latency_max: str | None, output: Path | None) -> None:
@@ -1340,6 +1408,7 @@ def sched_cmd(input_path: Path, algo: str | None, sgu_latency_max: str | None, o
         raise CLIError(f"'sched' expects alloc-stage µhIR input, got stage '{design.stage}'")
     scheduler_kwargs = _parse_scheduler_cli_kwargs(sgu_latency_max=sgu_latency_max)
     scheduled = lower_alloc_to_sched(design, scheduler=_lookup_flat_sgu_scheduler(algo, scheduler_kwargs=scheduler_kwargs))
+    scheduled.component_libraries = _record_component_library_provenance(design.component_libraries, output, artifact_path=input_path)
     _write_or_print_text(format_uhir(scheduled), output)
 
 
@@ -1348,11 +1417,16 @@ def sched_cmd(input_path: Path, algo: str | None, sgu_latency_max: str | None, o
     help=(
         "Bind sched-stage µhIR operations to concrete resource instances.\n"
         "\n"
-        "Built-in binders:\n"
+        "Modular schedules: both built-in binders allocate dedicated procedure-owned\n"
+        "FUs and result registers, preserving shared callees and call waits.\n"
+        "\n"
+        "Legacy schedule binders:\n"
         "  left_edge  concrete interval-based FU+register binding for fully scheduled static designs\n"
         "  compat     hierarchy/control compatibility-based FU-only binding for symbolic schedules\n"
         "\n"
-        "Note: bind analysis dumps currently require concrete bind timing.\n"
+        "Note: --flatten applies only to legacy static artifacts. Modular hierarchy\n"
+        "changes require explicit source inline/unroll transforms. Timing-based bind\n"
+        "analysis dumps do not provide a global timeline for modular phases.\n"
         "\n"
         "Examples:\n"
         "\n"
@@ -1363,7 +1437,7 @@ def sched_cmd(input_path: Path, algo: str | None, sgu_latency_max: str | None, o
         "  uhls bind input.sched.uhir --algo left_edge -o output.bind.uhir\n"
         "\n"
         "\b\n"
-        "  uhls bind input.sched.uhir --algo left_edge --flatten -o output.bind.uhir\n"
+        "  uhls bind legacy.sched.uhir --algo left_edge --flatten -o legacy.bind.uhir\n"
         "\n"
         "\b\n"
         "  uhls bind input.sched.uhir --algo compat -o output.bind.uhir\n"
@@ -1374,14 +1448,14 @@ def sched_cmd(input_path: Path, algo: str | None, sgu_latency_max: str | None, o
     "--algo",
     help=(
         "Operation binder name. "
-        "Use 'left_edge' for concrete interval-based FU+register binding, "
-        "or 'compat' for symbolic-schedule FU-only binding."
+        "Both built-ins preserve modular procedure ownership. For legacy schedules, "
+        "use 'left_edge' for interval-based FU+register binding or 'compat' for symbolic FU binding."
     ),
 )
 @click.option(
     "--flatten",
     is_flag=True,
-    help="Flatten fully static hierarchical schedules into one global occurrence space before binding. Errors on non-static loop timing.",
+    help="Legacy artifacts only: flatten fully static hierarchical schedules into one occurrence space. Rejects modular schedules and non-static loop timing.",
 )
 @click.option("-o", "--output", type=click.Path(dir_okay=False, path_type=Path))
 def bind_cmd(
@@ -1398,6 +1472,7 @@ def bind_cmd(
     if design.stage != "sched":
         raise CLIError(f"'bind' expects sched-stage µhIR input, got stage '{design.stage}'")
     bound = lower_sched_to_bind(design, binder=_lookup_operation_binder(algo, binder_kwargs={"flatten": flatten}))
+    bound.component_libraries = _record_component_library_provenance(design.component_libraries, output, artifact_path=input_path)
     rendered = format_uhir(bound)
     _write_or_print_text(rendered, output)
 
@@ -1434,6 +1509,7 @@ def fsm_cmd(input_path: Path, encoding: str, output: Path | None) -> None:
     if design.stage != "bind":
         raise CLIError(f"'fsm' expects bind-stage µhIR input, got stage '{design.stage}'")
     lowered = lower_bind_to_fsm(design, encoding=encoding)
+    lowered.component_libraries = _record_component_library_provenance(design.component_libraries, output, artifact_path=input_path)
     _write_or_print_text(format_uhir(lowered), output)
 
 
@@ -1491,6 +1567,8 @@ def fsm_cmd(input_path: Path, encoding: str, output: Path | None) -> None:
     is_flag=True,
     help="Run synth-only ASIC area estimation on the wrapped µglIR. If -o is omitted, only the area report is printed.",
 )
+@click.option("--link-report", type=click.Path(dir_okay=False, path_type=Path), help="Write callable implementation and physical-instance selection as JSON (fsm input).")
+@click.option("--buffer-calls", is_flag=True, help="Register internal callable requests and responses with end-to-end capacity one (modular fsm input).")
 @click.option("-o", "--output", type=click.Path(dir_okay=False, path_type=Path))
 def glue_cmd(
     input_path: Path,
@@ -1499,21 +1577,31 @@ def glue_cmd(
     protocol: str | None,
     target_name: str | None,
     estimate_area: bool,
+    link_report: Path | None,
+    buffer_calls: bool,
     output: Path | None,
 ) -> None:
     """Lower fsm-stage µhIR to µglIR and optionally apply wrapper composition."""
     design = _load_hls_exchange_design(input_path)
+    if buffer_calls and (design.stage != "fsm" or design.schedule is None or design.schedule.kind != "modular"):
+        raise CLIError("'glue --buffer-calls' requires modular fsm-stage µhIR input")
     component_library, _library_root = _resolve_component_library_for_design(
         design,
         explicit_path=resources_path,
         artifact_path=input_path,
     )
     if design.stage == "fsm":
-        lowered = lower_fsm_to_uglir(design, component_library=component_library)
+        lowered = lower_fsm_to_uglir(design, component_library=component_library, buffer_calls=buffer_calls)
     elif design.stage == "uglir":
         lowered = design
     else:
         raise CLIError(f"'glue' expects fsm-stage µhIR or µglIR input, got stage '{design.stage}'")
+    report = None
+    if link_report is not None:
+        if design.stage != "fsm" or design.schedule is None or design.schedule.kind != "modular":
+            raise CLIError("'glue --link-report' requires modular fsm-stage µhIR input")
+        from uhls.backend.hls.uglir.composition import callable_link_report
+        report = callable_link_report(design, component_library, buffer_calls=buffer_calls)
     try:
         lowered = wrap_uglir_design(
             lowered,
@@ -1523,8 +1611,20 @@ def glue_cmd(
         )
     except (NotImplementedError, ValueError) as exc:
         raise CLIError(str(exc)) from exc
+    from uhls.backend.hls.uglir.model import generated_module_catalog
+    if any(resource.kind == "port" and resource.value.startswith("callable_import<")
+           for module in generated_module_catalog(lowered).values() for resource in module.resources):
+        # Fail at linking when a selected package has lost its HDL dependencies.
+        from uhls.backend.hls.rtl.verilator import _collect_verilog_support_assets
+        _collect_verilog_support_assets(lowered, component_library, _library_root)
+    lowered.component_libraries = _record_component_library_provenance(
+        [str(resources_path)] if resources_path is not None else design.component_libraries,
+        output, artifact_path=None if resources_path is not None else input_path,
+    )
     if not estimate_area or output is not None:
         _write_or_print_text(_format_hls_exchange_design(lowered), output)
+    if report is not None:
+        _write_or_print_text(json.dumps(report, indent=2), link_report)
     if estimate_area:
         if target_name is None:
             raise CLIError("'glue --estimate-area' requires --target")
@@ -1572,6 +1672,111 @@ def drv_cmd(input_path: Path, lang: str, output: Path | None) -> None:
     except (NotImplementedError, ValueError) as exc:
         raise CLIError(str(exc)) from exc
     _write_or_print_text(rendered, output)
+
+
+@cli.command(
+    "verify",
+    help=(
+        "Check safety and conditional completion of a saved modular FSM with local FIFOs.\n\n"
+        "The supported profile is one reset-free invocation of generated procedures "
+        "with local FIFOs and call/fork/join, including bounded canonical producer/consumer loops. "
+        "Completion assumes fair external "
+        "stream, memory and response service. Both exact SPIN searches must pass.\n\n"
+        "Each invocation retains fresh evidence below --output. Optional --rtl publishes "
+        "generated RTL only after both checks pass; failed or incomplete checks preserve existing output. "
+        "This checks the finite communication model, not datapath arithmetic or RTL equivalence.\n\n"
+        "Examples:\n\n\b\n"
+        "  uhls verify input.fsm.uhir --resources library.json -o proof_build\n"
+        "  uhls verify input.fsm.uhir -o proof_build --rtl design.v\n"
+    ),
+)
+@click.argument("input_path", metavar="input", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--resources", "-res", "resources_path",
+              type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="Component library; otherwise use the input artifact's recorded libraries.")
+@click.option("-o", "--output", required=True, type=click.Path(file_okay=False, path_type=Path),
+              help="Parent directory for fresh verification runs and retained evidence.")
+@click.option("--rtl", "rtl_output", type=click.Path(dir_okay=False, path_type=Path),
+              help="Publish this RTL file only after safety and conditional completion are proved.")
+@click.option("--hdl", default="verilog", type=click.Choice(RTL_HDLS, case_sensitive=False), show_default=True,
+              help="Language for optional --rtl output.")
+@click.option("--reset", default="sync+active_hi", type=click.Choice(["sync+active_hi", "sync+active_lo"]), show_default=True,
+              help="Synchronous reset polarity for checked RTL; communication control uses the normalized asserted reset.")
+@click.option("--spin", default="spin", envvar="UHLS_SPIN", show_envvar=True, show_default=True,
+              help="External SPIN executable name or path.")
+@click.option("--cc", default="cc", envvar="UHLS_CC", show_envvar=True, show_default=True,
+              help="External GCC/Clang-compatible C compiler name or path.")
+@click.option("--timeout", default=30.0, type=click.FloatRange(min=0, min_open=True), show_default=True,
+              help="Timeout in seconds for each verifier tool subprocess.")
+@click.option("--max-depth", default=100000, type=click.IntRange(1, 2**31 - 1), show_default=True,
+              help="Maximum exact-search depth; reaching it yields unknown.")
+@click.option("--memory-mb", default=256, type=click.IntRange(1, 2**31 - 1), show_default=True,
+              help="Verifier memory limit in MiB; exhaustion yields unknown.")
+def verify_cmd(
+    input_path: Path, resources_path: Path | None, output: Path, rtl_output: Path | None,
+    hdl: str, reset: str, spin: str, cc: str, timeout: float, max_depth: int, memory_mb: int,
+) -> None:
+    """Verify the existing local FIFO hierarchy profile through the normal CLI."""
+    from uhls.backend.hls.verify.workflow import verify_hierarchy
+
+    try:
+        design = parse_uhir_file(input_path)
+        component_library, library_root = _resolve_component_library_for_design(
+            design, explicit_path=resources_path, artifact_path=input_path,
+        )
+        # A retained library is loaded from its evidence directory on replay.
+        # Preserve the selected external HDL resolution when that base changes.
+        for component in (component_library or {}).values():
+            linkage = component.get("hdl", {})
+            if linkage.get("source"):
+                path = Path(linkage["source"])
+                linkage["source"] = str((path if path.is_absolute() else library_root / path).resolve())
+            for key in ("sources", "include_dirs"):
+                if key in linkage:
+                    linkage[key] = [str((Path(path) if Path(path).is_absolute() else library_root / path).resolve())
+                                    for path in linkage[key]]
+        if rtl_output is not None:
+            protected = [input_path]
+            if resources_path is not None:
+                protected.append(resources_path)
+            else:
+                protected.extend(Path(entry) if Path(entry).is_absolute() else input_path.parent / entry
+                                 for entry in design.component_libraries)
+            # Generated RTL must not replace the implementation it references.
+            for component in (component_library or {}).values():
+                linkage = component.get("hdl", {})
+                sources = list(linkage.get("sources", ()))
+                if linkage.get("source"):
+                    sources.append(linkage["source"])
+                protected.extend(Path(path) if Path(path).is_absolute() else library_root / path
+                                 for path in sources)
+            for source in protected:
+                if (rtl_output.resolve() == source.resolve()
+                        or (rtl_output.exists() and source.exists() and rtl_output.samefile(source))):
+                    raise CLIError(f"'verify --rtl' output must not overwrite an input or library source: {source}")
+            if output.resolve() == rtl_output.resolve() or output.resolve().is_relative_to(rtl_output.resolve()):
+                raise CLIError("'verify --rtl' output must not replace the proof directory or its parents")
+        result = verify_hierarchy(
+            design, component_library=component_library, output_dir=output,
+            spin=spin, cc=cc, timeout=timeout, max_depth=max_depth, memory_mb=memory_mb,
+            rtl_output=rtl_output, hdl=hdl, reset=reset,
+        )
+    except OSError as exc:
+        raise CLIError(f"verification I/O error: {exc}") from exc
+
+    for name, check in result.report.get("checks", {}).items():
+        if check is not None:
+            click.echo(f"{name}: {check['status']} — {check['reason']}")
+    click.echo(f"verification: {result.status} — {result.reason}")
+    click.echo(f"evidence: {result.directory}")
+    if result.status != "proved":
+        failure = click.ClickException(f"verification {result.status}; see {result.directory / 'report.json'}")
+        failure.exit_code = {"counterexample": 2, "unknown": 3, "unsupported": 4, "error": 1}[result.status]
+        raise failure
+    click.echo("scope: one reset-free invocation; completion assumes fair external service; "
+               "datapath arithmetic and RTL equivalence are outside this proof")
+    if rtl_output is not None:
+        click.echo(f"RTL: {rtl_output}")
 
 
 @cli.command(
@@ -2801,7 +3006,7 @@ def _make_uhir_run_call_hook(design):
         if callee_name != design_name:
             return None
         child_state = ExecutionState(
-            memory=state.memory,
+            memory=state.memory.borrow({name: str(spec["alias"]) for name, spec in array_arguments.items()}),
             trace_enabled=state.trace_enabled,
             trace=state.trace,
             stdout=state.stdout,
@@ -2810,7 +3015,6 @@ def _make_uhir_run_call_hook(design):
         child_result = run_uhir(
             design,
             arguments=scalar_arguments,
-            arrays=array_arguments,
             function_name=callee_name,
             trace=state.trace_enabled,
             state=child_state,
@@ -2842,11 +3046,20 @@ def _make_verilog_run_call_hook(
         if callee_name != target_name:
             return None
         arrays_by_alias: dict[str, list[int]] = {}
+        supplied_slots: dict[int, str] = {}
+        snapshot = state.memory.snapshot()
         for parameter_name, spec in array_arguments.items():
             alias = str(spec["alias"])
-            snapshot = state.memory.snapshot()
             if alias not in snapshot:
                 raise CLIError(f"call argument '{alias}' for hardware-backed function '{callee_name}' is not bound in memory")
+            slot_identity = id(state.memory.arrays[alias])
+            previous = supplied_slots.get(slot_identity)
+            if previous is not None:
+                raise CLIError(
+                    f"hardware-backed function '{callee_name}' arguments '{previous}' and '{parameter_name}' "
+                    "alias the same host array, but its top-level wrapper uses separate memory windows"
+                )
+            supplied_slots[slot_identity] = parameter_name
             arrays_by_alias[parameter_name] = snapshot[alias]
         hook_result = runner.invoke(scalar_arguments, arrays_by_alias)
         report_outputs: dict[str, object] = {}

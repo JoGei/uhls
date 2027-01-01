@@ -1,0 +1,37 @@
+func fork_pair(value:u8) -> u8
+local tokens:stream<u8> depth=1
+
+block entry:
+    producer:task<u8> = fork produce(tokens, value)
+    consumer:task<u8> = fork consume(tokens)
+    produced:u8 = join producer
+    consumed:u8 = join consumer
+    result:u8 = add produced, consumed
+    ret result
+
+func produce(output:ostream<u8>, value:u8) -> u8
+
+block entry:
+    b:u8 = add value, 1:u8
+    c:u8 = add value, 2:u8
+    d:u8 = add value, 3:u8
+    push output, value
+    push output, b
+    push output, c
+    push output, d
+    ret 0:u8
+
+func consume(input:istream<u8>) -> u8
+
+block entry:
+    a:u8 = pop input
+    b:u8 = pop input
+    c:u8 = pop input
+    d:u8 = pop input
+    wb:u8 = mul b, 2:u8
+    wc:u8 = mul c, 3:u8
+    wd:u8 = mul d, 5:u8
+    s0:u8 = add a, wb
+    s1:u8 = add s0, wc
+    result:u8 = add s1, wd
+    ret result

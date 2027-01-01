@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from uhls.middleend.uir import ArrayType, IncomingValue, Literal, Parameter, Variable, normalize_type
+from uhls.middleend.uir import ArrayType, IncomingValue, Literal, Parameter, StreamType, Variable, normalize_type
 
 from .eval import eval_binary, eval_compare, eval_unary, normalize_int, truthy
 from .runtime import CallHookResult, ExecutionResult, ExecutionState, InterpreterError
@@ -502,6 +502,23 @@ class InterpreterBase:
         Returns:
             An :class:`ExecutionResult` containing the return value and final state.
         """
+        blocks = self.adapter.blocks(function)
+        has_stream_parameter = any(
+            isinstance(normalize_type(self.adapter.parameter_type(parameter)), StreamType)
+            for parameter in self.adapter.parameters(function)
+        )
+        has_stream_operation = any(
+            self.adapter.opcode(instruction) in {"pop", "push"}
+            for block in blocks.values() for instruction in self.adapter.body_instructions(block)
+        )
+        if getattr(function, "local_streams", None) or has_stream_parameter or has_stream_operation:
+            raise InterpreterError(
+                "stream interpretation is unsupported by this interpreter; use the µIR reference runtime"
+            )
+        if any(self.adapter.opcode(instruction) in {"fork", "join"}
+               for block in blocks.values() for instruction in self.adapter.body_instructions(block)):
+            raise InterpreterError("task interpretation is unsupported: fork/join require concurrent execution")
+
         execution_state = state or ExecutionState(trace_enabled=trace)
         execution_state.trace_enabled = trace or execution_state.trace_enabled
         execution_state.pending_params.clear()
@@ -509,11 +526,10 @@ class InterpreterBase:
             execution_state.memory.initialize(arrays)
         local_arrays = getattr(function, "local_arrays", None)
         if local_arrays:
-            execution_state.memory.initialize(local_arrays)
+            execution_state.memory.initialize_locals(local_arrays)
 
         self._bind_arguments(function, arguments, execution_state)
 
-        blocks = self.adapter.blocks(function)
         current_label = self.adapter.entry_label(function, blocks)
         predecessor = None
 
@@ -864,7 +880,7 @@ class InterpreterBase:
                 )
                 return hook_result.return_value
         child_state = ExecutionState(
-            memory=state.memory,
+            memory=state.memory.borrow({name: str(spec["alias"]) for name, spec in array_arguments.items()}),
             trace_enabled=state.trace_enabled,
             trace=state.trace,
             stdout=state.stdout,
@@ -873,7 +889,6 @@ class InterpreterBase:
         child_result = self.run(
             callee,
             scalar_arguments,
-            arrays=array_arguments,
             module=module,
             trace=state.trace_enabled,
             step_limit=step_limit,

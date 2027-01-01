@@ -185,6 +185,43 @@ class UHIRParserTests(unittest.TestCase):
         reparsed = parse_uhir(rendered)
         self.assertEqual(reparsed.component_libraries, design.component_libraries)
 
+    def test_format_uhir_is_stable_when_data_and_control_successors_tie(self) -> None:
+        design = parse_uhir(
+            """
+            design ordered_effects
+            stage seq
+            input memory : memref<u32, 8>
+            input result : u32
+            output value : u32
+
+            region proc_ordered_effects kind=procedure {
+              node v0 = nop role=source
+              node v1 = mov result : u32
+              node v2 = load memory, 3:u32 : u32
+              node v3 = ret result
+              node v4 = nop role=sink
+              edge data v0 -> v1
+              edge control v1 -> v2
+              edge data v1 -> v3
+              edge data v2 -> v4
+              edge data v3 -> v4
+            }
+            """
+        )
+        rendered = format_uhir(design)
+        reparsed = parse_uhir(rendered)
+        self.assertEqual(format_uhir(reparsed), rendered)
+
+        # Equivalent in-memory graphs must serialize identically regardless of
+        # the order in which graph construction or parsing added their edges.
+        design.regions[0].edges.reverse()
+        design.regions[0].nodes.reverse()
+        self.assertEqual(format_uhir(design), rendered)
+        self.assertEqual(
+            {(edge.kind, edge.source, edge.target) for edge in reparsed.regions[0].edges},
+            {(edge.kind, edge.source, edge.target) for edge in design.regions[0].edges},
+        )
+
     def test_parse_fsm_uhir_with_controller_shell(self) -> None:
         design = parse_uhir(
             """

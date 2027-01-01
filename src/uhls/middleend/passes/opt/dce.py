@@ -8,6 +8,8 @@ from uhls.middleend.uir import (
     BinaryOp,
     Block,
     CallOp,
+    ForkOp,
+    JoinOp,
     CompareOp,
     CondBranchOp,
     Function,
@@ -20,6 +22,8 @@ from uhls.middleend.uir import (
     PrintOp,
     ReturnOp,
     StoreOp,
+    PopOp,
+    PushOp,
     UnaryOp,
     Variable,
 )
@@ -66,6 +70,7 @@ def dce_function(function: Function) -> Function:
             return_type=result.return_type,
             entry=result.entry,
             local_arrays=deepcopy(result.local_arrays),
+            local_streams=deepcopy(result.local_streams),
         )
     return result
 
@@ -83,7 +88,8 @@ def DCEPass():
 
 
 def _has_side_effects(instruction: object) -> bool:
-    return isinstance(instruction, (CallOp, PrintOp, StoreOp, ParamOp))
+    # A blocking read consumes a token even when its scalar result is unused.
+    return isinstance(instruction, (CallOp, ForkOp, JoinOp, PrintOp, StoreOp, ParamOp, PopOp, PushOp))
 
 
 def _instruction_uses(instruction: object) -> set[str]:
@@ -97,7 +103,9 @@ def _instruction_uses(instruction: object) -> set[str]:
         return _operand_names(instruction.index)
     if isinstance(instruction, StoreOp):
         return _operand_names(instruction.index) | _operand_names(instruction.value)
-    if isinstance(instruction, CallOp):
+    if isinstance(instruction, PushOp):
+        return _operand_names(instruction.value)
+    if isinstance(instruction, (CallOp, ForkOp)):
         used: set[str] = set()
         for operand in instruction.operands:
             used |= _operand_names(operand)

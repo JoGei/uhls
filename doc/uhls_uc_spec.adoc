@@ -7,7 +7,7 @@
 .tldr:
 [quote]
 ____
-µC is a small, structured C subset for µhLS. Kernel code uses fixed-width integers, fixed-size arrays, declarations, assignments, `if` / `else`, `return`, and canonical `for` loops, and lowers deterministically to scalar-SSA µIR with explicit branches and `load` / `store`. The integrated testbench form additionally allows `main(void) -> int32_t`, local arrays, direct kernel calls, and `uhls_printf(...)` lowering to `print`.
+µC is a small, structured C subset for µhLS. Kernel code uses fixed-width integers, fixed-size parameter and local arrays, declarations, assignments, `if` / `else`, `return`, and canonical `for` loops, and lowers deterministically to scalar-SSA µIR with explicit branches and `load` / `store`. Typed stream endpoint parameters and blocking read/write builtins lower to dedicated stream operations. The integrated testbench form additionally allows `main(void) -> int32_t`, direct kernel calls, and `uhls_printf(...)` lowering to `print`.
 ____
 
 µC is the restricted source language of µhLS.
@@ -46,16 +46,26 @@ A µC program consists of one or more function definitions.
 In the base µC subset:
 
 * one function is typically treated as the synthesis entry function
-* kernel functions are call-free
+* kernel functions may call statically named functions in an acyclic call graph
+* hierarchical synthesis retains those calls by default; inlining and loop
+  unrolling are explicit optimization transforms
 * integrated testbench translation units may additionally contain `main` calling kernel functions directly
 * recursion is not allowed
 * dynamic dispatch is not allowed
 
-This keeps frontend lowering and HLS behavior simple.
+The modular implementation supports scalar straight-line bodies, nested and
+sequential branches with scalar merges, structured pre-test loops, and capacity-one
+calls. Loops may nest and contain branches and calls; one iteration is active
+at a time. Hardware functions must have one final return; each loop must have
+one entry, one latch, and one header-controlled exit. Irreducible control,
+additional loop latches/exits, and early/multiple returns are rejected as
+noncanonical synthesis inputs. Addressed memory interfaces and generated callable
+export/import follow the contracts described in
+xref:uhls_modular_synth_spec.adoc[the modular synthesis specification].
 
 == Types
 
-µC supports only a small set of scalar integer and array types.
+µC supports a small set of scalar integer, array, and directional stream endpoint types.
 
 Supported scalar types:
 
@@ -65,8 +75,29 @@ Supported scalar types:
 
 Supported aggregate-like types:
 
-* fixed-size local arrays, for example `int32_t A[16];`
-* array parameters, for example `int32_t A[16]`
+* fixed-size local arrays, for example `int32_t A[16];` or `uint16_t A[2][3];`
+* fixed-size array parameters, for example `int32_t A[16]` or `uint16_t A[2][3]`
+
+Each explicit dimension must be a positive integer constant expression. A local
+array may omit only its outermost dimension when a positional initializer
+determines a positive extent, for example `uint16_t A[][3] = {{1}, {2, 3}};`.
+Inner dimensions and array-parameter dimensions must be explicit. Runtime-sized
+variable-length arrays are valid C99, but are unsupported by µC
+synthesis; all storage shapes must be fixed before lowering.
+
+Stream endpoint parameter types:
+
+* `uhls_stream_reader_T` for an input endpoint
+* `uhls_stream_writer_T` for an output endpoint
+
+Here `T` is one of `i1`, `i8`, `i16`, `i32`, `u8`, `u16`, or `u32`;
+for example, `uhls_stream_reader_u8 input`. These are built-in µC spellings,
+not user-defined typedefs. Endpoints are not scalar values or addressed memory.
+They cannot be local variables, arrays, function results, indexed objects, or
+operands of scalar arithmetic or casts. An endpoint has a fixed direction and
+element type throughout its lifetime. These map to µIR `istream<T>` and
+`ostream<T>` respectively. The types specify direction and token type; the
+access builtins define blocking behavior.
 
 Not supported:
 
@@ -84,6 +115,7 @@ Not supported:
 
 * scalar function parameters
 * array function parameters
+* directional stream endpoint function parameters
 * scalar local variables
 * fixed-size local arrays
 
@@ -99,13 +131,12 @@ These restrictions ensure that memory can be lowered cleanly into explicit array
 
 == Expressions
 
-µC expressions are side-effect free.
-
-This means that expressions may compute values, but they may not:
+Scalar arithmetic expressions compute values. Statically named function calls
+and the explicit blocking `uhls_stream_read(endpoint)` builtin may also appear
+in expressions; their effects remain explicit after lowering. Expressions may not:
 
 * assign to variables
 * modify arrays
-* perform function calls
 * contain hidden sequencing effects
 
 === Allowed expression forms
@@ -115,11 +146,96 @@ Allowed expression forms include:
 * typed integer literals
 * boolean literals
 * scalar variable references
-* array element reads, for example `A[i]`
+* array element reads with one index per dimension, for example `A[i]` or `A[i][j]`
 * parenthesized expressions
 * unary operations
 * binary operations
 * comparisons
+* statically named function calls
+* `uhls_stream_read(endpoint)` on a reader endpoint
+* compile-time `sizeof` of a supported type or unevaluated expression
+
+=== Compile-time size queries
+
+`sizeof` produces a `u32` byte count without evaluating its operand. `bool`,
+`int8_t`, and `uint8_t` occupy one byte; 16-bit integers occupy two bytes and
+32-bit integers four bytes. A fixed array's size is its element size multiplied
+by all extents. Supported queries include scalar expressions, local arrays,
+partially indexed array rows, and scalar or fixed-array type names:
+
+[source,c]
+----
+uint16_t A[2][3];
+uint32_t bytes = sizeof(A);              // 12
+uint32_t row_bytes = sizeof(A[0]);       // 6
+uint32_t element_bytes = sizeof(A[0][0]); // 2
+uint32_t type_bytes = sizeof(uint16_t[2][3]); // 12
+----
+
+These queries issue no array loads and do not read uninitialized contents.
+Operands are type-checked but never executed; even a scalar function call inside
+`sizeof` adds no executed call or call-graph dependency. The inferred µC type
+determines expression size, not full C integer promotions: for example,
+`sizeof((uint8_t)1 + (uint8_t)2)` is one byte. A byte count above `0xffffffff`
+is rejected rather than wrapped.
+In parameter-bound expressions, `sizeof` may query supported types or earlier
+parameters; function-call operands are supported only in function bodies.
+`sizeof` is the exception that permits partial indexing for a type query; it
+does not create a row reference or subview. For an array parameter `P[2][3]`,
+`sizeof(P[0])` is supported, but `sizeof(P)` is rejected. C would measure a
+decayed pointer in the latter case, and the µC ABI does not define pointer size.
+
+=== Blocking stream access
+
+`uhls_stream_read(endpoint)` consumes exactly one token and produces a scalar
+of the endpoint's element type. It blocks until that transfer completes.
+`uhls_stream_write(endpoint, value)` produces exactly one token and blocks until
+the receiver accepts it. A write is a statement and has no scalar result.
+These builtins lower to the blocking µIR `pop` and `push` operations. Their
+blocking semantics belong to those operation contracts, not to the endpoint
+types. Nonblocking access forms are deferred and have no implemented µC spelling.
+
+The endpoint argument must name a parameter of the required direction. A write
+value must have exactly the endpoint's element type; use an explicit scalar
+cast to change width or signedness. Integer literals used directly as write
+values are typed by the endpoint.
+
+[source,c]
+----
+uint8_t relay(uhls_stream_reader_u8 input, uhls_stream_writer_u8 output) {
+    uint8_t value = uhls_stream_read(input);
+    uhls_stream_write(output, value);
+    return value;
+}
+----
+
+Reads and writes are observable effects, including reads whose results are
+unused. Their source order is joint across all endpoints of the stage: accesses
+to different ports are not independent merely because the ports have different
+names. Scalar optimization may not remove, merge, or reorder these transfers.
+
+Stream-bearing synthesis accepts straight-line source procedures with one final
+scalar return, statically bound endpoint forwarding, scalar computation, and
+addressed memory operations. The bounded consumer and two-input transform loop
+profiles, including generated leaf packages, are described in
+xref:uhls_stream_io_spec.adoc[the stream I/O specification]. General stream-bearing
+branches and loops and dynamic endpoint selection remain unsupported.
+Forwarding requires matching direction and element type; a call cannot pass the
+same endpoint to multiple formals. Ordinary C calls retain their blocking meaning.
+
+µC currently provides endpoint parameters and read/write builtins only. Finite
+local FIFO declarations and explicit `fork` / `join` are available in canonical
+µIR, without a corresponding C spelling. An external Python
+composition descriptor remains available for independently invoked stages. Its
+controller-derived SPIN profile uses endpoint-only, memory-free, call-free stages.
+The separate local hierarchy checker follows composed µglIR and declares its
+external stream/memory service assumptions explicitly.
+
+The µIR reference interpreter executes typed endpoints and blocking transfers,
+including local FIFOs and explicit tasks. The µhIR interpreter still rejects
+streams/tasks explicitly. See xref:uhls_uir_spec.adoc[µIR] and
+xref:uhls_stream_io_spec.adoc[the stream I/O specification] for runtime,
+composition, and verification limits.
 
 === Allowed unary operators
 
@@ -165,6 +281,7 @@ Allowed expression forms include:
 * canonical `for` loop
 * `return`
 * nested compound blocks
+* blocking `uhls_stream_write(endpoint, value)` statements
 
 Examples:
 
@@ -208,7 +325,9 @@ Restrictions:
 * no variadic functions
 * no recursion
 * no multiple return values
-* no user-defined calls inside kernel functions
+* synthesized kernels require one final return after their structured regions
+* direct calls must name declared functions; stream-bearing hardware uses
+  statically bound, exclusive endpoint directions
 
 Example:
 
@@ -248,6 +367,7 @@ Restrictions for the frontend:
 * step is affine and explicit
 * loop condition is a simple comparison
 * no `break` or `continue`
+* no return from inside the loop body
 * no hidden side effects in the header
 
 This ensures loops lower cleanly into explicit control-flow graphs and are suitable for dependence and scheduling analyses.
@@ -259,10 +379,107 @@ Arrays are the only mutable memory objects in µC besides scalar variables.
 Rules:
 
 * all arrays have statically known element type
-* local arrays have statically known size
-* array accesses use explicit indices
+* explicit array dimensions are positive integer constant expressions
+* array accesses supply exactly one explicit index per dimension
 * indices are scalar integer expressions
-* distinct arrays are assumed not to alias
+* each executed index must be within its corresponding dimension's bounds;
+  the caller/program is responsible for this, and no runtime checks are inserted
+* distinct local declarations denote distinct objects; passing the same object
+  to multiple array parameters preserves aliasing
+
+Multidimensional arrays use row-major layout, with the final dimension varying
+fastest. `uint16_t A[2][3]` lowers to one six-element µIR object; `A[i][j]`
+becomes one access at element offset `i * 3 + j`. For more dimensions, each
+index is multiplied by the product of the following extents. Indices are
+widened to `u32` before stride multiplication and addition, so narrow index
+types do not truncate valid offsets. The dimension product must not exceed
+`0xffffffff`. An out-of-bounds dimension is unsupported even if the resulting
+flat offset happens to be within the object.
+
+The frontend rejects a statically known index outside its own dimension before
+flattening: for `A[2][3]`, `A[0][3]` is rejected even though flat offset three
+would address the next row. Diagnostics identify the object, dimension, index,
+and valid range. Index evaluation follows the expression's scalar widths and
+casts, including narrow integer wrapping; it does not propagate values through
+ordinary variables or prove loop ranges. Unknown indices remain the program's
+responsibility, and this conservative analysis does not diagnose every invalid
+access. Unevaluated `sizeof` operands are type-checked without these
+access diagnostics because they do not read or write storage.
+
+Dimension expressions may use integer literals, unary `-`, `~`, and `!`,
+supported arithmetic, bitwise, shift, and comparison operators, scalar casts,
+and compile-time `sizeof`. Ordinary variable names and executed calls are not
+constant bounds, even if a scalar variable was initialized from a literal.
+Constant evaluation rejects arithmetic overflow, division by zero, and shift
+counts below zero or at least the operand width. An omitted outermost local
+dimension is inferred by consuming its positional initializer
+using the explicit inner shape. Both `uint16_t A[][3] = {{1}, {2, 3}};` and
+`uint16_t A[][3] = {1, 2, 3, 4};` resolve to `[2][3]`. An empty initializer
+cannot infer a positive outer extent and is rejected. An omitted inner dimension
+or an omitted dimension without a local initializer is also rejected.
+The inferred object remains incomplete while its initializer is being checked:
+`uint32_t A[] = {sizeof(A)};` is rejected, whereas
+`uint32_t A[] = {sizeof(A[0])};` is valid because the element type is already known.
+
+An array argument must name the whole object. Source calls require the exact
+element type, rank, and extent of every dimension; equal total sizes alone do
+not make shapes compatible. There is no pointer decay, partial indexing to
+produce a row/subview, array copying, runtime variable-length
+array, or dynamic allocation. µIR and the hardware ABI retain only the flattened
+element count, not the source shape. Host memory bindings therefore supply flat
+row-major contents; nested host arrays and automatic transposition are unsupported.
+
+Local array declarations may have a brace initializer:
+
+[source,c]
+----
+uint32_t scratch[4] = {seed, 7};
+----
+
+This initializes the first two elements from the supplied expressions and the
+remaining two to zero. Multidimensional initialization supports nested or
+brace-elided positional lists:
+
+[source,c]
+----
+uint16_t rows[2][3] = {{1}, {2, 3}};
+uint16_t flat[2][3] = {1, 2, 3, 4};
+----
+
+The row-major contents are `{1, 0, 0, 2, 3, 0}` and
+`{1, 2, 3, 4, 0, 0}` respectively. Closing a subobject's initializer zero-fills
+its omitted elements before the next subobject begins. Initialization lowers
+to ordinary µIR stores at the declaration's control-flow position, and
+executes each time that declaration
+is reached. A declaration inside a loop therefore reinitializes the array on
+each execution; initialization is not moved to function entry or reset.
+
+A declaration without an initializer, such as `uint32_t scratch[4];`, defines
+no element values. A program must write each element before relying on its
+contents. There is no implicit zero fill, reset clearing, or promise that values
+from an earlier invocation persist. The interpreter's unspecified initial bits
+are not a source-language guarantee. Undefined element contents do not imply
+blanket undefined program behavior or permit discarding observable effects.
+
+Modular synthesis allocates one physical array per local declaration within its
+owning function instance, reused across capacity-one invocations. The implemented
+local-array profile limits the extent to `1..0xffffffff` elements because its
+addressing uses `u32`; a multidimensional declaration uses the product of its
+dimensions as that extent. It uses byte-sized integer elements, runtime indices,
+and whole-array borrowing through ordinary blocking calls, including supported
+imported helpers. Borrowing
+preserves the original object; it does not allocate or copy an array per call.
+Concurrent array borrowing through `fork` is outside this synthesis profile.
+Exporting a callable that owns local arrays is also unsupported; see
+xref:uhls_modular_synth_spec.adoc[the modular synthesis specification].
+The current SPIN hierarchy extractor rejects procedures owning local arrays;
+this RTL/interpreter support does not extend the finite stream proof profile.
+
+Global arrays and static locals remain unsupported. Their future ownership,
+shared lifetime, and initialization/reset contract require a separate design.
+Future array references are intended to identify known local/global objects or
+their subarrays, not arbitrary external addresses or DMA targets. Such references
+and subviews are not implemented by the current whole-array calling convention.
 
 Recommended pedagogical restriction:
 
@@ -289,6 +506,8 @@ In particular:
 
 * complex expressions are decomposed into three-address steps
 * all array accesses become explicit `load` or `store`
+* stream accesses become explicit `pop` or `push`, preserving
+  their joint port order and endpoint identities
 * all conditionals become explicit branch blocks
 * all loops become explicit headers, bodies, latches, and exits as needed
 * no hidden control transfers remain
@@ -321,7 +540,6 @@ For simplicity, assume:
 
 The following are not part of base µC:
 
-* user-defined function calls
 * recursion
 * pointers
 * pointer arithmetic
@@ -329,7 +547,8 @@ The following are not part of base µC:
 * structs, unions, and floating point
 * `while`, `do while`, `switch`, `goto`
 * `break`, `continue`
-* side-effecting expressions
+* assignment expressions and hidden side effects beyond the explicit calls and
+  stream operations described above
 * function pointers
 * indirect memory access through pointers
 
@@ -363,9 +582,11 @@ The current restrictions are:
 
 * `main` returns `int32_t`
 * `main` takes no arguments
-* the only supported pseudo-standard-library side effect is `uhls_printf(...)` for debugging with the interpreter or later lowering to SystemVerilog print statements.
+* `uhls_printf(...)` is the supported debugging pseudo-standard-library effect
+  for interpretation or later lowering to SystemVerilog print statements;
+  stream execution requires the separate synthesis/composition flow described above.
 
-When lowered to µIR, this introduces two extra surface forms:
+Local storage and testbench output use these µIR surface forms:
 
 * `local <name>[<size>]:<elemtype>`
   Declares one function-local array object available to `load`, `store`, and array-valued call operands.

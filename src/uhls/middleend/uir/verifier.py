@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Mapping
+import re
 from typing import Any
 
 from .function import Function
 from .module import Module
-from .types import ArrayType, coerce_scalar_type, normalize_type
+from .streams import resolve_stream_endpoint
+from .tasks import task_scope_blocks
+from .types import ArrayType, StreamType, TaskType, coerce_scalar_type, normalize_type
 from .types import type_name
 from .values import IncomingValue, Literal, Parameter, Variable
 
@@ -35,11 +39,13 @@ _VALUE_OPS = frozenset(
         "gt",
         "ge",
         "load",
+        "pop",
         "phi",
         "call",
     }
 )
 _COMPARE_OPS = frozenset({"eq", "ne", "lt", "le", "gt", "ge"})
+_LOCAL_STREAM_OBJECT = object()
 
 
 class IRVerificationError(ValueError):
@@ -52,8 +58,13 @@ def verify_module(
     require_ssa: bool | None = None,
     allow_calls: bool = True,
     allow_param: bool = False,
+    external_signatures: Mapping[str, Function] | None = None,
 ) -> Module:
-    """Verify all functions in one module and return the module."""
+    """Verify functions, optionally using externally supplied callable headers.
+
+    External signatures provide types and endpoint ownership, not executable
+    bodies. The interpreter still requires an implementation for execution.
+    """
     seen: set[str] = set()
     for function in module.functions:
         if function.name in seen:
@@ -65,6 +76,7 @@ def verify_module(
             allow_calls=allow_calls,
             allow_param=allow_param,
         )
+    _verify_stream_calls_and_tasks(module, external_signatures)
     return module
 
 
@@ -92,9 +104,14 @@ def verify_function(
             f"function '{function.name}' entry block '{function.entry}' does not exist"
         )
 
+    if isinstance(normalize_type(function.return_type), StreamType):
+        raise IRVerificationError("stream endpoints cannot be function results")
+
     symbol_types: dict[str, Any] = {}
     param_names: set[str] = set()
     for parameter in function.params:
+        if isinstance(normalize_type(parameter.type), TaskType):
+            raise IRVerificationError("task handles cannot be function parameters")
         if parameter.name in param_names:
             raise IRVerificationError(f"function '{function.name}' has duplicate parameter '{parameter.name}'")
         param_names.add(parameter.name)
@@ -118,11 +135,32 @@ def verify_function(
             raise IRVerificationError(
                 f"function '{function.name}' local array '{local_name}' is missing an element type"
             )
-        if isinstance(element_type, ArrayType):
+        if isinstance(element_type, (ArrayType, StreamType, TaskType)):
             raise IRVerificationError(
                 f"function '{function.name}' local array '{local_name}' must use a scalar element type"
             )
         symbol_types[local_name] = ArrayType(element_type, size)
+
+    if not isinstance(function.local_streams, dict):
+        raise IRVerificationError(f"function '{function.name}' has malformed local streams")
+    for local_name, spec in function.local_streams.items():
+        if not isinstance(local_name, str) or not re.fullmatch(r"[A-Za-z_]\w*", local_name):
+            raise IRVerificationError("local stream names must be identifiers")
+        names = (local_name, f"{local_name}.reader", f"{local_name}.writer")
+        if any(name in symbol_types for name in names):
+            raise IRVerificationError(f"local stream '{local_name}' conflicts with another symbol")
+        if not isinstance(spec, dict) or set(spec) != {"element_type", "depth"}:
+            raise IRVerificationError(f"local stream '{local_name}' requires element_type and depth")
+        if type(spec["depth"]) is not int or spec["depth"] <= 0:
+            raise IRVerificationError(f"local stream '{local_name}' requires a positive integer depth")
+        element_type = coerce_scalar_type(spec["element_type"]) if isinstance(spec["element_type"], str) else None
+        if element_type is None:
+            raise IRVerificationError(f"local stream '{local_name}' requires a scalar element type")
+        symbol_types[local_name] = _LOCAL_STREAM_OBJECT
+        symbol_types[f"{local_name}.reader"] = StreamType("in", element_type)
+        symbol_types[f"{local_name}.writer"] = StreamType("out", element_type)
+
+    _verify_task_structure(function, set(symbol_types))
 
     has_phi = any(
         getattr(instruction, "opcode", None) == "phi"
@@ -133,7 +171,7 @@ def verify_function(
     defined_names = set(param_names)
     successors: dict[str, set[str]] = {label: set() for label in block_map}
 
-    for block in function.blocks:
+    for block in task_scope_blocks(function):
         if block.terminator is None:
             raise IRVerificationError(f"block '{block.label}' has no terminator")
 
@@ -153,6 +191,7 @@ def verify_function(
                 saw_non_phi = True
             _verify_instruction(
                 instruction,
+                function=function,
                 function_name=function.name,
                 block_label=block.label,
                 symbol_types=symbol_types,
@@ -224,6 +263,7 @@ def verify_function(
 def _verify_instruction(
     instruction: Any,
     *,
+    function: Function,
     function_name: str,
     block_label: str,
     symbol_types: dict[str, Any],
@@ -237,13 +277,13 @@ def _verify_instruction(
     if opcode == "param" and not allow_param:
         raise IRVerificationError(f"function '{function_name}' uses non-canonical 'param' in block '{block_label}'")
 
-    if opcode == "call" and not allow_calls:
-        raise IRVerificationError(f"function '{function_name}' uses disallowed 'call' in block '{block_label}'")
+    if opcode in {"call", "fork"} and not allow_calls:
+        raise IRVerificationError(f"function '{function_name}' uses disallowed '{opcode}' in block '{block_label}'")
 
-    if opcode not in _VALUE_OPS and opcode not in {"store", "param", "print"}:
+    if opcode not in _VALUE_OPS and opcode not in {"store", "push", "param", "print", "fork", "join"}:
         raise IRVerificationError(f"block '{block_label}' uses unsupported opcode '{opcode}'")
 
-    if opcode in _VALUE_OPS:
+    if opcode in _VALUE_OPS or opcode == "join":
         dest = getattr(instruction, "dest", None)
         result_type = getattr(instruction, "type", None)
         if not dest:
@@ -253,9 +293,34 @@ def _verify_instruction(
                 raise IRVerificationError(f"opcode '{opcode}' in block '{block_label}' is missing a result type")
         if ssa_mode and dest in defined_names:
             raise IRVerificationError(f"SSA value '{dest}' is defined more than once")
+        if isinstance(symbol_types.get(dest), StreamType) or symbol_types.get(dest) is _LOCAL_STREAM_OBJECT:
+            raise IRVerificationError(f"stream object or endpoint '{dest}' cannot be assigned a scalar result")
+        if isinstance(normalize_type(result_type), StreamType):
+            raise IRVerificationError("stream endpoints must be parameters or local stream projections, not instruction results")
+        if isinstance(normalize_type(result_type), TaskType):
+            raise IRVerificationError("task handles can only be defined by fork")
         defined_names.add(dest)
         if result_type is not None:
             symbol_types[dest] = result_type
+
+    if opcode in {"pop", "push"}:
+        endpoint = getattr(instruction, "endpoint", None)
+        direction = "in" if opcode == "pop" else "out"
+        try:
+            resolved = resolve_stream_endpoint(function, endpoint, direction)
+        except ValueError as error:
+            raise IRVerificationError(str(error)) from error
+        if resolved is None:
+            required_type = "istream<T>" if direction == "in" else "ostream<T>"
+            raise IRVerificationError(f"{opcode} requires a named {required_type} endpoint in block '{block_label}'")
+        _, endpoint_type = resolved
+        if opcode == "pop":
+            value_type = getattr(instruction, "type", None)
+        else:
+            value_type = _require_operand(getattr(instruction, "value", None), symbol_types, block_label, opcode)
+        if value_type is None or type_name(value_type) != type_name(endpoint_type.element_type):
+            raise IRVerificationError(f"{opcode} element type mismatch in block '{block_label}'; use an explicit scalar cast")
+        return
 
     if opcode == "const":
         return
@@ -308,9 +373,13 @@ def _verify_instruction(
             )
         return
     if opcode == "load":
+        if isinstance(symbol_types.get(getattr(instruction, "array", None)), StreamType) or symbol_types.get(getattr(instruction, "array", None)) is _LOCAL_STREAM_OBJECT:
+            raise IRVerificationError("stream endpoints cannot be indexed as memory")
         _require_operand(getattr(instruction, "index", None), symbol_types, block_label, opcode)
         return
     if opcode == "store":
+        if isinstance(symbol_types.get(getattr(instruction, "array", None)), StreamType) or symbol_types.get(getattr(instruction, "array", None)) is _LOCAL_STREAM_OBJECT:
+            raise IRVerificationError("stream endpoints cannot be indexed as memory")
         _require_operand(getattr(instruction, "index", None), symbol_types, block_label, opcode)
         _require_operand(getattr(instruction, "value", None), symbol_types, block_label, opcode)
         return
@@ -318,9 +387,11 @@ def _verify_instruction(
         if not getattr(instruction, "incoming", None):
             raise IRVerificationError(f"phi '{getattr(instruction, 'dest')}' in block '{block_label}' has no inputs")
         return
-    if opcode == "call":
+    if opcode in {"call", "fork"}:
         for operand in getattr(instruction, "operands", []):
             _require_operand(operand, symbol_types, block_label, opcode)
+        return
+    if opcode == "join":
         return
     if opcode == "print":
         for operand in getattr(instruction, "operands", []):
@@ -344,13 +415,31 @@ def _verify_return(terminator: Any, return_type: Any, symbol_types: dict[str, An
 def _require_operand(operand: Any, symbol_types: dict[str, Any], block_label: str, opcode: str) -> Any:
     if operand is None:
         raise IRVerificationError(f"opcode '{opcode}' in block '{block_label}' is missing an operand")
-    return _operand_type(operand, symbol_types)
+    name = operand if isinstance(operand, str) else getattr(operand, "name", None)
+    if opcode in {"call", "fork"} and symbol_types.get(name) is _LOCAL_STREAM_OBJECT:
+        # A module-level check supplies the callee formal's required direction.
+        return _LOCAL_STREAM_OBJECT
+    operand_type = _operand_type(operand, symbol_types)
+    if isinstance(operand_type, TaskType):
+        raise IRVerificationError("task handles are join-only, not operand values")
+    if isinstance(operand_type, StreamType) and opcode not in {"call", "fork"}:
+        raise IRVerificationError(f"opcode '{opcode}' cannot use a stream endpoint as a scalar")
+    return operand_type
 
 
 def _operand_type(operand: Any, symbol_types: dict[str, Any]) -> Any | None:
     if isinstance(operand, Literal):
         return operand.type
     if isinstance(operand, (Parameter, Variable)):
+        declared_type = symbol_types.get(operand.name)
+        if declared_type is _LOCAL_STREAM_OBJECT:
+            raise IRVerificationError(f"local stream '{operand.name}' requires pop, push, or a known stream parameter")
+        if isinstance(declared_type, StreamType):
+            if operand.type is not None and type_name(operand.type) != type_name(declared_type):
+                raise IRVerificationError(f"stream endpoint '{operand.name}' has a mismatched operand type")
+            return declared_type
+        if isinstance(operand.type, StreamType):
+            raise IRVerificationError(f"use of undefined stream endpoint '{operand.name}'")
         if operand.type is not None:
             return operand.type
         return symbol_types.get(operand.name)
@@ -361,6 +450,8 @@ def _operand_type(operand: Any, symbol_types: dict[str, Any]) -> Any | None:
     if isinstance(operand, str):
         if operand not in symbol_types:
             raise IRVerificationError(f"use of undefined value '{operand}'")
+        if symbol_types[operand] is _LOCAL_STREAM_OBJECT:
+            raise IRVerificationError(f"local stream '{operand}' requires pop, push, or a known stream parameter")
         return symbol_types[operand]
     name = getattr(operand, "name", None)
     if name is not None:
@@ -375,3 +466,136 @@ def _opcode(instruction: Any) -> str:
     if not isinstance(opcode, str):
         raise IRVerificationError(f"instruction {instruction!r} is missing an opcode")
     return opcode
+
+
+def _verify_task_structure(function: Function, reserved_names: set[str]) -> None:
+    try:
+        ordered_blocks = task_scope_blocks(function)
+    except ValueError as error:
+        raise IRVerificationError(str(error)) from error
+    tasks = [op for block in ordered_blocks for op in block.instructions
+             if _opcode(op) in {"fork", "join"}]
+    if not tasks:
+        return
+    reserved_names |= {
+        op.dest for block in function.blocks for op in block.instructions
+        if isinstance(getattr(op, "dest", None), str)
+    }
+    forked: set[str] = set()
+    task_types: dict[str, TaskType] = {}
+    joined: set[str] = set()
+    for op in tasks:
+        handle = getattr(op, "handle", None)
+        if not isinstance(handle, str) or not re.fullmatch(r"[A-Za-z_]\w*", handle):
+            raise IRVerificationError("task handles must be statically named identifiers")
+        if _opcode(op) == "fork":
+            if not isinstance(getattr(op, "type", None), TaskType):
+                raise IRVerificationError("fork requires a task<T> handle type")
+            if handle in reserved_names or handle in forked:
+                raise IRVerificationError(f"task handle '{handle}' is duplicated or conflicts with another symbol")
+            forked.add(handle)
+            task_types[handle] = op.type
+        else:
+            if handle not in forked:
+                raise IRVerificationError(f"join '{handle}' has no preceding fork")
+            if handle in joined:
+                raise IRVerificationError(f"task '{handle}' is joined more than once")
+            if getattr(op, "dest", None) is None or getattr(op, "type", None) is None:
+                raise IRVerificationError("join requires a scalar result; void task joins are unsupported")
+            if normalize_type(op.type) != task_types[handle].result_type:
+                raise IRVerificationError(f"join '{handle}' result type does not match its task type")
+            joined.add(handle)
+    if forked != joined:
+        raise IRVerificationError(f"forked tasks require exactly one join: {', '.join(sorted(forked - joined))}")
+    for block in function.blocks:
+        for op in [*block.instructions, block.terminator]:
+            values = list(getattr(op, "operands", ()))
+            values.extend(getattr(op, name, None) for name in ("value", "lhs", "rhs", "array", "index", "cond"))
+            for value in values:
+                name = value if isinstance(value, str) else getattr(value, "name", None)
+                if name in forked:
+                    raise IRVerificationError(f"task handle '{name}' is not a scalar or endpoint value")
+
+
+def _verify_stream_calls_and_tasks(module: Module, external_signatures=None) -> None:
+    functions = {function.name: function for function in module.functions}
+    for symbol, signature in (external_signatures or {}).items():
+        if (not isinstance(signature, Function) or signature.name != symbol or signature.blocks
+                or signature.local_arrays or signature.local_streams):
+            raise IRVerificationError("external signatures require matching bodyless function headers")
+        if symbol in functions:
+            raise IRVerificationError(f"external signature '{symbol}' conflicts with a source function")
+        names = [parameter.name for parameter in signature.params]
+        if len(set(names)) != len(names) or any(isinstance(parameter.type, TaskType) for parameter in signature.params):
+            raise IRVerificationError("external signatures require unique parameters without task handles")
+        functions[symbol] = signature
+    for function in module.functions:
+        endpoints = {param.name: param.type for param in function.params if isinstance(param.type, StreamType)}
+        for name, spec in function.local_streams.items():
+            endpoints[f"{name}.reader"] = StreamType("in", spec["element_type"])
+            endpoints[f"{name}.writer"] = StreamType("out", spec["element_type"])
+        symbols = {param.name: param.type for param in function.params} | endpoints
+        symbols.update({name: _LOCAL_STREAM_OBJECT for name in function.local_streams})
+        symbols.update({name: ArrayType(normalize_type(spec["element_type"]), spec["size"])
+                        for name, spec in function.local_arrays.items()})
+        symbols.update({op.dest: op.type for block in function.blocks for op in block.instructions
+                        if getattr(op, "dest", None) is not None})
+        forks: dict[str, Any] = {}
+        delegated: dict[str, str] = {}
+        for block in task_scope_blocks(function):
+            for op in block.instructions:
+                opcode = _opcode(op)
+                if opcode in {"pop", "push"}:
+                    resolved = resolve_stream_endpoint(function, op.endpoint, "in" if opcode == "pop" else "out")
+                    if resolved is not None and resolved[0] in delegated:
+                        raise IRVerificationError(f"endpoint '{resolved[0]}' is delegated until join '{delegated[resolved[0]]}'")
+                if opcode == "join":
+                    fork = forks[op.handle]
+                    callee = functions[fork.callee]
+                    if type_name(op.type) != type_name(callee.return_type):
+                        raise IRVerificationError(f"join '{op.handle}' result type does not match '{callee.name}'")
+                    delegated = {endpoint: owner for endpoint, owner in delegated.items() if owner != op.handle}
+                    continue
+                if opcode not in {"call", "fork"}:
+                    continue
+                callee = functions.get(op.callee)
+                if opcode == "fork":
+                    if callee is None:
+                        raise IRVerificationError(f"fork requires a defined task function '{op.callee}'")
+                    if op.type.result_type != callee.return_type:
+                        raise IRVerificationError(f"fork '{op.handle}' task result type does not match '{callee.name}'")
+                    forks[op.handle] = op
+                actual_names = [value if isinstance(value, str) else getattr(value, "name", None) for value in op.operands]
+                stream_arguments = []
+                has_stream_argument = any(name in endpoints or name in function.local_streams for name in actual_names)
+                if callee is None and any(name in function.local_streams for name in actual_names):
+                    raise IRVerificationError(f"{opcode} to unknown function '{op.callee}' cannot infer a local stream direction")
+                if callee is not None and (opcode == "fork" or has_stream_argument or any(isinstance(p.type, StreamType) for p in callee.params)):
+                    if len(op.operands) != len(callee.params):
+                        raise IRVerificationError(f"{opcode} to '{callee.name}' has mismatched argument count")
+                    for actual, name, formal in zip(op.operands, actual_names, callee.params, strict=True):
+                        if isinstance(formal.type, StreamType):
+                            try:
+                                resolved = resolve_stream_endpoint(function, name, formal.type.direction)
+                            except ValueError as error:
+                                raise IRVerificationError(str(error)) from error
+                            if resolved is None or resolved[1] != formal.type:
+                                raise IRVerificationError(f"{opcode} to '{callee.name}' requires a named endpoint of matching direction and element type")
+                            if isinstance(actual, (Parameter, Variable)) and actual.type is not None and normalize_type(actual.type) != resolved[1]:
+                                raise IRVerificationError(f"stream endpoint '{name}' has a mismatched operand type")
+                            stream_arguments.append(resolved[0])
+                        elif name in endpoints or name in function.local_streams:
+                            raise IRVerificationError(f"{opcode} to '{callee.name}' cannot pass a stream endpoint as a scalar or memory object")
+                        elif opcode == "fork" and type_name(_operand_type(actual, symbols)) != type_name(formal.type):
+                            raise IRVerificationError(f"fork to '{callee.name}' has mismatched argument type; use an explicit cast")
+                else:
+                    # Preserve already directional arguments to external calls;
+                    # only a bare local object requires signature inference.
+                    stream_arguments = [name for name in actual_names if name in endpoints]
+                if len(stream_arguments) != len(set(stream_arguments)):
+                    raise IRVerificationError(f"{opcode} to '{op.callee}' aliases a stream endpoint")
+                for endpoint in stream_arguments:
+                    if endpoint in delegated:
+                        raise IRVerificationError(f"endpoint '{endpoint}' is delegated until join '{delegated[endpoint]}'")
+                if opcode == "fork":
+                    delegated.update({endpoint: op.handle for endpoint in stream_arguments})

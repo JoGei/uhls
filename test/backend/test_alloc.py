@@ -7,6 +7,7 @@ from uhls.backend.hls.uhir import (
     dummy_executability_graph,
     executability_graph_from_uhir,
     format_uhir,
+    lower_alloc_to_sched,
     lower_module_to_seq,
     lower_seq_to_alloc,
     parse_uhir,
@@ -14,7 +15,7 @@ from uhls.backend.hls.uhir import (
 from uhls.backend.hls.alloc import executability_graph_to_dot, format_executability_graph
 from uhls.backend.hls.impl import MemoryPolicy
 from uhls.backend.hls.lib import validate_component_library
-from uhls.middleend.uir import COMPACT_OPCODE_LABELS, BinaryOp, Block, CallOp, Function, Module, Parameter, ReturnOp
+from uhls.middleend.uir import COMPACT_OPCODE_LABELS, BinaryOp, Block, CallOp, Function, Module, Parameter, ReturnOp, parse_module
 
 
 def _full_executability_graph() -> ExecutabilityGraph:
@@ -369,6 +370,58 @@ class AllocationLoweringTests(unittest.TestCase):
 
         self.assertEqual(param_adapter.attributes["source_type"], "i8")
         self.assertEqual(param_adapter.result_type, "i32")
+
+    def test_lower_seq_to_alloc_preserves_branch_selection_through_result_adapters(self) -> None:
+        module = parse_module("""
+func choose(x:i8, pick:i1) -> i8
+block entry:
+    plus:i8 = add x, 1:i8
+    minus:i8 = sub x, 1:i8
+    cbr pick, yes, no
+block yes:
+    br merge
+block no:
+    br merge
+block merge:
+    selected:i8 = phi(yes: plus, no: minus)
+    ret selected
+""")
+        seq = lower_module_to_seq(module)
+        original = format_uhir(seq)
+        operations = tuple(sorted(COMPACT_OPCODE_LABELS))
+        graph = ExecutabilityGraph(
+            functional_units=("fu_generic", "ALU32"),
+            operations=operations,
+            edges=tuple(("fu_generic", operation, 1, 1) for operation in operations if operation not in {"add", "sub"})
+            + (("ALU32", "add", 1, 1), ("ALU32", "sub", 1, 1)),
+            support_types=tuple(
+                ("ALU32", operation, (("operand0", "i32"), ("operand1", "i32"), ("return", "i32")))
+                for operation in ("add", "sub")
+            ),
+        )
+
+        allocated = parse_uhir(format_uhir(lower_seq_to_alloc(seq, executability_graph=graph)))
+        proc = allocated.get_region("proc_choose")
+        self.assertIsNotNone(proc)
+        assert proc is not None
+        aliases = {mapping.source_id: mapping.node_id for mapping in proc.mappings}
+        nodes = {node.id: node for node in proc.nodes}
+        phi = next(node for node in proc.nodes if node.opcode == "phi")
+        for arm, source_name in (("true", "plus"), ("false", "minus")):
+            with self.subTest(arm=arm):
+                adapter = nodes[aliases[source_name]]
+                self.assertEqual(adapter.opcode, "trunc")
+                self.assertEqual(adapter.result_type, "i8")
+                self.assertEqual(phi.attributes[f"{arm}_operand"], adapter.id)
+                self.assertIn(adapter.id, phi.operands)
+        self.assertEqual(format_uhir(seq), original, "allocation must not mutate source selection metadata")
+
+        scheduled = parse_uhir(format_uhir(lower_alloc_to_sched(allocated)))
+        self.assertEqual(scheduled.schedule.kind, "modular")
+        scheduled_phi = next(node for region in scheduled.regions for node in region.nodes if node.id == phi.id)
+        self.assertEqual(scheduled_phi.operands, phi.operands)
+        self.assertEqual(scheduled_phi.attributes["true_operand"], phi.attributes["true_operand"])
+        self.assertEqual(scheduled_phi.attributes["false_operand"], phi.attributes["false_operand"])
 
     def test_lower_seq_to_alloc_materializes_memory_load_type_adapters(self) -> None:
         seq_design = parse_uhir(

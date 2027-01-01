@@ -5,7 +5,7 @@ export UHLS_ROOT ?= $(CURDIR)/..
 UHLS ?= $(UHLS_ROOT)/uhls
 DOT ?= dot
 YOSYS ?= yosys
-UHLS_DEPS := $(UHLS) $(shell find $(UHLS_ROOT)/src/uhls -type f \( -name '*.py' -o -name '*.json' \))
+UHLS_DEPS := $(abspath $(lastword $(MAKEFILE_LIST))) $(UHLS) $(shell find $(UHLS_ROOT)/src/uhls -type f \( -name '*.py' -o -name '*.json' \))
 
 STEM ?= dot4_relu
 SRC ?= $(STEM)/$(STEM).c
@@ -19,11 +19,17 @@ OPT_PASSES ?= dce,cse,copy_prop,const_prop,dce
 OPT_PASSES_ARGS ?=
 OPT2_PASSES ?=
 OPT2_PASSES_ARGS ?=
-GOPT_PASSES ?= infer_loops,translate_loop_dialect,infer_static,simplify_static_control,predicate,fold_predicates
+# New source uses modular synthesis: preserve retained branches/loops by default.
+# Legacy graph transforms are opt-in and must support the supplied artifact;
+# selecting them does not switch newly sequenced source to the legacy profile.
+GOPT_PASSES ?=
 GOPT_PASSES_ARGS ?=
 ALLOC_MEM ?= autoram+1024
 SCHED_ALGO ?= asap
 BIND_ALGO ?= left_edge
+# Only for compatible, fully static legacy saved schedules. Modular schedules
+# reject flattening; use explicit source inline/unroll passes for those designs.
+BIND_FLATTEN ?= 0
 FSM_ENCODING ?= binary
 RTL_HDL ?= verilog
 RTL_EXT ?= v
@@ -49,6 +55,13 @@ ALLOC_ARGS += --mem=$(ALLOC_MEM_NORM)
 endif
 ifneq ($(VENDOR_RES_NORM),)
 ALLOC_ARGS += --vendor=$(VENDOR_RES_NORM)
+endif
+
+BIND_ARGS := --algo $(BIND_ALGO)
+ifeq ($(strip $(BIND_FLATTEN)),1)
+BIND_ARGS += --flatten
+else ifneq ($(strip $(BIND_FLATTEN)),0)
+$(error BIND_FLATTEN must be 0 or 1)
 endif
 
 GLUE_ARGS :=
@@ -293,7 +306,11 @@ $(SEQ_SVG): $(SEQ_DOT) | $(BUILD_DIR)
 	$(DOT) -Tsvg $< -o $@
 
 $(GOPT_UHIR): $(SEQ_UHIR) $(UHLS_DEPS) | $(BUILD_DIR)
-	$(UHLS) gopt $< -p $(GOPT_PASSES) $(GOPT_PASSES_ARGS) -o $@
+	if [ -n "$(strip $(GOPT_PASSES))" ]; then \
+		$(UHLS) gopt $< -p $(GOPT_PASSES) $(GOPT_PASSES_ARGS) -o $@; \
+	else \
+		cp $< $@; \
+	fi
 
 $(GOPT_DOT): $(GOPT_UHIR) | $(BUILD_DIR)
 	$(UHLS) view $(GOPT_UHIR) --dot -o $@
@@ -314,7 +331,7 @@ $(SCHED_UHIR): $(ALLOC_UHIR) $(UHLS_DEPS) | $(BUILD_DIR)
 	$(UHLS) sched --algo $(SCHED_ALGO) $< -o $@
 
 $(BIND_UHIR): $(SCHED_UHIR) $(UHLS_DEPS) | $(BUILD_DIR)
-	$(UHLS) bind $< --algo $(BIND_ALGO) --flatten -o $@
+	$(UHLS) bind $< $(BIND_ARGS) -o $@
 
 $(BIND_DOT): $(BIND_UHIR) | $(BUILD_DIR)
 	$(UHLS) view $< --what dfgsb_unroll --dot -o $@

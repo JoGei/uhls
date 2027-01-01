@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import unittest
 
+# These passes transform the historical static loop dialect. New modular loop
+# regions are covered by the modular scheduler/control tests instead.
+from test.backend.legacy_uhir import lower_legacy_seq_fixture
+
 from uhls.backend.hls.uhir.gopt.builtin import LoopDialectPass
-from uhls.backend.hls.uhir import create_builtin_gopt_pass, lower_module_to_seq, parse_uhir, project_to_seq_design, run_gopt_passes
+from uhls.backend.hls.uhir import create_builtin_gopt_pass, parse_uhir, project_to_seq_design, run_gopt_passes
 from uhls.frontend import lower_source_to_uir
 from uhls.middleend.passes.opt import CanonicalizeLoopsPass, ConstPropPass, CopyPropPass, DCEPass, UnrollLoopsPass
 from uhls.middleend.passes.util import PassManager
@@ -51,7 +55,7 @@ class GraphOptimizerTests(unittest.TestCase):
             """
         )
 
-        design = lower_module_to_seq(module, top="dot4")
+        design = lower_legacy_seq_fixture(module, top="dot4")
         proc = design.get_region("proc_dot4")
         self.assertIsNotNone(proc)
         assert proc is not None
@@ -92,7 +96,7 @@ class GraphOptimizerTests(unittest.TestCase):
         )
 
         design = run_gopt_passes(
-            lower_module_to_seq(module, top="dot4"),
+            lower_legacy_seq_fixture(module, top="dot4"),
             [create_builtin_gopt_pass("infer_loops")],
         )
 
@@ -159,7 +163,7 @@ class GraphOptimizerTests(unittest.TestCase):
         )
 
         design = run_gopt_passes(
-            lower_module_to_seq(module, top="dot4"),
+            lower_legacy_seq_fixture(module, top="dot4"),
             [
                 create_builtin_gopt_pass("infer_loops"),
                 create_builtin_gopt_pass("translate_loop_dialect"),
@@ -206,7 +210,7 @@ class GraphOptimizerTests(unittest.TestCase):
         )
 
         design = run_gopt_passes(
-            lower_module_to_seq(module, top="dot4"),
+            lower_legacy_seq_fixture(module, top="dot4"),
             [
                 create_builtin_gopt_pass("infer_loops"),
                 create_builtin_gopt_pass("translate_loop_dialect"),
@@ -271,7 +275,7 @@ class GraphOptimizerTests(unittest.TestCase):
         )
 
         design = run_gopt_passes(
-            lower_module_to_seq(module, top="dot4"),
+            lower_legacy_seq_fixture(module, top="dot4"),
             [
                 create_builtin_gopt_pass("infer_loops"),
                 create_builtin_gopt_pass("translate_loop_dialect"),
@@ -359,7 +363,7 @@ class GraphOptimizerTests(unittest.TestCase):
         )
 
         design = run_gopt_passes(
-            lower_module_to_seq(module, top="sum4"),
+            lower_legacy_seq_fixture(module, top="sum4"),
             [
                 create_builtin_gopt_pass("infer_loops"),
                 create_builtin_gopt_pass("translate_loop_dialect"),
@@ -388,7 +392,7 @@ class GraphOptimizerTests(unittest.TestCase):
         )
 
         design = run_gopt_passes(
-            lower_module_to_seq(module, top="sumN"),
+            lower_legacy_seq_fixture(module, top="sumN"),
             [
                 create_builtin_gopt_pass("infer_loops"),
                 create_builtin_gopt_pass("translate_loop_dialect"),
@@ -433,7 +437,7 @@ class GraphOptimizerTests(unittest.TestCase):
         )
 
         design = run_gopt_passes(
-            lower_module_to_seq(module, top="dot4"),
+            lower_legacy_seq_fixture(module, top="dot4"),
             [
                 create_builtin_gopt_pass("infer_loops"),
                 create_builtin_gopt_pass("translate_loop_dialect"),
@@ -468,7 +472,7 @@ class GraphOptimizerTests(unittest.TestCase):
         ).run(lower_source_to_uir(source))
 
         design = run_gopt_passes(
-            lower_module_to_seq(optimized_module, top="add8"),
+            lower_legacy_seq_fixture(optimized_module, top="add8"),
             [
                 create_builtin_gopt_pass("infer_loops"),
                 create_builtin_gopt_pass("translate_loop_dialect"),
@@ -513,7 +517,7 @@ class GraphOptimizerTests(unittest.TestCase):
         )
 
         design = run_gopt_passes(
-            lower_module_to_seq(module, top="dot4"),
+            lower_legacy_seq_fixture(module, top="dot4"),
             [
                 create_builtin_gopt_pass("infer_loops"),
                 create_builtin_gopt_pass("translate_loop_dialect"),
@@ -577,7 +581,7 @@ class GraphOptimizerTests(unittest.TestCase):
             """
         )
 
-        design = run_gopt_passes(lower_module_to_seq(module, top="dot4"), [create_builtin_gopt_pass("predicate")])
+        design = run_gopt_passes(lower_legacy_seq_fixture(module, top="dot4"), [create_builtin_gopt_pass("predicate")])
         proc = design.get_region("proc_dot4")
         self.assertIsNotNone(proc)
         assert proc is not None
@@ -614,7 +618,7 @@ class GraphOptimizerTests(unittest.TestCase):
         )
 
         design = run_gopt_passes(
-            lower_module_to_seq(module, top="same_add"),
+            lower_legacy_seq_fixture(module, top="same_add"),
             [create_builtin_gopt_pass("predicate"), create_builtin_gopt_pass("fold_predicates")],
         )
         proc = design.get_region("proc_same_add")

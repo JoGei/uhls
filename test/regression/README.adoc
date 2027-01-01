@@ -1,0 +1,152 @@
+= Toolchain regressions
+
+These cases exercise complete µhLS workflows across parsing, IR transformations,
+synthesis, linking, HDL generation, and execution. Each case documents its
+coverage and the commands to run from the repository root.
+
+== Required release check
+
+For the v0.1.0 compiler/RTL/proof gate, install the Python requirements and
+provide SPIN, Verilator, Yosys, a C compiler, a C++ compiler, and `make`. Run from the
+repository root:
+
+[source,bash]
+----
+python3 -m pip install -r requirements.txt
+PYTHONPATH=src:. python3 scripts/release_check.py
+----
+
+Use the repository virtual environment's Python if appropriate. `UHLS_SPIN`,
+`UHLS_CC`, and `YOSYS_EXE` may select SPIN, the C compiler, and Yosys explicitly; the other required
+tools must be on `PATH`. The command does not install tools. Missing or broken
+required tools fail preflight. It sets `UHLS_ROOT` and fixes the imported-call
+stress workload to 100 seeds beginning at zero.
+
+The gate dynamically discovers every `test*.py` module under `test/`, compares
+discovery with the files on disk, and fails if a module is omitted or cannot
+be imported. All discovered tests run, including the stream RTL and SPIN
+matrices below. Any skipped test fails this release policy; ordinary direct
+`unittest` commands retain their existing missing-tool skip behavior.
+
+After the tests, it runs the modular calls, branches, loops, memory, and library
+CLI workflows under both ASAP and ALAP scheduling. These retain each saved
+IR stage, generate RTL, and execute their software testbenches through both
+the interpreter and an OBI-wrapped Verilator design. The library workflow
+exports helpers, links independent callers, and checks the linked top.
+The gate checks the success banner and printed `main` return value, because
+`uhls run` does not use that value as its process exit status.
+
+Every invocation creates a fresh `release_check_build/run-*/` directory with
+`report.json`, `unittest.log`, tool versions, the discovered test inventory,
+source revision/dirty status, a snapshot of the runner, and the CLI commands,
+stdout, stderr, and generated artifacts. A CLI timeout stops its complete
+compiler process group and retains partial output. Existing
+regression suites also retain their normal `*_build/` artifacts. A failed
+test, unexpected skip, uncompleted proof, or failed CLI workflow makes the
+command exit nonzero. Proof suites keep their documented search limits;
+`--command-timeout` controls only the additional modular CLI commands.
+
+For a tool/discovery audit without executing tests, use `--inventory-only`.
+Its report is explicitly `inventory_only`, never a release pass. `--output`
+changes the parent directory for fresh run evidence. The complete gate takes
+substantial time because it builds real RTL and exhaustively checks finite
+communication models; it does not reuse previous proof receipts.
+The source revision metadata identifies HEAD and whether the worktree is dirty;
+it does not snapshot dirty source/test contents or turn a local run into evidence
+for a clean committed revision.
+
+CI runs the required gate for pushes and pull requests targeting `main` or
+`master`, version tags, and manual dispatch. The existing EDA container job
+installs missing regression tools, including SPIN, and uploads release logs
+and proof reports even when the gate fails. Documentation-only changes are
+included so a required check is not left pending by path filters.
+
+The existing `examples-all` job remains a separate downstream check:
+its current matrix contains 18 configurations of the selected `dot4_relu` and
+`dot4_i8_i32_relu_packed` examples, not every example directory.
+Their C-level optimization combinations are preserved while synthesis uses the
+current modular control path. Historical graph-optimization passes remain
+covered by their unit tests; that obsolete static pass sequence is not applied
+to the new modular example flow.
+The subsequent `examples-asic` job runs the legacy IHP130 ORFS flow and needs
+the EDA container's Yosys/OpenROAD/ORFS and PDK installation. Yosys is also
+required by the local gate's memory-inference check. OpenROAD/ORFS and PDK
+availability remain auxiliary inventory for that command; it does not claim
+to execute placement/routing locally. ASIC unit tests in
+discovery exercise generated bundles, collateral, and validation, not a
+physical implementation run. The separate Pages publishing workflow does not
+provide compiler test coverage.
+These are workflow dependencies; repository branch-protection settings are
+configured separately and are not changed by this gate.
+
+== Regression inventory
+
+[cols="1,3",options="header"]
+|===
+|Case |Coverage
+|xref:modular_calls/README.adoc[Modular calls]
+|Independent callers sharing one helper instance.
+|xref:modular_branches/README.adoc[Modular branches]
+|Nested and sequential branches, scalar merges, and conditional calls.
+|xref:modular_loops/README.adoc[Modular loops]
+|Retained nested loops, loop-carried values, and shared calls.
+|xref:modular_memory/README.adoc[Modular memory]
+|Addressed loads and stores, shared and aliased arrays, and nested control flow.
+|xref:modular_library/README.adoc[Modular library]
+|Separate callable compilation, package imports, shared dependencies, and memory routing.
+|xref:stream_ordering/README.adoc[Stream ordering]
+|C-derived SPIN deadlock detection, depth/order repairs, and matching RTL FIFO transfers.
+|xref:local_streams/README.adoc[Local streams]
+|Local FIFO storage, fork/join, memory-fed child RTL, and generated-hierarchy SPIN proofs and counterexamples.
+|xref:stream_loops/README.adoc[Bounded stream loops]
+|Retained consumer loops, reference/RTL comparisons under stalls and reset, and generated SPIN proofs and deadlock counterexamples.
+|xref:stream_memory_loops/README.adoc[Memory/stream loops]
+|Concurrent retained producer/consumer loops, addressed loads under FIFO backpressure, memory-service stalls, and dynamic SPIN transaction budgets.
+|xref:stream_library/README.adoc[Stream library]
+|Relocated bounded-consumer packages, bodyless parent synthesis, source/imported RTL correspondence, and composed SPIN proofs and deadlocks.
+|xref:stream_join/README.adoc[Two-input stream join]
+|Bounded two-input/one-output child, separate compilation, three-FIFO RTL checks, and generated proofs of access-order and output-backpressure deadlocks and repairs.
+|===
+
+The modular library case provides a runner that builds its artifacts and checks
+both interpreter and Verilator results:
+
+[source,bash]
+----
+./test/regression/modular_library/run.sh
+----
+
+The other modular cases provide step-by-step commands in their READMEs. Generated
+outputs remain in ignored `modular_*_build/` directories at the repository root.
+`unittest discover` alone does not execute those manual CLI workflows. The
+required release command above adds them automatically, using its own fresh
+artifact directories.
+
+The stream ordering case includes a retained-artifact runner and a discoverable
+`test_stream_ordering.py` regression. See its README for SPIN and RTL tool
+requirements and skipped-check behavior.
+
+The local streams case provides synthesis and SPIN runners, plus discoverable
+`test_local_streams.py`, `test_local_streams_spin.py`, and
+`test_stream_call_ordering.py` regressions for interpreter/RTL comparisons,
+hierarchy proofs, and deliberate deadlocks.
+
+The bounded stream-loop case provides `test_stream_loops.py` for parser and
+interpreter checks, `test_stream_loops_rtl.py` for hardware checks, and
+`test_stream_loops_spin.py` for generated-model proofs and replayed failures.
+Its README lists the retained-artifact runners and required tools.
+
+The memory/stream-loop extension provides `test_stream_memory_loops.py`,
+`test_stream_memory_loops_rtl.py`, and `test_stream_memory_loops_spin.py` for
+the corresponding interpreter, hardware, and generated-model checks.
+
+The stream library extension provides `test_stream_library_rtl.py` and
+`test_stream_library_spin.py` for separate compilation, relocation, and paired
+source/imported behavior. Its runner retains both graphs and their evidence.
+
+The two-input stream join case provides `test_stream_join.py`,
+`test_stream_join_rtl.py`, and `test_stream_join_spin.py` for executable µIR
+semantics, source/imported hardware, and generated-model checks. It tracks
+per-endpoint accepted prefixes and addressed outputs, including deliberate
+deadlocks with depth/order repairs. Its README lists the retained-artifact
+runner and required tools.

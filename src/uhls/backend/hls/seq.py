@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from copy import deepcopy
 from dataclasses import dataclass, field
+import json
 
 from uhls.backend.hls.uhir.model import (
     AttributeValue,
@@ -20,6 +22,8 @@ from uhls.middleend.uir import (
     BinaryOp,
     BranchOp,
     CallOp,
+    ForkOp,
+    JoinOp,
     CompareOp,
     CondBranchOp,
     ConstOp,
@@ -27,15 +31,25 @@ from uhls.middleend.uir import (
     LoadOp,
     Module,
     ParamOp,
+    Parameter,
     PhiOp,
     PrintOp,
+    PopOp,
+    PushOp,
     ReturnOp,
     StoreOp,
+    StreamType,
     UnaryOp,
     type_name,
+    normalize_type,
+    verify_module,
 )
+from uhls.middleend.uir.streams import resolve_stream_endpoint
 from uhls.utils.graph import breadth_first_walk
+from .streams import is_stream_operation, stream_type
+from .memory import local_arrays
 from .seq_loops import LoopSummary, detect_top_level_loops, loop_defined_names, lower_loop_body_unit, lower_loop_empty_unit
+from .seq_control import is_structured_control, lower_structured_control_function
 
 
 @dataclass(slots=True)
@@ -93,21 +107,81 @@ class SGDesign:
 def build_sequencing_graph(
     module: Module,
     top: str | None = None,
+    *,
+    call_bindings: dict[str, str] | None = None,
+    component_library: dict | None = None,
 ) -> SGDesign:
     """Lower one canonical µIR module to an internal sequencing graph."""
     root = _select_top_function(module, top)
-    reachable = _reachable_functions(module, root)
-    external_callees = _reachable_external_callees(module, reachable)
-    lowerer = _SeqLowerer(module=module, reachable=reachable, external_callees=external_callees, top=root)
+    imports = _resolve_callable_imports(module, root, call_bindings or {}, component_library or {})
+    signatures = {
+        symbol: Function(symbol, params=[Parameter(p["name"], normalize_type(p["type"]))
+                                        for p in contract["signature"]["params"]],
+                         return_type=contract["signature"]["return_type"])
+        for symbol, (_, contract) in imports.items()
+        if any(stream_type(p["type"]) for p in contract["signature"]["params"])
+    }
+    if signatures:
+        source = Module(functions=_reachable_functions(module, root, stop_at=frozenset(imports)))
+        verify_module(source, require_ssa=True, external_signatures=signatures)
+    module = _resolve_local_stream_operands(module, signatures, skip=frozenset(imports))
+    root = _select_top_function(module, top)
+    reachable = _reachable_functions(module, root, stop_at=frozenset(imports))
+    external_callees = [name for name in _reachable_external_callees(module, reachable) if name not in imports]
+    lowerer = _SeqLowerer(module=module, reachable=reachable, external_callees=external_callees, top=root,
+                         imported_callables=imports)
     return lowerer.lower()
+
+
+def _resolve_local_stream_operands(module: Module, imported_signatures=None, *, skip=frozenset()) -> Module:
+    """Keep directional identities in µhIR without mutating contextual µIR."""
+    if not any(function.local_streams for function in module.functions):
+        return module
+    result = deepcopy(module)
+    for function in result.functions:
+        if not function.local_streams or function.name in skip:
+            continue
+        for block in function.blocks:
+            for instruction in block.instructions:
+                if isinstance(instruction, (PopOp, PushOp)):
+                    direction = "in" if isinstance(instruction, PopOp) else "out"
+                    endpoint = resolve_stream_endpoint(function, instruction.endpoint, direction)
+                    if endpoint is not None:
+                        instruction.endpoint = endpoint[0]
+                elif isinstance(instruction, (CallOp, ForkOp)):
+                    callee = (imported_signatures or {}).get(instruction.callee) or result.get_function(instruction.callee)
+                    for index, actual in enumerate(instruction.operands):
+                        name = actual if isinstance(actual, str) else getattr(actual, "name", None)
+                        formal_type = (normalize_type(callee.params[index].type)
+                                       if callee is not None and index < len(callee.params) else None)
+                        if isinstance(formal_type, StreamType):
+                            endpoint = resolve_stream_endpoint(function, name, formal_type.direction)
+                            if endpoint is not None:
+                                instruction.operands[index] = endpoint[0]
+                        elif name in function.local_streams:
+                            raise ValueError(f"local stream '{name}' requires a known stream parameter")
+    return result
 
 
 def lower_module_to_seq(
     module: Module,
     top: str | None = None,
+    *,
+    call_bindings: dict[str, str] | None = None,
+    component_library: dict | None = None,
 ) -> UHIRDesign:
     """Lower one canonical µIR module to hierarchical `seq` µhIR."""
-    return _sequencing_graph_to_uhir(build_sequencing_graph(module, top))
+    design = _sequencing_graph_to_uhir(build_sequencing_graph(
+        module, top, call_bindings=call_bindings, component_library=component_library,
+    ))
+    from .callable_imports import validate_imported_procedures
+
+    validate_imported_procedures(design)
+    if any("async_fork" in node.attributes or "async_join" in node.attributes
+           for region in design.regions for node in region.nodes):
+        from .sched.regions import ensure_modular_effect_dependencies
+        ensure_modular_effect_dependencies(design)
+    return design
 
 
 def _sequencing_graph_to_uhir(graph: SGDesign) -> UHIRDesign:
@@ -163,6 +237,17 @@ def _parameter_type_name(parameter_type: object) -> str:
     return type_name(parameter_type) or "i32"
 
 
+def _local_arrays_metadata(function: Function) -> str:
+    declarations = {}
+    for name, spec in function.local_arrays.items():
+        if not isinstance(spec, dict) or set(spec) != {"element_type", "size"}:
+            raise ValueError(f"local array '{name}' requires exactly element_type and size; initialize it with source stores")
+        declarations[name] = {"element_type": type_name(spec["element_type"]), "size": spec["size"]}
+    raw = json.dumps(declarations, sort_keys=True, separators=(",", ":"))
+    local_arrays({"local_arrays": raw, "params": tuple(parameter.name for parameter in function.params)})
+    return raw
+
+
 def _node_id_by_role(unit: SGUnit, role: str) -> str | None:
     for node in unit.nodes:
         if node.opcode == "nop" and node.attributes.get("role") == role:
@@ -184,7 +269,7 @@ def _select_top_function(module: Module, requested: str | None) -> Function:
     raise ValueError("module contains multiple functions; pass --top")
 
 
-def _reachable_functions(module: Module, root: Function) -> list[Function]:
+def _reachable_functions(module: Module, root: Function, *, stop_at: frozenset[str] = frozenset()) -> list[Function]:
     discovered: dict[str, Function] = {}
     worklist = [root]
     while worklist:
@@ -194,11 +279,90 @@ def _reachable_functions(module: Module, root: Function) -> list[Function]:
         discovered[function.name] = function
         for block in function.blocks:
             for instruction in block.instructions:
-                if isinstance(instruction, CallOp):
+                if isinstance(instruction, (CallOp, ForkOp)):
                     callee = module.get_function(instruction.callee)
-                    if callee is not None:
+                    if callee is not None and callee.name not in stop_at:
                         worklist.append(callee)
     return [discovered[root.name], *sorted((f for name, f in discovered.items() if name != root.name), key=lambda item: item.name)]
+
+
+def _resolve_callable_imports(module, root, bindings, components):
+    """Resolve explicit implementations before traversing any selected body."""
+    if not isinstance(bindings, dict) or any(not isinstance(key, str) or not isinstance(value, str) for key, value in bindings.items()):
+        raise ValueError("call_bindings requires a symbol-to-component mapping")
+    if root.name in bindings:
+        raise ValueError("the selected entry must have a source implementation; bind its callees instead")
+    if not bindings:
+        return {}
+    from .lib.callable import validate_callable_component
+
+    imports, visiting, traversed = {}, set(), set()
+
+    def imported(symbol, component):
+        if symbol == root.name:
+            raise ValueError("an imported service cannot replace the selected source entry")
+        if symbol in visiting:
+            raise ValueError(f"imported callable graph does not support recursive services at '{symbol}'")
+        if symbol in imports:
+            if imports[symbol][0] != component:
+                raise ValueError(f"callable '{symbol}' has conflicting component bindings")
+            return
+        if symbol in bindings and bindings[symbol] != component:
+            raise ValueError(f"callable '{symbol}' has conflicting explicit and service component bindings")
+        payload = components.get(component)
+        if payload is None:
+            raise ValueError(f"callable binding '{symbol}' references missing component '{component}'")
+        contract = validate_callable_component(component, payload, components=components)
+        if contract["symbol"] != symbol:
+            raise ValueError(f"callable binding '{symbol}' has a mismatched component symbol")
+        function = module.get_function(symbol)
+        if function is not None:
+            actual = tuple(_parameter_type_name(parameter.type) for parameter in function.params)
+            expected = tuple(parameter["type"] for parameter in contract["signature"]["params"])
+            if (tuple(value.replace(" ", "") for value in actual) != tuple(value.replace(" ", "") for value in expected)
+                    or (type_name(function.return_type) or "void") != contract["signature"]["return_type"]):
+                raise ValueError(f"callable binding '{symbol}' has an incompatible source signature")
+        visiting.add(symbol)
+        imports[symbol] = (component, contract)
+        for service in contract["services"]:
+            imported(service["symbol"], service["component"])
+        visiting.remove(symbol)
+
+    def source(function):
+        if function.name in traversed:
+            return
+        traversed.add(function.name)
+        for block in function.blocks:
+            for instruction in block.instructions:
+                if not isinstance(instruction, (CallOp, ForkOp)):
+                    continue
+                if instruction.callee in bindings:
+                    imported(instruction.callee, bindings[instruction.callee])
+                elif instruction.callee in imports:
+                    continue
+                elif (callee := module.get_function(instruction.callee)) is not None:
+                    source(callee)
+
+    for symbol, component in bindings.items():
+        imported(symbol, component)
+    source(root)
+    # A service selected while traversing another package may also be called
+    # directly from source; the final reachability walk stops at every import.
+    used = set()
+
+    def retain(symbol):
+        if symbol in used:
+            return
+        used.add(symbol)
+        for service in imports[symbol][1]["services"]:
+            retain(service["symbol"])
+
+    for function in _reachable_functions(module, root, stop_at=frozenset(imports)):
+        for block in function.blocks:
+            for instruction in block.instructions:
+                if isinstance(instruction, (CallOp, ForkOp)) and instruction.callee in imports:
+                    retain(instruction.callee)
+    return {symbol: imports[symbol] for symbol in sorted(used)}
 
 
 def _reachable_external_callees(module: Module, reachable: list[Function]) -> list[str]:
@@ -207,9 +371,35 @@ def _reachable_external_callees(module: Module, reachable: list[Function]) -> li
     for function in reachable:
         for block in function.blocks:
             for instruction in block.instructions:
-                if isinstance(instruction, CallOp) and instruction.callee not in locals_by_name:
+                if isinstance(instruction, (CallOp, ForkOp)) and instruction.callee not in locals_by_name:
                     externals.add(instruction.callee)
     return sorted(externals)
+
+
+def _pure_scalar_functions(module: Module, *, opaque_pure: dict[str, bool] | None = None) -> frozenset[str]:
+    """Prove the narrow effect-free call summary used to remove source barriers.
+
+    Unknown/external calls, memory, output, local arrays and unsupported control
+    stay conservative. The fixed point deliberately does not bless recursion.
+    """
+    opaque_pure = opaque_pure or {}
+    pure: set[str] = {symbol for symbol, is_pure in opaque_pure.items() if is_pure}
+    changed = True
+    while changed:
+        changed = False
+        for function in module.functions:
+            if function.name in opaque_pure or function.name in pure or function.local_arrays or function.local_streams or not is_structured_control(function):
+                continue
+            if any(isinstance(parameter.type, ArrayType) for parameter in function.params):
+                continue
+            if all(
+                (isinstance(instruction, CallOp) and instruction.callee in pure)
+                or isinstance(instruction, (BinaryOp, CompareOp, ConstOp, ParamOp, UnaryOp, PhiOp))
+                for block in function.blocks for instruction in block.instructions
+            ):
+                pure.add(function.name)
+                changed = True
+    return frozenset(pure)
 
 
 @dataclass
@@ -231,8 +421,15 @@ class _SeqLowerer:
     external_callees: list[str]
     top: Function
     value_counter: int = 0
+    pure_functions: frozenset[str] = field(default_factory=frozenset)
+    imported_callables: dict = field(default_factory=dict)
 
     def lower(self) -> SGDesign:
+        self.pure_functions = _pure_scalar_functions(self.module, opaque_pure={
+            symbol: contract["effects"]["memory"] == "none" and contract["effects"]["state"] == "invocation"
+            and not any(stream_type(p["type"]) for p in contract["signature"]["params"])
+            for symbol, (_, contract) in self.imported_callables.items()
+        })
         design = SGDesign(name=self.module.name or self.top.name)
         design.inputs.extend(self._top_inputs())
         if type_name(self.top.return_type) is not None:
@@ -240,9 +437,39 @@ class _SeqLowerer:
 
         units: list[SGUnit] = []
         for function in self.reachable:
-            units.extend(self._lower_function(function))
+            function_units = self._lower_function(function)
+            if function.local_streams:
+                procedure = next(unit for unit in function_units if unit.kind == "procedure")
+                source = next(node for node in procedure.nodes if node.attributes.get("role") == "source")
+                source.attributes["local_streams"] = json.dumps(function.local_streams, sort_keys=True, separators=(",", ":"))
+            units.extend(function_units)
+        # A saved graph must retain semantic effect order even after its nodes
+        # are formatted topologically or its redundant dependency edges vanish.
+        # Pure call/control events are recorded too; actual effect summaries are
+        # recomputed transitively when the modular profile is validated.
+        for unit in units:
+            source = next(node for node in unit.nodes if node.attributes.get("role") == "source")
+            source.attributes["effect_order"] = tuple(
+                node.id for node in unit.nodes if node.opcode in {"load", "store", "call", "branch", "loop", "pop", "push"}
+                or "async_join" in node.attributes
+            )
         for callee in self.external_callees:
             units.append(self._external_stub_unit(callee))
+        for symbol, (component, contract) in sorted(self.imported_callables.items()):
+            unit = self._external_stub_unit(symbol)
+            source, sink = unit.nodes
+            signature = contract["signature"]
+            source.attributes.update(
+                symbol=symbol, interface="req_resp", entry=False,
+                params=tuple(parameter["name"] for parameter in signature["params"]),
+                param_types=tuple(parameter["type"] for parameter in signature["params"]),
+                return_type=signature["return_type"], effect_order=(),
+                import_component=component,
+                import_contract=json.dumps(contract, sort_keys=True, separators=(",", ":")),
+            )
+            unit.edges.append(SGEdge("data", source.id, sink.id))
+            unit.region_refs = sorted({_function_region_id(service["symbol"]) for service in contract["services"]})
+            units.append(unit)
         for unit in units:
             self._close_dangling_vertices(unit)
             self._prune_redundant_boundary_edges(unit)
@@ -263,6 +490,15 @@ class _SeqLowerer:
         return ports
 
     def _lower_function(self, function: Function) -> list[SGUnit]:
+        from uhls.middleend.uir.tasks import task_scope_blocks
+        task_scope_blocks(function)
+        if (any(isinstance(block.terminator, CondBranchOp) for block in function.blocks)
+                or not is_structured_control(function)):
+            return lower_structured_control_function(self, function)
+        return self._lower_function_legacy(function)
+
+    def _lower_function_legacy(self, function: Function) -> list[SGUnit]:
+        """Preserved construction for historical artifact fixtures, not a fallback."""
         proc_id = _function_region_id(function.name)
         top_level_loops = detect_top_level_loops(function)
         loop_by_header = {loop.header: loop for loop in top_level_loops}
@@ -304,9 +540,18 @@ class _SeqLowerer:
 
         proc_unit = SGUnit(id=proc_id, kind="procedure")
         source = self._nop_node("source")
-        if function.params:
-            source.attributes["params"] = tuple(parameter.name for parameter in function.params)
-            source.attributes["param_types"] = tuple(_parameter_type_name(parameter.type) for parameter in function.params)
+        source.attributes.update(
+            symbol=function.name,
+            return_type=type_name(function.return_type) or "void",
+            entry=function.name == self.top.name,
+            interface="req_resp",
+            params=tuple(parameter.name for parameter in function.params),
+            param_types=tuple(_parameter_type_name(parameter.type) for parameter in function.params),
+        )
+        if function.name in self.pure_functions:
+            source.attributes["effects"] = "pure"
+        if function.local_arrays:
+            source.attributes["local_arrays"] = _local_arrays_metadata(function)
         sink = self._nop_node("sink")
         proc_unit.nodes.extend([source, sink])
 
@@ -505,7 +750,15 @@ class _SeqLowerer:
         produced_nodes: list[str] = []
         last_node_id = cursor
         for instruction in instructions:
-            node = self._instruction_node(instruction)
+            node = self._join_node(unit, instruction) if isinstance(instruction, JoinOp) else self._instruction_node(instruction)
+            prior_nodes = [candidate for candidate in unit.nodes if candidate.opcode != "nop"
+                           and not candidate.attributes.get("async_fork")]
+            prior_call = next((candidate for candidate in reversed(prior_nodes)
+                               if (candidate.opcode == "call" and candidate.attributes.get("effects") != "pure")
+                               or "async_join" in candidate.attributes), None)
+            if isinstance(instruction, ForkOp) and any(
+                    candidate.attributes.get("task_handle") == instruction.handle for candidate in unit.nodes):
+                raise ValueError(f"duplicate fork handle '{instruction.handle}'")
             unit.nodes.append(node)
             produced_nodes.append(node.id)
             unit.mappings.extend(_instruction_maps(node.id, instruction))
@@ -523,8 +776,23 @@ class _SeqLowerer:
                 unit.edges.append(SGEdge("mem", producer, node.id))
                 last_memory[memory_name] = node.id
 
-            if isinstance(instruction, CallOp):
+            if isinstance(instruction, JoinOp):
+                unit.edges.append(SGEdge("control", node.attributes["async_join"], node.id))
+                if prior_call is not None:
+                    unit.edges.append(SGEdge("control", prior_call.id, node.id))
+            elif isinstance(instruction, (CallOp, ForkOp)):
+                if isinstance(instruction, CallOp) and instruction.callee in self.pure_functions:
+                    node.attributes["effects"] = "pure"
+                    if prior_call is not None:
+                        unit.edges.append(SGEdge("control", prior_call.id, node.id))
+                else:
+                    # Preserve barriers unless the complete reachable callee
+                    # summary proves the scalar operation has no effects.
+                    for predecessor in prior_nodes:
+                        unit.edges.append(SGEdge("control", predecessor.id, node.id))
                 self._connect_call_hierarchy(unit, node.id, instruction.callee)
+            elif prior_call is not None:
+                unit.edges.append(SGEdge("control", prior_call.id, node.id))
 
             last_node_id = node.id
             dest_name = _instruction_dest(instruction)
@@ -557,12 +825,20 @@ class _SeqLowerer:
     ) -> str:
         operands = () if terminator.value is None else (_format_operand_name(terminator.value),)
         node = SGNode(self._new_node_id(), "ret", operands)
+        prior_call = next((candidate for candidate in reversed(unit.nodes)
+                           if (candidate.opcode == "call" and candidate.attributes.get("effects") != "pure"
+                               and not candidate.attributes.get("async_fork"))
+                           or "async_join" in candidate.attributes), None)
         unit.nodes.append(node)
+        if prior_call is not None:
+            unit.edges.append(SGEdge("control", prior_call.id, node.id))
         added_predecessor = False
         if terminator.value is not None:
             operand_name = _format_operand_name(terminator.value)
             if _looks_like_symbol_operand(operand_name):
-                producer = node_defs.get(operand_name, cursor)
+                source = next(candidate for candidate in unit.nodes if candidate.attributes.get("role") == "source")
+                fallback = source.id if source.attributes.get("effects") == "pure" else cursor
+                producer = node_defs.get(operand_name, fallback)
                 unit.edges.append(SGEdge("data", producer, node.id))
                 added_predecessor = True
         if not added_predecessor:
@@ -625,13 +901,33 @@ class _SeqLowerer:
         node_id = self._new_node_id()
         opcode = getattr(instruction, "opcode", instruction.__class__.__name__)
         operands = tuple(_instruction_operands(instruction))
-        result_type = type_name(getattr(instruction, "type", None))
-        if isinstance(instruction, CallOp):
+        # Task handles are control identities; only the retained child scalar
+        # result crosses into the hardware allocation pipeline.
+        result_type = None if isinstance(instruction, ForkOp) else type_name(getattr(instruction, "type", None))
+        if isinstance(instruction, (CallOp, ForkOp)):
+            attributes = {}
+            if isinstance(instruction, ForkOp):
+                callee = self.module.get_function(instruction.callee)
+                imported = self.imported_callables.get(instruction.callee)
+                if imported is not None:
+                    contract = imported[1]
+                    result_type = contract["signature"]["return_type"]
+                    if not any(stream_type(p["type"]) for p in contract["signature"]["params"]):
+                        raise ValueError(f"fork '{instruction.handle}' requires a validated stream-bearing imported child")
+                else:
+                    result_type = type_name(callee.return_type) if callee is not None else None
+                if result_type in {None, "void"}:
+                    raise ValueError(f"fork '{instruction.handle}' requires a defined scalar-return child")
+                declared_type = type_name(getattr(instruction.type, "result_type", None))
+                if declared_type != result_type:
+                    raise ValueError(f"fork '{instruction.handle}' task result type must match child return type '{result_type}'")
+                attributes = {"async_fork": True, "task_handle": instruction.handle}
             return SGNode(
                 node_id,
                 "call",
                 operands,
                 result_type,
+                attributes=attributes,
                 children=(_function_region_id(instruction.callee),),
             )
         if isinstance(instruction, PhiOp):
@@ -643,6 +939,20 @@ class _SeqLowerer:
                 attributes={"incoming": tuple(item.pred for item in instruction.incoming)},
             )
         return SGNode(node_id, opcode, operands, result_type)
+
+    def _join_node(self, unit: SGUnit, instruction: JoinOp) -> SGNode:
+        calls = [node for node in unit.nodes if node.attributes.get("async_fork") is True
+                 and node.attributes.get("task_handle") == instruction.handle]
+        if len(calls) != 1:
+            raise ValueError(f"join '{instruction.handle}' requires an earlier unique fork")
+        call = calls[0]
+        if any(node.attributes.get("async_join") == call.id for node in unit.nodes):
+            raise ValueError(f"fork '{instruction.handle}' requires exactly one join")
+        result_type = type_name(instruction.type)
+        if instruction.dest is None or result_type != call.result_type:
+            raise ValueError(f"join '{instruction.handle}' requires a scalar result matching its child")
+        return SGNode(self._new_node_id(), "mov", (call.id,), result_type,
+                      attributes={"async_join": call.id, "task_handle": instruction.handle})
 
     def _external_stub_unit(self, callee: str) -> SGUnit:
         unit = SGUnit(id=_function_region_id(callee), kind="procedure")
@@ -796,6 +1106,13 @@ class _SeqLowerer:
         for unit in design.units:
             for node in unit.nodes:
                 node.id = rename[node.id]
+                if "async_join" in node.attributes:
+                    node.operands = tuple(rename.get(value, value) for value in node.operands)
+                for key in ("merge_branch", "loop_owner", "loop_result", "async_join"):
+                    if isinstance(node.attributes.get(key), str):
+                        node.attributes[key] = rename[node.attributes[key]]
+                if isinstance(node.attributes.get("effect_order"), tuple):
+                    node.attributes["effect_order"] = tuple(rename[value] for value in node.attributes["effect_order"])
             for edge in unit.edges:
                 edge.source = rename.get(edge.source, edge.source)
                 edge.target = rename.get(edge.target, edge.target)
@@ -915,6 +1232,8 @@ def _instruction_uses(instruction: object) -> list[str]:
 
 
 def _instruction_operands(instruction: object) -> list[str]:
+    if is_stream_operation(instruction):
+        return [instruction.endpoint] + ([_format_operand_name(instruction.value)] if instruction.opcode == "push" else [])
     if isinstance(instruction, ConstOp):
         return [str(instruction.value)]
     if isinstance(instruction, UnaryOp):
@@ -927,7 +1246,7 @@ def _instruction_operands(instruction: object) -> list[str]:
         return [instruction.array, _format_operand_name(instruction.index), _format_operand_name(instruction.value)]
     if isinstance(instruction, PhiOp):
         return [_format_operand_name(item.value) for item in instruction.incoming]
-    if isinstance(instruction, CallOp):
+    if isinstance(instruction, (CallOp, ForkOp)):
         return [instruction.callee, *[_format_operand_name(operand) for operand in instruction.operands]]
     if isinstance(instruction, PrintOp):
         return [_format_operand_name(operand) for operand in instruction.operands]

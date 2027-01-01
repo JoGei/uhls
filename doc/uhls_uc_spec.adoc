@@ -7,7 +7,7 @@
 .tldr:
 [quote]
 ____
-µC is a small, structured C subset for µhLS. Kernel code uses fixed-width integers, fixed-size arrays, declarations, assignments, `if` / `else`, `return`, and canonical `for` loops, and lowers deterministically to scalar-SSA µIR with explicit branches and `load` / `store`. Typed stream endpoint parameters and blocking read/write builtins lower to dedicated stream operations. The integrated testbench form additionally allows `main(void) -> int32_t`, local arrays, direct kernel calls, and `uhls_printf(...)` lowering to `print`.
+µC is a small, structured C subset for µhLS. Kernel code uses fixed-width integers, fixed-size parameter and local arrays, declarations, assignments, `if` / `else`, `return`, and canonical `for` loops, and lowers deterministically to scalar-SSA µIR with explicit branches and `load` / `store`. Typed stream endpoint parameters and blocking read/write builtins lower to dedicated stream operations. The integrated testbench form additionally allows `main(void) -> int32_t`, direct kernel calls, and `uhls_printf(...)` lowering to `print`.
 ____
 
 µC is the restricted source language of µhLS.
@@ -341,10 +341,44 @@ Arrays are the only mutable memory objects in µC besides scalar variables.
 Rules:
 
 * all arrays have statically known element type
-* local arrays have statically known size
+* local arrays have a positive, statically known one-dimensional size
 * array accesses use explicit indices
 * indices are scalar integer expressions
-* distinct arrays are assumed not to alias
+* each executed index must be within its array's bounds
+* distinct local declarations denote distinct objects; passing the same object
+  to multiple array parameters preserves aliasing
+
+Local array declarations may have a brace initializer:
+
+[source,c]
+----
+uint32_t scratch[4] = {seed, 7};
+----
+
+This initializes the first two elements from the supplied expressions and the
+remaining two to zero. Initialization lowers to ordinary µIR stores at the
+declaration's control-flow position, and executes each time that declaration
+is reached. A declaration inside a loop therefore reinitializes the array on
+each execution; initialization is not moved to function entry or reset.
+
+A declaration without an initializer, such as `uint32_t scratch[4];`, defines
+no element values. A program must write each element before relying on its
+contents. There is no implicit zero fill, reset clearing, or promise that values
+from an earlier invocation persist. The interpreter's unspecified initial bits
+are not a source-language guarantee. Undefined element contents do not imply
+blanket undefined program behavior or permit discarding observable effects.
+
+Modular synthesis allocates one physical array per local declaration within its
+owning function instance, reused across capacity-one invocations. The implemented
+local-array profile limits the extent to `1..0xffffffff` elements because its
+addressing uses `u32`. It uses byte-sized integer elements, runtime indices, and whole-array borrowing
+through ordinary blocking calls, including supported imported helpers. Borrowing
+preserves the original object; it does not allocate or copy an array per call.
+Concurrent array borrowing through `fork` is outside this synthesis profile.
+Exporting a callable that owns local arrays is also unsupported; see
+xref:uhls_modular_synth_spec.adoc[the modular synthesis specification].
+The current SPIN hierarchy extractor rejects procedures owning local arrays;
+this RTL/interpreter support does not extend the finite stream proof profile.
 
 Recommended pedagogical restriction:
 
@@ -451,7 +485,7 @@ The current restrictions are:
   for interpretation or later lowering to SystemVerilog print statements;
   stream execution requires the separate synthesis/composition flow described above.
 
-When lowered to µIR, this introduces two extra surface forms:
+Local storage and testbench output use these µIR surface forms:
 
 * `local <name>[<size>]:<elemtype>`
   Declares one function-local array object available to `load`, `store`, and array-valued call operands.

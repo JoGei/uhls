@@ -18,9 +18,9 @@ class ReleaseCheckTests(unittest.TestCase):
     def test_missing_required_tools_are_distinct_from_unrun_asic_inventory(self):
         with patch.object(release_check.shutil, "which", return_value=None):
             inventory, missing = release_check.tool_inventory({"PATH": ""})
-        self.assertEqual(set(missing), {"spin", "cc", "c++", "verilator", "make"})
-        self.assertFalse(inventory["yosys"]["required"])
-        self.assertIn("separate", inventory["yosys"]["execution"])
+        self.assertEqual(set(missing), {"spin", "cc", "c++", "verilator", "make", "yosys"})
+        self.assertTrue(inventory["yosys"]["required"])
+        self.assertIn("separate", inventory["openroad"]["execution"])
         self.assertFalse(inventory["ORFS_ROOT"]["exists"])
 
     def test_selected_tool_must_execute_successfully(self):

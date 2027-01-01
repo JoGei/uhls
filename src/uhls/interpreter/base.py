@@ -526,7 +526,7 @@ class InterpreterBase:
             execution_state.memory.initialize(arrays)
         local_arrays = getattr(function, "local_arrays", None)
         if local_arrays:
-            execution_state.memory.initialize(local_arrays)
+            execution_state.memory.initialize_locals(local_arrays)
 
         self._bind_arguments(function, arguments, execution_state)
 
@@ -880,7 +880,7 @@ class InterpreterBase:
                 )
                 return hook_result.return_value
         child_state = ExecutionState(
-            memory=state.memory,
+            memory=state.memory.borrow({name: str(spec["alias"]) for name, spec in array_arguments.items()}),
             trace_enabled=state.trace_enabled,
             trace=state.trace,
             stdout=state.stdout,
@@ -889,7 +889,6 @@ class InterpreterBase:
         child_result = self.run(
             callee,
             scalar_arguments,
-            arrays=array_arguments,
             module=module,
             trace=state.trace_enabled,
             step_limit=step_limit,

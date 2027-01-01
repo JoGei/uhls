@@ -34,7 +34,8 @@ def write_json(path: Path, value) -> None:
 def tool_inventory(environment: dict[str, str]) -> tuple[dict, list[str]]:
     selected = {"spin": environment.get("UHLS_SPIN", "spin"),
                 "cc": environment.get("UHLS_CC", "cc"),
-                "c++": "c++", "verilator": "verilator", "make": "make"}
+                "c++": "c++", "verilator": "verilator", "make": "make",
+                "yosys": environment.get("YOSYS_EXE") or "yosys"}
     inventory, missing = {}, []
     for name, command in selected.items():
         path = shutil.which(command, path=environment.get("PATH"))
@@ -54,7 +55,7 @@ def tool_inventory(environment: dict[str, str]) -> tuple[dict, list[str]]:
         inventory[name] = entry
     # Physical ASIC execution belongs to the separate EDA-container CI job.
     # Availability is inventory only: presence does not mean a flow was run.
-    for name, variable in (("yosys", "YOSYS_EXE"), ("openroad", "OPENROAD_EXE")):
+    for name, variable in (("openroad", "OPENROAD_EXE"),):
         command = environment.get(variable) or name
         inventory[name] = {"requested": command, "path": shutil.which(command, path=environment.get("PATH")),
                            "required": False, "execution": "separate examples-asic CI job"}

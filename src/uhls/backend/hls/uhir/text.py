@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from uhls.backend.hls.streams import endpoint_types, is_stream_operation, stream_endpoint, stream_type
-from uhls.backend.hls.memory import is_memory_operation, memory_endpoint
+from uhls.backend.hls.memory import is_memory_operation, local_arrays, memory_endpoint
 from pathlib import Path
 
 from uhls.middleend.uir import COMPACT_OPCODE_LABELS
@@ -727,6 +727,10 @@ def _validate_design(design: UHIRDesign) -> None:
 
     try:
         imported_procedures = validate_imported_procedures(design)
+        for region in design.regions:
+            for node in region.nodes:
+                if node.attributes.get("interface") == "req_resp":
+                    local_arrays(node)
     except ValueError as exc:
         raise UHIRParseError(str(exc)) from exc
     modular = design.schedule is not None and design.schedule.kind == "modular"

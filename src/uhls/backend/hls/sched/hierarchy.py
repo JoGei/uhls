@@ -7,8 +7,8 @@ import re
 
 from uhls.backend.hls.alloc import _operand_type
 from uhls.backend.hls.callable_imports import imported_contract, validate_imported_procedures
-from uhls.backend.hls.streams import bounded_stream_loop_contracts, endpoint_types, imported_stream_consumers, is_stream_operation, resolve_stream_bindings, stream_endpoint, stream_type
-from uhls.backend.hls.memory import is_memory_operation, memory_byte_count, memory_element_type, memory_endpoint
+from uhls.backend.hls.streams import bounded_stream_loop_contracts, endpoint_types, imported_stream_consumers, is_stream_operation, local_streams, resolve_stream_bindings, stream_endpoint, stream_type
+from uhls.backend.hls.memory import is_memory_operation, local_arrays, memory_byte_count, memory_element_type, memory_endpoint, memory_types
 from uhls.backend.hls.uhir.model import UHIRDesign, UHIREdge, UHIRNode, UHIRRegion
 from uhls.backend.hls.uhir.timing import TimingVar
 
@@ -90,8 +90,11 @@ def validate_modular_profile(design: UHIRDesign) -> None:
         if result_type != "void" and not _scalar_type(result_type):
             raise ValueError(f"modular scalar scheduling requires a scalar or void return_type in '{region.id}'")
         endpoint_types(source)
-        if source.attributes.get("local_arrays"):
-            raise ValueError(f"modular scalar scheduling does not yet support local memory in '{region.id}'")
+        arrays = local_arrays(source)
+        if arrays and region.id in imports:
+            raise ValueError(f"imported procedure '{region.id}' cannot declare source-local arrays")
+        if set(arrays) & set(local_streams(source)):
+            raise ValueError(f"modular procedure '{region.id}' has a local array/stream name collision")
         returns = [node for member in members for node in member.nodes if node.opcode == "ret"]
         if region.id not in imports and (len(returns) != 1 or len(returns[0].operands) != (0 if result_type == "void" else 1)):
             raise ValueError(f"modular scalar procedure '{region.id}' requires one matching return")
@@ -189,9 +192,9 @@ def validate_modular_profile(design: UHIRDesign) -> None:
                 zip(node.operands[1:], callee.attributes["param_types"], strict=True), start=1,
             ):
                 if memory_element_type(expected_type) is not None:
-                    caller_parameters = dict(zip(sources[region_id].attributes["params"], sources[region_id].attributes["param_types"], strict=True))
-                    if memory_element_type(caller_parameters.get(operand)) is None:
-                        raise ValueError(f"modular call '{region.id}/{node.id}' argument {index} must forward a whole-array parameter, not a computed selector")
+                    caller_memories = memory_types(sources[region_id])
+                    if operand not in caller_memories:
+                        raise ValueError(f"modular call '{region.id}/{node.id}' argument {index} must forward a whole-array parameter or local object, not a computed selector")
                 actual_type = _operand_type(operand, node, value_types)
                 if actual_type is None and operand in {"true", "false"}:
                     actual_type = "i1"
@@ -243,6 +246,8 @@ def validate_modular_profile(design: UHIRDesign) -> None:
             if descendant in checked:
                 continue
             checked.add(descendant)
+            if local_arrays(sources[descendant]):
+                raise ValueError(f"fork '{fork.id}' cannot overlap a child owning local arrays")
             if ((descendant in imports and descendant not in loop_consumers)
                     or (len(groups[descendant]) != 1 and descendant not in loop_consumers)):
                 raise ValueError(f"fork '{fork.id}' requires straight-line source callees or a bounded stream consumer or transform")
@@ -292,10 +297,9 @@ def _validate_memory_operation(node: UHIRNode, source: UHIRNode, value_types: di
     expected_operands = 2 if node.opcode == "load" else 3
     if len(node.operands) != expected_operands:
         raise ValueError(f"modular memory '{node.id}' requires {expected_operands} operands")
-    parameters = dict(zip(source.attributes["params"], source.attributes["param_types"], strict=True))
-    element = memory_element_type(parameters.get(node.operands[0]))
+    element = memory_element_type(memory_types(source).get(node.operands[0]))
     if element is None:
-        raise ValueError(f"modular memory '{node.id}' requires a whole-array memref parameter as its base")
+        raise ValueError(f"modular memory '{node.id}' requires a whole-array memref parameter or local object as its base")
     memory_byte_count(element)
     address_type = _operand_type(node.operands[1], node, value_types)
     if not _scalar_type(address_type) or int(address_type[1:]) > 32:
@@ -316,6 +320,7 @@ def _procedure_value_types(design: UHIRDesign, regions: tuple[UHIRRegion, ...], 
     value_types = {constant.name: constant.type for constant in design.constants}
     value_types.update(zip(source.attributes["params"], source.attributes["param_types"], strict=True))
     value_types.update(endpoint_types(source))
+    value_types.update(memory_types(source))
     node_by_id = {node.id: node for region in regions for node in region.nodes}
     for node in node_by_id.values():
         if node.result_type is not None:

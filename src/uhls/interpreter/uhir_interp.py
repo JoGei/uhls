@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import re
 from typing import Any, Iterable, Sequence
 
+from uhls.backend.hls.memory import local_arrays as local_array_declarations
 from uhls.backend.hls.uhir import UHIRDesign, UHIRNode, UHIRRegion
 from uhls.backend.hls.uhir.gopt import project_to_seq_design
 from uhls.backend.hls.uhir.gopt.loops import collect_explicit_loops, collect_loop_candidates
@@ -13,6 +14,7 @@ from uhls.backend.hls.uhir.pretty import _order_region_nodes
 from uhls.interpreter.eval import eval_binary, eval_compare, eval_unary, normalize_int, truthy
 from uhls.middleend.uir import ArrayType, StreamType, normalize_type
 
+from .memory import ArrayMemory
 from .runtime import ExecutionResult, ExecutionState, InterpreterError
 
 _UNARY_OPS = {"mov", "neg", "not"}
@@ -59,6 +61,7 @@ class UHIRInterpreter:
         self.node_mappings: dict[tuple[str, str], tuple[str, ...]] = {}
         self.procedure_params: dict[str, tuple[_ProcedureParam, ...]] = {}
         self.procedure_return_types: dict[str, Any | None] = {}
+        self.procedure_local_arrays: dict[str, dict[str, dict]] = {}
         self.global_scalars: dict[str, int] = {}
         self.global_scalar_types: dict[str, Any] = {}
         self.active_static_loop_counters: dict[tuple[str, str], int] = {}
@@ -75,7 +78,9 @@ class UHIRInterpreter:
         state: ExecutionState | None = None,
     ) -> ExecutionResult:
         """Execute one seq-style µhIR design."""
-        active_design = design if design.stage == "seq" else project_to_seq_design(design)
+        # Interpretation restores semantic dependencies on a private graph;
+        # saved seq artifacts must remain unchanged by execution.
+        active_design = project_to_seq_design(design)
         if active_design.stage != "seq":
             raise InterpreterError(f"µhIR interpreter expects seq-style input, got stage '{design.stage}'")
 
@@ -92,7 +97,7 @@ class UHIRInterpreter:
         self.active_static_loop_counters = {}
 
         execution_state.memory.initialize(arrays)
-        self._push_frame(execution_state, top_region_id, arguments or {}, {})
+        self._push_frame(execution_state, top_region_id, arguments or {}, {}, top_level=True)
         try:
             outcome = self._execute_region(
                 self.region_by_id[top_region_id],
@@ -116,6 +121,14 @@ class UHIRInterpreter:
         if any(node.opcode in {"fork", "join"} or node.attributes.get("async_fork") or node.attributes.get("async_join")
                for region in design.regions for node in region.nodes):
             raise InterpreterError("task interpretation is unsupported: fork/join require concurrent execution")
+        from uhls.backend.hls.sched.hierarchy import is_modular_design
+        from uhls.backend.hls.sched.regions import ensure_modular_effect_dependencies
+
+        if is_modular_design(design):
+            try:
+                ensure_modular_effect_dependencies(design)
+            except ValueError as error:
+                raise InterpreterError(str(error)) from error
         self.design = design
         self.region_by_id = {region.id: region for region in design.regions}
         self.node_by_region = {
@@ -126,6 +139,18 @@ class UHIRInterpreter:
             region.id: list(_order_region_nodes(region))
             for region in design.regions
         }
+        for region in design.regions:
+            if region.kind == "procedure" and any(
+                node.attributes.get("role") == "source" and node.attributes.get("interface") == "req_resp"
+                for node in region.nodes
+            ):
+                # A modular procedure retires only after all of its work,
+                # even if its scalar return value was available earlier.
+                ordered = self.ordered_nodes_by_region[region.id]
+                self.ordered_nodes_by_region[region.id] = (
+                    [node for node in ordered if node.opcode != "ret"]
+                    + [node for node in ordered if node.opcode == "ret"]
+                )
         self.node_mappings = {}
         for region in design.regions:
             for node in region.nodes:
@@ -148,9 +173,16 @@ class UHIRInterpreter:
 
         self.procedure_params = {}
         self.procedure_return_types = {}
+        self.procedure_local_arrays = {}
         for region in design.regions:
             if region.kind != "procedure":
                 continue
+            source = next((node for node in region.nodes
+                           if node.opcode == "nop" and node.attributes.get("role") == "source"), None)
+            try:
+                self.procedure_local_arrays[region.id] = {} if source is None else local_array_declarations(source)
+            except ValueError as error:
+                raise InterpreterError(f"procedure '{region.id}': {error}") from error
             declared_params = self._declared_procedure_params(region)
             if declared_params is not None:
                 self.procedure_params[region.id] = declared_params
@@ -264,26 +296,33 @@ class UHIRInterpreter:
         region_id: str,
         scalar_arguments: dict[str, int],
         array_arguments: dict[str, dict[str, object]],
+        *,
+        top_level: bool = False,
     ) -> None:
+        memory = (ArrayMemory(dict(state.memory.arrays)) if top_level else
+                  state.memory.borrow({name: str(spec["alias"]) for name, spec in array_arguments.items()}))
+        memory.initialize_locals(self.procedure_local_arrays.get(region_id))
         saved = getattr(state, "_uhir_frame_stack", [])
-        saved.append((dict(state.env), dict(state.value_types)))
+        # Keep the root's final local objects visible in the returned state.
+        # Nested calls restore names while retaining writes to borrowed slots.
+        saved.append((dict(state.env), dict(state.value_types), None if top_level else state.memory))
         setattr(state, "_uhir_frame_stack", saved)
 
         state.env = dict(self.global_scalars)
         state.value_types = dict(self.global_scalar_types)
+        state.memory = memory
         for name, value in scalar_arguments.items():
             type_hint = self._param_type(region_id, name)
             state.bind_scalar(name, normalize_int(value, type_hint), type_hint)
-        if array_arguments:
-            state.memory.initialize(array_arguments)
-
     def _pop_frame(self, state: ExecutionState) -> None:
         stack = getattr(state, "_uhir_frame_stack", None)
         if not stack:
             return
-        env, value_types = stack.pop()
+        env, value_types, memory = stack.pop()
         state.env = env
         state.value_types = value_types
+        if memory is not None:
+            state.memory = memory
 
     def _param_type(self, region_id: str, name: str) -> Any | None:
         for param in self.procedure_params.get(region_id, ()):
@@ -787,6 +826,7 @@ class UHIRInterpreter:
     def _infer_procedure_params(self, region: UHIRRegion) -> tuple[_ProcedureParam, ...]:
         produced = {node.id for node in region.nodes}
         produced.update(mapping.source_id for mapping in region.mappings)
+        produced.update(self.procedure_local_arrays.get(region.id, ()))
         ordered: list[_ProcedureParam] = []
         seen: set[str] = set()
 

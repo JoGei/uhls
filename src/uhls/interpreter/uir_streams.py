@@ -15,7 +15,6 @@ from uhls.middleend.uir.streams import resolve_stream_endpoint
 from uhls.middleend.uir.types import normalize_scalar_type
 
 from .eval import normalize_int
-from .memory import ArrayMemory
 from .runtime import ExecutionResult, ExecutionState, InterpreterError
 
 
@@ -194,7 +193,7 @@ class CooperativeUIR:
         identities = [(id(endpoint.fifo), endpoint.direction) for endpoint in endpoints.values()]
         if len(set(identities)) != len(identities):
             raise InterpreterError("stream endpoint arguments must not alias the same direction")
-        state.memory.initialize(getattr(function, "local_arrays", None))
+        state.memory.initialize_locals(getattr(function, "local_arrays", None))
         number = len(self.activations)
         owned = {}
         for name, spec in getattr(function, "local_streams", {}).items():
@@ -238,8 +237,7 @@ class CooperativeUIR:
             raise InterpreterError("lowered param/call pseudo-ops are unsupported in cooperative execution")
         if len(op.operands) != len(callee.params):
             raise InterpreterError(f"{op.opcode} '{callee.name}' has mismatched argument count")
-        values, endpoints = {}, {}
-        memory = ArrayMemory()
+        values, endpoints, arrays = {}, {}, {}
         for formal, actual in zip(callee.params, op.operands, strict=True):
             type_ = normalize_type(formal.type)
             name = actual if isinstance(actual, str) else getattr(actual, "name", None)
@@ -251,10 +249,10 @@ class CooperativeUIR:
             elif isinstance(type_, ArrayType):
                 if not parent.state.memory.has(name):
                     raise InterpreterError(f"array argument '{name}' is not bound in memory")
-                memory.arrays[formal.name] = parent.state.memory.arrays[name]
+                arrays[formal.name] = name
             else:
                 values[formal.name] = self.engine._resolve_operand(actual, parent.state)
-        child_state = ExecutionState(memory=memory, trace_enabled=parent.state.trace_enabled,
+        child_state = ExecutionState(memory=parent.state.memory.borrow(arrays), trace_enabled=parent.state.trace_enabled,
                                      trace=parent.state.trace, stdout=parent.state.stdout,
                                      stream_transfers=parent.state.stream_transfers, steps=self.steps)
         invocation = _Invocation(callee, values, endpoints, child_state)

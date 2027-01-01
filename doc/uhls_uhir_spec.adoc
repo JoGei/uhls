@@ -540,8 +540,34 @@ ordered lists and must have equal lengths. The modular scheduler accepts
 integer scalar, whole-array memref, and directional `istream<T>` / `ostream<T>`
 parameters, and scalar or `void` return types; canonical source µIR currently
 requires scalar function returns, so void signatures are available only in
-handwritten or generated hardware artifacts. A nonempty `local_arrays` list
-preserves local-memory presence for an explicit unsupported-profile diagnostic.
+handwritten or generated hardware artifacts.
+
+A procedure source may carry `local_arrays` as a canonical JSON object string,
+with sorted keys and no whitespace, for example
+`{"scratch":{"element_type":"i32","size":4}}`. Each entry declares one fixed,
+one-dimensional array owned by that procedure instance. `size` is an integer in
+`1..0xffffffff`, matching the current 32-bit addressed-memory profile, and
+`element_type` is a byte-sized integer type. These are the only
+declaration fields: initialization is expressed by source stores, not hidden
+`fill` or `data` metadata. The former name-only list lacks the required type and
+extent and must be resequenced before modular synthesis.
+
+Local names cannot collide with parameters, scalar producers, constants or local
+FIFOs. Within the owning procedure and its control regions, `scratch` has semantic
+type `memref<i32,4>` and may be the base of a load/store or a whole-array argument
+to a blocking call. It is not a scalar SSA value. Its identity and aliasing are
+preserved through calls; it is not copied into a callee. Locals do not become
+source `params` or top-level memory arguments. The linker supplies private object
+selectors and one storage object per owning physical instance.
+
+Physical storage may be reused across invocations, but each activation has a fresh
+logical lifetime: local element contents are undefined until written during that
+activation. Reading an unwritten element does not imply a trap or make the whole
+program's behavior undefined. Neither reset nor admission implicitly initializes
+every RAM word.
+Forked memory borrowers and exporting functions that own local arrays are outside
+this first local-array profile. Saved stages preserve and validate the complete
+declarations rather than inferring them from names or individual accesses.
 
 Memory elements must be integer multiples of eight bits. Memory operations
 retain `memory_type=<element-type>`, use `class=CTRL timing=memory`, and occupy

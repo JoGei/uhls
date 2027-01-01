@@ -1,0 +1,108 @@
+= Instance-owned local arrays
+
+`local_arrays.c` exercises runtime indexing and whole-array borrowing through
+ordinary blocking calls. Its top `local_arrays(seed, index)` owns `scratch`
+and `tail`. `local_left` and `local_right` each own a different array named
+`scratch`, and both call the shared `local_touch` helper. The top invokes
+`local_left` twice with different arguments. The helper is also called with
+aliased `scratch/scratch` parameters and distinct `scratch/tail` parameters;
+its final read must observe an aliased write and must not observe a write to
+a different object.
+
+The top's bare `scratch` declaration does not initialize its storage. Four
+explicit assignments define all elements before any read. The partial `tail`
+initializer occurs after the first helper call and reads its updated value;
+the omitted elements are initialized by explicit zero stores. `local_left`
+also uses a partial initializer. Each physical array belongs to its declaring
+function instance, and repeated calls reuse that storage. Logical invocation
+contents remain undefined until written. Neither admission nor reset implicitly
+clears the array, and this regression never relies on residual contents.
+Undefined contents do not make the entire program's behavior undefined or
+permit dropping its otherwise observable effects.
+
+All elements are `u32`, including wraparound payloads. Runtime indices are
+restricted to `0..3`; out-of-bounds indexing is not a supported behavior.
+The source `main` checks eight fixed vectors. It is a software testbench and
+is excluded by `seq --top local_arrays`.
+
+From the repository root:
+
+[source,bash]
+----
+export UHLS_ROOT="$PWD"
+mkdir -p local_arrays_build
+./uhls parse test/regression/local_arrays/local_arrays.c -o local_arrays_build/input.uir
+./uhls run local_arrays_build/input.uir --function main
+./uhls seq local_arrays_build/input.uir --top local_arrays -o local_arrays_build/seq.uhir
+./uhls alloc local_arrays_build/seq.uhir -exg src/uhls/backend/hls/impl/generic/gen.uhlslib.json -o local_arrays_build/alloc.uhir
+./uhls sched local_arrays_build/alloc.uhir --algo asap -o local_arrays_build/sched.uhir
+./uhls bind local_arrays_build/sched.uhir -o local_arrays_build/bind.uhir
+./uhls fsm local_arrays_build/bind.uhir -o local_arrays_build/fsm.uhir
+./uhls glue local_arrays_build/fsm.uhir -o local_arrays_build/design.uglir
+./uhls rtl local_arrays_build/design.uglir --hdl verilog -o local_arrays_build/design.v
+----
+
+The bare top has scalar invocation arguments and a scalar result; these local
+arrays do not add external memory ports. To execute the same testbench against
+RTL, wrap the top with OBI and use the existing Verilator runner:
+
+[source,bash]
+----
+./uhls glue local_arrays_build/fsm.uhir --wrap=slave --protocol=obi -o local_arrays_build/obi.uglir
+./uhls run local_arrays_build/input.uir --function main --backend=verilator --uglir local_arrays_build/obi.uglir
+----
+
+The expected banner is `local_arrays: all checks passed` and the testbench
+return value is `0`. The CLI prints this return value; it does not use it as
+the process exit status. The wrapped runner resets between invocations, so this
+workflow alone does not establish continuous reset/stall behavior.
+
+For ALAP, reuse the allocation artifact and replace the scheduling command
+with `--algo alap --sgu_latency_max asap+2`, then rerun the dependent stages.
+
+The source/interpreter checks run with:
+
+[source,bash]
+----
+PYTHONPATH=src .venv/bin/python -m unittest -v test.regression.test_local_arrays
+----
+
+They check canonical µIR round trips, fixed and reproducibly randomized vectors,
+aliasing and distinct owners, declaration-position initialization, omitted-element
+zero stores, repeated initialization inside a retained loop, and the absence
+of initializer stores for a bare declaration. These checks do not prove physical
+storage reuse or arbitrary uninitialized values.
+
+The saved-stage contracts and hardware checks run separately:
+
+[source,bash]
+----
+PYTHONPATH=src .venv/bin/python -m unittest -v test.backend.test_local_array_contracts test.backend.test_local_arrays
+----
+
+The contract suite checks complete typed ownership metadata across the saved
+stages, alias-preserving blocking calls, local types in branches and loop bodies,
+and rejection of malformed metadata, incompatible bindings, and concurrent
+memory borrowing. The hardware suite checks one physical object per local
+declaration within its owning instance,
+no top-level memory ports for locals, source-built and imported shared helpers,
+repeated invocations, response stalls, reset/restart, and both synchronous
+reset polarities. Its direct memory test exercises byte enables and held
+responses; its Yosys check confirms an inferred memory with unspecified initial
+contents and no reset of the stored words. Verilator, a C++ compiler, and Yosys
+must be available to execute all of these hardware checks.
+Additional RTL cases route external and local arrays through one shared helper
+under both OBI and Wishbone wrappers, and execute `u8`/`u16` initializers inside
+retained branches and loops, including zero and repeated iterations.
+
+An imported ordinary helper may borrow a local array through its existing
+memory-parameter contract. Exporting a function that owns local arrays,
+concurrent array borrowing through `fork`, pointer arithmetic, subviews, dynamic
+allocation, and pipelined invocations are outside this increment. Existing
+stream synthesis restrictions still apply. Local-array extents are limited to
+`1..0xffffffff` elements by `u32` addressing. The current SPIN hierarchy extractor
+explicitly rejects local-array owners, including mixed local/external memory;
+the RTL/interpreter support does not extend its finite proof model. The related
+xref:../modular_memory/README.adoc[addressed-memory regression] covers external
+array interfaces, and xref:../../../doc/uhls_modular_synth_spec.adoc[the modular
+specification] defines local storage ownership and acceptance gate A23.

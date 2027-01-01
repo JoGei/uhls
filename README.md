@@ -213,8 +213,12 @@ separate memory request/response handshakes, including same-cycle completion.
 The [modular library regression case](test/regression/modular_library/README.adoc)
 exports a loop-and-memory helper, compiles callers without its body, and links independently
 exported callers to one shared helper. Run its build and software/RTL checks with
-`./test/regression/modular_library/run.sh`. Local arrays and pipelined invocation
-are outside this profile. Scheduling diagnoses unsupported constructs. Inlining and unrolling
+`./test/regression/modular_library/run.sh`. The
+[local arrays regression](test/regression/local_arrays/README.adoc) adds fixed
+one-dimensional instance-owned storage, explicit initialization, runtime indexing,
+and borrowing by ordinary source-built or imported helpers. Exporting functions
+that own local arrays and pipelined invocation remain unsupported. Scheduling
+diagnoses unsupported constructs. Inlining and unrolling
 are explicit source transformations, and `bind --flatten` is reserved for old
 static artifacts. See the [modular synthesis specification](doc/uhls_modular_synth_spec.adoc)
 for the broader requirements and acceptance goals.
@@ -287,7 +291,7 @@ a runnable example and the supported scope.
 
 ## release verification
 
-With SPIN, Verilator, GNU Make and C/C++ tools available, run:
+With SPIN, Verilator, Yosys, GNU Make and C/C++ tools available, run:
 
 ```bash
 python3 scripts/release_check.py

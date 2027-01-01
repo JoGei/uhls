@@ -28,6 +28,10 @@ stages. It supports:
 * Handshaked addressed loads/stores, one outstanding transaction per physical
   memory port, same-edge memory completion, and conservative effect ordering
   through shared or aliased array arguments.
+* Fixed-size local integer arrays owned by their declaring function instance,
+  runtime indexing, and whole-array borrowing through ordinary blocking calls.
+  Source initializer stores define invocation contents; admission and reset
+  do not clear local storage.
 * Local ASAP/ALAP schedules, dedicated operation resources and result storage,
   generated module hierarchies, and optional registered call buffers for
   stream-free hierarchies.
@@ -42,7 +46,7 @@ stages. It supports:
   Generated leaf consumers and transforms support separate compilation.
 
 Unsupported synthesis inputs include recursion, indirect calls, noncanonical
-control, kernel-local arrays, arbitrary pointer arithmetic, and multi-clock
+control, arbitrary pointer arithmetic, and multi-clock
 composition. Loop-body exits, early/multiple returns, additional latches, and
 irreducible control are rejected; they are not planned control extensions.
 Pipelined invocations and overlapping loop iterations are not implemented.
@@ -60,9 +64,10 @@ The proof does not establish payload arithmetic, memory contents, arbitrary
 RTL equivalence, reset/restart correctness, or termination of every modular
 program. Interpreter and RTL regressions check those distinct behaviors within
 their tested cases. Unknown, unsupported, or incomplete searches are not proofs.
+The current SPIN hierarchy extractor explicitly rejects procedures owning local
+arrays, including mixed local/external memory, until private storage is modeled.
 
-Capacity-one modular synthesis is the v0.1.0 contract. Local arrays and
-pipelined invocation are not release prerequisites. Pipelined in-order
+Capacity-one modular synthesis is the v0.1.0 contract. Pipelined in-order
 invocation remains a required future profile with the additional P1-P5 gates
 below; broader stream requirements remain separate from the implemented
 profiles. No area, clock-frequency, latency, or throughput target is claimed
@@ -127,7 +132,7 @@ shared routing, aliases, nested loops and reset.
 The executable profile supports scalar and whole-array parameters, nested and
 sequential branches and loops, scalar merges, addressed loads/stores, and acyclic
 direct calls. Source synthesis selects the
-modular profile by default; unsupported retained control or local memory is diagnosed,
+modular profile by default; unsupported retained control or storage shapes are diagnosed,
 without a flattening
 fallback. Saved artifacts without the callable signature marker retain their
 legacy interpretation. This compatibility path is not a source synthesis mode.
@@ -199,8 +204,8 @@ For `A`, the exposed bundle is `mem_A_req_valid/req_ready`,
 `mem_A_resp_valid/resp_ready`, `mem_A_addr`, `mem_A_write`, `mem_A_wdata`,
 `mem_A_be`, and `mem_A_rdata`. Addresses are unsigned 32-bit element indices;
 source indices must be integers no wider than 32 bits. Elements are byte-sized
-integers and each typed access enables all its bytes. Local arrays, arbitrary
-pointer expressions, and differently typed views of the same memory are
+integers and each typed access enables all its bytes. Arbitrary
+pointer expressions and differently typed views of the same memory are
 unsupported. Existing OBI/Wishbone slave wrappers adapt 32-bit elements to
 wrapper-owned RAM and exclude host memory accesses while the accelerator is
 active; bare channels also support other byte-sized element widths.
@@ -250,7 +255,7 @@ source bodies, compare linked and whole-source results, and apply the existing
 memory delay/reset/alias tests to imported loop-and-memory units. CLI coverage
 checks library provenance across different output directories for every stage.
 
-Local arrays and pipelined invocation are outside the v0.1.0 modular profile.
+Pipelined invocation is outside the v0.1.0 modular profile.
 Callable v1
 supports generated Verilog units with unknown external timing; arbitrary foreign
 HDL contracts and dependencies requiring include search paths are outside the
@@ -403,14 +408,36 @@ or exceptions. Source or imported IR outside the canonical control contract
 receives an unsupported-shape diagnostic; synthesis must not silently reinterpret
 an early return as loop completion.
 
-Kernel-local array storage is outside the v0.1.0 synthesis profile,
-although µC/µIR can represent it and software testbenches use it. A reachable
-hardware function declaring such storage must receive a precise diagnostic;
-testbench arrays passed as top-level memory arguments remain supported. Adding
-kernel-local arrays requires instance-owned storage, source-defined per-call
-initialization, and lifetime/routing rules when a child receives that storage.
-Global variables and static locals remain excluded by the base language; reusing a function must
-not accidentally introduce persistent invocation-local state.
+Local arrays have fixed one-dimensional extents of `1..0xffffffff` elements,
+limited by `u32` addressing, and byte-sized integer elements.
+Each declaration belongs to one physical function instance, regardless
+of its number of call sites. Runtime element indexing and ordinary blocking
+child calls are supported. Locals remain internal memory objects; they are not
+additional host memory windows or external memory ports. Every executed index
+must be within the declared bounds; this profile gives no result or completion
+guarantee for an invalid access.
+
+The physical storage is reused, but the logical contents of each invocation are
+undefined until written by that invocation. Admission and reset MUST NOT imply
+zero filling or restoring earlier contents. µC brace initializers lower to
+explicit stores at the declaration's actual control-flow position, including
+zero stores for omitted elements. Those stores execute whenever the declaration
+is reached, including repeated loop entries. A bare local declaration performs
+no writes. Tests must not infer defined source values from residual storage.
+Undefined contents do not authorize treating the entire program as undefined
+or deleting its otherwise required effects.
+
+Whole-array arguments borrow the declaring instance's object until the blocking
+call returns. Aliased parameters and nested forwarding select that same object;
+calls MUST NOT copy storage or allocate another array. Distinct owners with the
+same local name have distinct objects. An imported helper may borrow a local
+through its ordinary memory-parameter contract. Concurrent array borrowing
+through `fork` and exporting a function that owns local arrays are unsupported
+in this increment. Global variables, static locals, pointers, subviews, and
+dynamic allocation remain excluded. Reusing an instance must not introduce
+persistent source-level invocation state.
+These additions do not broaden the separately validated stream synthesis or
+finite stream proof profiles.
 
 Physical synthesis may later flatten modules. Hierarchy acceptance applies to
 µglIR, emitted RTL, and a hierarchy-preserving elaboration check before such
@@ -1260,6 +1287,10 @@ service-component definitions and copies their HDL assets without embedding
 callee instances in caller RTL. The linker resolves one implementation per
 reachable symbol and creates one physical instance under the composition.
 Local loop and branch controllers remain inside their function module.
+The current exporter rejects functions that own local arrays: callable-v1 has
+no relocatable private-array ownership field. A separately compiled helper
+whose storage is supplied through memory parameters may still borrow an array
+owned by its source-built caller.
 
 The bounded leaf extensions support exporting a standalone consumer or
 two-reader/one-writer transform and importing it into a parent that owns local
@@ -1357,7 +1388,7 @@ required for correctness or occur silently on an unsupported modular input.
 == Acceptance criteria
 
 The capacity-one contract requires functional behavior, physical reuse, and
-protocol behavior to be demonstrated together. A1-A22 define regression
+protocol behavior to be demonstrated together. A1-A23 define regression
 requirements; each test report records the scenarios and configurations checked.
 Textual IR tests alone are insufficient, and this specification is not a blanket
 claim that every possible configuration passes. Timing specialization and
@@ -1375,7 +1406,8 @@ routing; no whole-body call-site clones from `seq` through RTL. Repeat with
 separately packaged parents exposing the common helper service; linking must
 retain one physical helper instance, not merely one HDL definition.
 |A3 |Call inside a loop; callee itself contains a nested call and loop
-|Retained hierarchy is visible through every stage; each activation reinitializes local state;
+|Retained hierarchy is visible through every stage; each activation restarts
+its control and executes source-defined value initialization;
 results agree with the source/µIR reference for several invocation sequences.
 |A4 |Retained, non-foldable loop with static trip counts 4 and 1024,
 plus runtime bounds 0, 1, and several values
@@ -1488,6 +1520,17 @@ buffers; compare completed invocation traces and account for requests and
 responses held between each router and callee. This gate covers scalar callable
 composition; it does not establish FIFO/ordered-stream semantics or pipelined
 invocation.
+|A23 |Instance-owned local arrays and blocking borrowed access
+|Compare interpreter and RTL results with runtime indices, partial initializers,
+and explicit writes to otherwise uninitialized objects. Observe initializer
+stores at the declaration's actual execution point, including omitted-element
+zero stores and repeated declaration execution. Repeated calls reuse one storage
+object per declaration within its owning instance; same-named locals in different owners remain
+distinct. Exercise shared and imported helpers, aliased formal parameters,
+repeated invocations, stalled results, and reset followed by reinitialization.
+Check that bare declarations and reset introduce no implicit array-clearing
+stores, and that locals do not become top-level memory ports. Diagnose
+unsupported storage shapes, concurrent borrowing, and export of local owners.
 |===
 
 === Timing-analysis acceptance
@@ -1522,7 +1565,7 @@ of invalid static control. A17 continues to apply to default generic callers.
 
 === Future pipelined-invocation acceptance
 
-The unimplemented pipelined profile is complete only after A1-A22 are adapted
+The unimplemented pipelined profile is complete only after A1-A23 are adapted
 to its declared capacity (A7's admission restriction remains specific to the
 capacity-one profile) and the following additional tests pass:
 
@@ -1618,8 +1661,8 @@ Other extensions require explicit contracts and separate validation:
 
 * Cross-boundary static timing specialization, including T3 revalidation when
   component timing, routing, capacity or buffering changes.
-* Kernel-local arrays with instance-owned storage, per-activation initialization,
-  and lifetime/routing rules when a child receives that storage.
+* Exportable private-array ownership and concurrent memory borrowing, beyond
+  the current instance-owned storage and ordinary blocking-call profile.
 * Broader stream regions, stream services and pipeline models defined in
   xref:uhls_stream_io_spec.adoc[the stream-I/O specification], including S1-S8.
 * Resource-sharing and physical optimizations with measured performance and

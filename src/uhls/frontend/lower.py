@@ -109,9 +109,19 @@ class _FunctionLowerer:
                 return current
             if statement.type.array_size is not None and isinstance(statement.init, ast.ArrayLiteral):
                 array_name = self.resolve_array_name(statement.name)
+                array_type = lowerable_type(statement.type)
+                assert isinstance(array_type, ArrayType)
                 for index, element in enumerate(statement.init.elements):
                     value = self.lower_expr(element, current)
+                    value = self.coerce_value(value, array_type.element_type, current)
                     current.instructions.append(StoreOp(array_name, Literal(index, "i32"), value))
+                # Brace initialization covers the complete object each time the
+                # declaration executes, including inside a loop or branch.
+                # A bare local declaration itself does not initialize storage.
+                for index in range(len(statement.init.elements), statement.type.array_size):
+                    current.instructions.append(
+                        StoreOp(array_name, Literal(index, "i32"), Literal(0, array_type.element_type))
+                    )
             return current
 
         if isinstance(statement, ast.Assign):
@@ -122,6 +132,9 @@ class _FunctionLowerer:
         if isinstance(statement, ast.ArrayAssign):
             index = self.lower_expr(statement.index, current)
             value = self.lower_expr(statement.value, current)
+            array_type = self.info.symbols[statement.target]
+            assert isinstance(array_type, ArrayType)
+            value = self.coerce_value(value, array_type.element_type, current)
             current.instructions.append(StoreOp(self.resolve_array_name(statement.target), index, value))
             return current
 

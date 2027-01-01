@@ -10,7 +10,7 @@ from math import ceil, log2
 from uhls.backend.hls.callable_imports import imported_contract
 
 from uhls.backend.hls.streams import endpoint_types, local_streams, stream_endpoint, stream_type
-from uhls.backend.hls.memory import MEM_CONTEXT_TYPE, memory_element_type
+from uhls.backend.hls.memory import MEM_CONTEXT_TYPE, local_arrays, memory_element_type
 from uhls.backend.hls.sched.hierarchy import validate_modular_profile
 from uhls.backend.hls.sched.regions import procedure_regions
 from uhls.backend.hls.sched.timing_contracts import validate_modular_composition_timing
@@ -52,6 +52,10 @@ def lower_function_definitions(design: UHIRDesign, component_library=None) -> di
             for name, type_name in zip(signature.get("params", ()), signature.get("param_types", ()), strict=True)
             if stream_type(type_name) is None
         ]
+        # Composition assigns stable object identities to instance-owned arrays.
+        # These hidden selectors are not callable arguments or public ports.
+        local.inputs.extend(UHIRPort("input", name, MEM_CONTEXT_TYPE)
+                            for name in local_arrays(signature))
         return_type = signature.get("return_type", "void")
         if return_type != "void":
             local.outputs = [UHIRPort("output", "result", return_type)]

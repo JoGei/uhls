@@ -167,6 +167,25 @@ def _inline_call_site(
         terminator=deepcopy(block.terminator),
     )
 
+    # The original outgoing edges now leave the continuation. Its successors'
+    # phis must select the same values on those renamed predecessor edges,
+    # including a loop backedge or either arm of a conditional terminator.
+    successors: set[str] = set()
+    if isinstance(continuation.terminator, BranchOp):
+        successors.add(continuation.terminator.target)
+    elif isinstance(continuation.terminator, CondBranchOp):
+        successors.update((continuation.terminator.true_target, continuation.terminator.false_target))
+    for successor in function.blocks:
+        if successor.label not in successors:
+            continue
+        for instruction in successor.instructions:
+            if not isinstance(instruction, PhiOp):
+                break
+            instruction.incoming = [
+                replace(incoming, pred=continuation.label) if incoming.pred == block.label else incoming
+                for incoming in instruction.incoming
+            ]
+
     block.instructions = block.instructions[:instruction_index]
     block.terminator = BranchOp(f"{prefix}_{callee.entry}")
 

@@ -262,15 +262,12 @@ class ModularSchedulingTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     lower_fsm_to_uglir(malformed)
 
-    def test_rejects_local_memory_profiles(self):
-        for source in (
-            "int32_t top(int32_t x) { int32_t a[2]; return x; }",
-        ):
-            with self.subTest(source=source):
-                module = lower_source_to_uir(source)
-                allocated = lower_seq_to_alloc(lower_module_to_seq(module, top="top"), executability_graph=dummy_executability_graph())
-                with self.assertRaisesRegex(ValueError, "modular scalar"):
-                    lower_alloc_to_sched(allocated)
+    def test_unused_local_array_keeps_the_modular_profile(self):
+        module = lower_source_to_uir("int32_t top(int32_t x) { int32_t a[2]; return x; }")
+        allocated = lower_seq_to_alloc(lower_module_to_seq(module, top="top"), executability_graph=dummy_executability_graph())
+        scheduled = lower_alloc_to_sched(allocated)
+        self.assertEqual(scheduled.schedule.kind, "modular")
+        self.assertIn("local_arrays", _source(scheduled.get_region("proc_top")).attributes)
 
     def test_legacy_alloc_without_interface_retains_legacy_scheduler(self):
         allocated = _allocate([_function("top", [BinaryOp("add", "y", "i32", "x", 1)], "y")])

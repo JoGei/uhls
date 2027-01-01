@@ -3006,7 +3006,7 @@ def _make_uhir_run_call_hook(design):
         if callee_name != design_name:
             return None
         child_state = ExecutionState(
-            memory=state.memory,
+            memory=state.memory.borrow({name: str(spec["alias"]) for name, spec in array_arguments.items()}),
             trace_enabled=state.trace_enabled,
             trace=state.trace,
             stdout=state.stdout,
@@ -3015,7 +3015,6 @@ def _make_uhir_run_call_hook(design):
         child_result = run_uhir(
             design,
             arguments=scalar_arguments,
-            arrays=array_arguments,
             function_name=callee_name,
             trace=state.trace_enabled,
             state=child_state,

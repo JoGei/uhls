@@ -454,7 +454,8 @@ def _pack_to_wishbone(signal: str, type_hint: str) -> str:
     if width >= 32:
         return signal if width == 32 else f"{signal}[31:0]"
     if signed:
-        return f"{{{{{32 - width}{{{signal}[{width - 1}]}}}}, {signal}}}"
+        sign_bit = signal if width == 1 else f"{signal}[{width - 1}]"
+        return f"{{{{{32 - width}{{{sign_bit}}}}}, {signal}}}"
     return f"{{0:u{32 - width}, {signal}}}"
 
 

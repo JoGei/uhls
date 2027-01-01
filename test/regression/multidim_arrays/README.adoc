@@ -1,0 +1,109 @@
+= Fixed multidimensional array regression
+
+`multidim_arrays.c` exercises two `uint16_t[2][3]` local objects, nested and
+brace-elided partial initializers, and dynamic indices of different widths.
+The parent passes its arrays to one shared helper twice: first with aliased
+arguments, then with distinct objects. An independent nested-list reference
+checks every coordinate, narrow-element overflow, and repeated invocations.
+
+The source regression also checks signed three-dimensional initialization,
+initializer stores repeated inside a loop, and a `uint32_t[2][257]` external
+parameter. The large stride makes a `uint8_t` row index produce addresses above
+255, checking that address arithmetic widens before multiplication. The host
+supplies and receives a flat row-major list of 514 elements.
+
+`nested_loops.c` exercises canonical row/column loops with runtime trip counts
+over two `uint16_t[2][3]` local matrices. Every iteration invokes one shared
+helper twice, first with aliased arguments and then with distinct objects.
+The parent copies all twelve elements to an observable output array. An
+independent nested-list reference checks each element and the return value,
+including zero, partial, and full loop extents, narrow-element wrapping, and
+repeated invocations. RTL checks use ASAP/binary and ALAP/one-hot configurations,
+stall memory requests and acknowledgements, allow immediate acknowledgements,
+hold the top-level response under backpressure, and reset pending work. Structural
+checks require both call sites to reuse one helper instance.
+
+To inspect the generated artifacts, run from the repository root:
+
+[source,bash]
+----
+export UHLS_ROOT="$PWD"
+mkdir -p multidim_arrays_build
+./uhls parse test/regression/multidim_arrays/multidim_arrays.c -o multidim_arrays_build/input.uir
+./uhls run multidim_arrays_build/input.uir --function multidim_arrays --arg seed_0=7 --arg row_0=1 --arg column_0=2
+./uhls seq multidim_arrays_build/input.uir --top multidim_arrays -o multidim_arrays_build/seq.uhir
+./uhls alloc multidim_arrays_build/seq.uhir -exg src/uhls/backend/hls/impl/generic/gen.uhlslib.json -o multidim_arrays_build/alloc.uhir
+./uhls sched multidim_arrays_build/alloc.uhir --algo asap -o multidim_arrays_build/sched.uhir
+./uhls bind multidim_arrays_build/sched.uhir -o multidim_arrays_build/bind.uhir
+./uhls fsm multidim_arrays_build/bind.uhir -o multidim_arrays_build/fsm.uhir
+./uhls glue multidim_arrays_build/fsm.uhir -o multidim_arrays_build/design.uglir
+./uhls rtl multidim_arrays_build/design.uglir --hdl verilog -o multidim_arrays_build/design.v
+./uhls glue multidim_arrays_build/fsm.uhir --wrap=slave --protocol=obi -o multidim_arrays_build/obi.uglir
+./uhls run multidim_arrays_build/input.uir --function multidim_arrays --arg seed_0=7 --arg row_0=1 --arg column_0=2 --backend=verilator --uglir multidim_arrays_build/obi.uglir
+----
+
+Both invocations print `119`. µIR declares the two local objects as `u16[6]`
+and the child parameters as flat six-element arrays. In RTL the local storage
+stays inside the parent hierarchy; it adds no external memory interface.
+
+Run the reference checks from the repository root:
+
+[source,bash]
+----
+PYTHONPATH=src:. .venv/bin/python -m unittest test.frontend.test_multidim_arrays test.regression.test_multidim_arrays -v
+----
+
+Run the saved-stage and RTL checks with Verilator and a C++ compiler installed:
+
+[source,bash]
+----
+PYTHONPATH=src:. .venv/bin/python -m unittest test.backend.test_multidim_arrays -v
+----
+
+The hardware tests build both ASAP/binary and ALAP/one-hot configurations.
+They compare local-array results against the reference, hold responses under
+backpressure, change input pins after admission, reset pending work, and restart
+the invocation. Separate OBI-wrapped builds check external-memory updates and
+the flattened host interface. The direct local-array builds also exercise both
+synchronous reset polarities.
+An additional RTL case combines Boolean row indices, signed column indices,
+three-dimensional local accesses, and nested casts of `257` through `uint8_t`.
+It checks both OBI and Wishbone wrappers and verifies that index widening
+preserves the preceding truncation to one.
+
+Source shapes are checked before lowering. Canonical µIR, saved hardware stages,
+and the memory protocol continue to use one-dimensional arrays with the product
+extent; no new multidimensional backend type is introduced. Explicit dimensions
+may be positive integer constant expressions using supported operators, casts,
+and compile-time `sizeof`. A positional initializer may infer only the outermost
+dimension of a local array, for example `uint16_t A[][3] = {{1}, {2, 3}};`.
+An empty initializer cannot infer a positive extent. Parameter dimensions and
+inner dimensions remain explicit; runtime variable-length arrays are valid C99
+but unsupported here. Constant bound evaluation diagnoses arithmetic overflow,
+division by zero, and invalid shifts.
+
+Statically known invalid access indices are diagnosed per dimension before
+flattening, including row spill such as `A[0][3]` for `A[2][3]`. Index expressions
+retain their scalar-width and cast semantics. Dynamic indices do not gain
+runtime guards or range proofs; valid indices remain the program's responsibility.
+Bounds diagnostics do not apply to unevaluated `sizeof` operands.
+
+`sizeof` returns a `u32` byte count without executing its operand. It supports
+scalar types/expressions, local arrays, fixed array type names, and partial array
+rows. A Boolean or 8-bit element occupies one byte, a 16-bit element two, and a
+32-bit element four. A bare array parameter query is rejected because the ABI
+has no decayed pointer-size meaning; `sizeof(P[0])` may query a parameter row.
+These type queries do not read storage or introduce row references.
+Expression sizes use µC typing without C implicit integer promotions:
+`sizeof((uint8_t)1 + (uint8_t)2)` is one, and every byte count must fit `u32`.
+An inferred object's full size is unavailable inside its initializer, so
+`uint32_t A[] = {sizeof(A)};` is rejected while
+`uint32_t A[] = {sizeof(A[0])};` is valid.
+In parameter bounds, size queries support types and earlier parameters;
+`sizeof(call())` is supported only in function bodies.
+
+This regression does not add subarray views, variable-length dimensions, concurrent memory borrowers,
+owned-array package export, or local-memory SPIN proofs. Global/static ownership
+and initialization/reset rules remain deferred. Intended future array references
+identify known objects or subarrays, not arbitrary external addresses or DMA;
+they are not part of this source/ABI increment.

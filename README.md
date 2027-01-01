@@ -216,9 +216,16 @@ exported callers to one shared helper. Run its build and software/RTL checks wit
 `./test/regression/modular_library/run.sh`. The
 [local arrays regression](test/regression/local_arrays/README.adoc) adds fixed
 one-dimensional instance-owned storage, explicit initialization, runtime indexing,
-and borrowing by ordinary source-built or imported helpers. Exporting functions
-that own local arrays and pipelined invocation remain unsupported. Scheduling
-diagnoses unsupported constructs. Inlining and unrolling
+and borrowing by ordinary source-built or imported helpers. The
+[multidimensional arrays regression](test/regression/multidim_arrays/README.adoc)
+covers fixed source shapes such as `uint16_t A[2][3]`, full-rank indexing, and
+positional initializers. Dimensions may use compile-time expressions; local
+initializers may infer the outermost extent, and `sizeof` produces a compile-time
+byte count. Runtime variable-length arrays remain unsupported.
+These lower row-major into the same flat µIR and memory
+ABI; source calls require matching shapes and host arrays remain flat.
+Exporting functions that own local arrays and pipelined invocation remain
+unsupported. Scheduling diagnoses unsupported constructs. Inlining and unrolling
 are explicit source transformations, and `bind --flatten` is reserved for old
 static artifacts. See the [modular synthesis specification](doc/uhls_modular_synth_spec.adoc)
 for the broader requirements and acceptance goals.

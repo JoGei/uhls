@@ -32,6 +32,10 @@ stages. It supports:
   runtime indexing, and whole-array borrowing through ordinary blocking calls.
   Source initializer stores define invocation contents; admission and reset
   do not clear local storage.
+* Fixed multidimensional µC arrays with constant-expression dimensions,
+  initializer-inferred outermost local extents, full-rank accesses, and row-major
+  lowering into the existing flat addressed-memory interfaces. Source calls
+  require matching element types and all dimensions.
 * Local ASAP/ALAP schedules, dedicated operation resources and result storage,
   generated module hierarchies, and optional registered call buffers for
   stream-free hierarchies.
@@ -199,6 +203,42 @@ storage. All memory effects use one conservative source-order dependency domain,
 including effects in calls, selected branches, loop headers, and iterations.
 Saved source nodes retain an `effect_order` trace; subsequent passes reconstruct
 dependencies from actual transitive effects, rather than trusting purity hints.
+
+Source array dimensions resolve to fixed positive integer constants before
+lowering. Supported integer operators, casts, and compile-time `sizeof` may
+appear in bounds; a local positional initializer may infer an omitted outermost
+dimension. Inner dimensions and parameter dimensions remain explicit, and an
+empty initializer cannot infer a positive extent. Bound evaluation diagnoses
+arithmetic overflow, division by zero, and invalid shift counts. Runtime
+variable-length arrays are valid C99 but outside this synthesis profile. Multidimensional
+objects flatten row-major to a single extent, and each full-rank access becomes
+one element index. The extent product must be at most `0xffffffff`; indices
+are widened to `u32` before stride arithmetic. Each source index must be within
+its own dimension's bounds. The frontend diagnoses statically known invalid
+indices before flattening, respecting the scalar widths and casts in the index
+expression. Unevaluated `sizeof` operands do not perform accesses and are exempt
+from these bounds diagnostics. No runtime dimension checks or loop-range proofs
+are inserted, and an in-range flat offset does not make an invalid source access
+supported.
+Source whole-array calls require exact element type, rank, and all extents.
+The µIR, backend and callable-package ABI retain only the flat extent: they add
+no shape metadata, transposition, pointer decay, subviews, runtime dimensions,
+or array copying. Host arrays remain flat row-major
+storage; nested host-array bindings are unsupported.
+
+`sizeof` is resolved in the frontend to a `u32` byte count without executing
+its operand: Boolean/8-bit elements use one byte, 16-bit elements two, and
+32-bit elements four. Local arrays, scalar expressions, array type names, and
+partially indexed rows may be queried. A bare array parameter is rejected
+because its C pointer-size meaning is absent from this ABI; a parameter row
+such as `sizeof(P[0])` retains a fixed subobject size. These queries neither
+allocate storage nor add memory transactions.
+The expression's inferred µC type determines its size without C implicit integer
+promotions, and the byte count must fit `u32`. An inferred local object's total
+size cannot be queried until its shape is complete; its known element or row
+type may still be queried inside the initializer.
+Parameter bounds support type and earlier-parameter size queries; `sizeof`
+with a function-call operand is currently supported only in function bodies.
 
 For `A`, the exposed bundle is `mem_A_req_valid/req_ready`,
 `mem_A_resp_valid/resp_ready`, `mem_A_addr`, `mem_A_write`, `mem_A_wdata`,
@@ -408,8 +448,10 @@ or exceptions. Source or imported IR outside the canonical control contract
 receives an unsupported-shape diagnostic; synthesis must not silently reinterpret
 an early return as loop completion.
 
-Local arrays have fixed one-dimensional extents of `1..0xffffffff` elements,
-limited by `u32` addressing, and byte-sized integer elements.
+Local arrays have flattened extents of `1..0xffffffff` elements, limited by
+`u32` addressing, and byte-sized integer elements. A multidimensional source
+declaration allocates one object with the product of its dimensions as its
+extent, not one storage object per row.
 Each declaration belongs to one physical function instance, regardless
 of its number of call sites. Runtime element indexing and ordinary blocking
 child calls are supported. Locals remain internal memory objects; they are not
@@ -421,8 +463,10 @@ The physical storage is reused, but the logical contents of each invocation are
 undefined until written by that invocation. Admission and reset MUST NOT imply
 zero filling or restoring earlier contents. µC brace initializers lower to
 explicit stores at the declaration's actual control-flow position, including
-zero stores for omitted elements. Those stores execute whenever the declaration
-is reached, including repeated loop entries. A bare local declaration performs
+zero stores for omitted elements in each nested subobject. Nested and
+brace-elided positional initializers use the source's row-major layout.
+Those stores execute whenever the declaration is reached, including repeated
+loop entries. A bare local declaration performs
 no writes. Tests must not infer defined source values from residual storage.
 Undefined contents do not authorize treating the entire program as undefined
 or deleting its otherwise required effects.
@@ -1244,7 +1288,8 @@ service signatures. The callable object contains these versioned fields:
 |`version`, `symbol`, `signature`
 |Version `1`, function identity, ordered parameter names/types, and return type.
 Memory parameters retain their semantic memref types while physical argument
-ports carry 32-bit object selectors.
+ports carry 32-bit object selectors. Multidimensional source types have already
+been flattened; the contract does not retain source rank or dimension metadata.
 |`protocol`
 |`uhls.req_resp` version `1`, capacity `1`, in-order registered function responses,
 clock `clk`, and synchronous reset `rst` with declared `active: hi` or `active: lo`.
@@ -1531,6 +1576,10 @@ repeated invocations, stalled results, and reset followed by reinitialization.
 Check that bare declarations and reset introduce no implicit array-clearing
 stores, and that locals do not become top-level memory ports. Diagnose
 unsupported storage shapes, concurrent borrowing, and export of local owners.
+For multidimensional source arrays, compare row-major offsets and positional
+initializer contents against an independent reference, including narrow index
+types and short nested initializers. Reject rank/extent mismatches and partial
+indexing before flattening; host and imported-helper checks use flat contents.
 |===
 
 === Timing-analysis acceptance
@@ -1663,6 +1712,10 @@ Other extensions require explicit contracts and separate validation:
   component timing, routing, capacity or buffering changes.
 * Exportable private-array ownership and concurrent memory borrowing, beyond
   the current instance-owned storage and ordinary blocking-call profile.
+* Global/static storage with explicit ownership, lifetime, and initialization/
+  reset rules. Future array references are intended to name known local/global
+  objects or subarrays, excluding arbitrary external addresses and DMA targets;
+  these references and subviews are not implemented by the current ABI.
 * Broader stream regions, stream services and pipeline models defined in
   xref:uhls_stream_io_spec.adoc[the stream-I/O specification], including S1-S8.
 * Resource-sharing and physical optimizations with measured performance and

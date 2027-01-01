@@ -75,8 +75,15 @@ Supported scalar types:
 
 Supported aggregate-like types:
 
-* fixed-size local arrays, for example `int32_t A[16];`
-* array parameters, for example `int32_t A[16]`
+* fixed-size local arrays, for example `int32_t A[16];` or `uint16_t A[2][3];`
+* fixed-size array parameters, for example `int32_t A[16]` or `uint16_t A[2][3]`
+
+Each explicit dimension must be a positive integer constant expression. A local
+array may omit only its outermost dimension when a positional initializer
+determines a positive extent, for example `uint16_t A[][3] = {{1}, {2, 3}};`.
+Inner dimensions and array-parameter dimensions must be explicit. Runtime-sized
+variable-length arrays are valid C99, but are unsupported by µC
+synthesis; all storage shapes must be fixed before lowering.
 
 Stream endpoint parameter types:
 
@@ -139,13 +146,44 @@ Allowed expression forms include:
 * typed integer literals
 * boolean literals
 * scalar variable references
-* array element reads, for example `A[i]`
+* array element reads with one index per dimension, for example `A[i]` or `A[i][j]`
 * parenthesized expressions
 * unary operations
 * binary operations
 * comparisons
 * statically named function calls
 * `uhls_stream_read(endpoint)` on a reader endpoint
+* compile-time `sizeof` of a supported type or unevaluated expression
+
+=== Compile-time size queries
+
+`sizeof` produces a `u32` byte count without evaluating its operand. `bool`,
+`int8_t`, and `uint8_t` occupy one byte; 16-bit integers occupy two bytes and
+32-bit integers four bytes. A fixed array's size is its element size multiplied
+by all extents. Supported queries include scalar expressions, local arrays,
+partially indexed array rows, and scalar or fixed-array type names:
+
+[source,c]
+----
+uint16_t A[2][3];
+uint32_t bytes = sizeof(A);              // 12
+uint32_t row_bytes = sizeof(A[0]);       // 6
+uint32_t element_bytes = sizeof(A[0][0]); // 2
+uint32_t type_bytes = sizeof(uint16_t[2][3]); // 12
+----
+
+These queries issue no array loads and do not read uninitialized contents.
+Operands are type-checked but never executed; even a scalar function call inside
+`sizeof` adds no executed call or call-graph dependency. The inferred µC type
+determines expression size, not full C integer promotions: for example,
+`sizeof((uint8_t)1 + (uint8_t)2)` is one byte. A byte count above `0xffffffff`
+is rejected rather than wrapped.
+In parameter-bound expressions, `sizeof` may query supported types or earlier
+parameters; function-call operands are supported only in function bodies.
+`sizeof` is the exception that permits partial indexing for a type query; it
+does not create a row reference or subview. For an array parameter `P[2][3]`,
+`sizeof(P[0])` is supported, but `sizeof(P)` is rejected. C would measure a
+decayed pointer in the latter case, and the µC ABI does not define pointer size.
 
 === Blocking stream access
 
@@ -341,12 +379,55 @@ Arrays are the only mutable memory objects in µC besides scalar variables.
 Rules:
 
 * all arrays have statically known element type
-* local arrays have a positive, statically known one-dimensional size
-* array accesses use explicit indices
+* explicit array dimensions are positive integer constant expressions
+* array accesses supply exactly one explicit index per dimension
 * indices are scalar integer expressions
-* each executed index must be within its array's bounds
+* each executed index must be within its corresponding dimension's bounds;
+  the caller/program is responsible for this, and no runtime checks are inserted
 * distinct local declarations denote distinct objects; passing the same object
   to multiple array parameters preserves aliasing
+
+Multidimensional arrays use row-major layout, with the final dimension varying
+fastest. `uint16_t A[2][3]` lowers to one six-element µIR object; `A[i][j]`
+becomes one access at element offset `i * 3 + j`. For more dimensions, each
+index is multiplied by the product of the following extents. Indices are
+widened to `u32` before stride multiplication and addition, so narrow index
+types do not truncate valid offsets. The dimension product must not exceed
+`0xffffffff`. An out-of-bounds dimension is unsupported even if the resulting
+flat offset happens to be within the object.
+
+The frontend rejects a statically known index outside its own dimension before
+flattening: for `A[2][3]`, `A[0][3]` is rejected even though flat offset three
+would address the next row. Diagnostics identify the object, dimension, index,
+and valid range. Index evaluation follows the expression's scalar widths and
+casts, including narrow integer wrapping; it does not propagate values through
+ordinary variables or prove loop ranges. Unknown indices remain the program's
+responsibility, and this conservative analysis does not diagnose every invalid
+access. Unevaluated `sizeof` operands are type-checked without these
+access diagnostics because they do not read or write storage.
+
+Dimension expressions may use integer literals, unary `-`, `~`, and `!`,
+supported arithmetic, bitwise, shift, and comparison operators, scalar casts,
+and compile-time `sizeof`. Ordinary variable names and executed calls are not
+constant bounds, even if a scalar variable was initialized from a literal.
+Constant evaluation rejects arithmetic overflow, division by zero, and shift
+counts below zero or at least the operand width. An omitted outermost local
+dimension is inferred by consuming its positional initializer
+using the explicit inner shape. Both `uint16_t A[][3] = {{1}, {2, 3}};` and
+`uint16_t A[][3] = {1, 2, 3, 4};` resolve to `[2][3]`. An empty initializer
+cannot infer a positive outer extent and is rejected. An omitted inner dimension
+or an omitted dimension without a local initializer is also rejected.
+The inferred object remains incomplete while its initializer is being checked:
+`uint32_t A[] = {sizeof(A)};` is rejected, whereas
+`uint32_t A[] = {sizeof(A[0])};` is valid because the element type is already known.
+
+An array argument must name the whole object. Source calls require the exact
+element type, rank, and extent of every dimension; equal total sizes alone do
+not make shapes compatible. There is no pointer decay, partial indexing to
+produce a row/subview, array copying, runtime variable-length
+array, or dynamic allocation. µIR and the hardware ABI retain only the flattened
+element count, not the source shape. Host memory bindings therefore supply flat
+row-major contents; nested host arrays and automatic transposition are unsupported.
 
 Local array declarations may have a brace initializer:
 
@@ -356,8 +437,20 @@ uint32_t scratch[4] = {seed, 7};
 ----
 
 This initializes the first two elements from the supplied expressions and the
-remaining two to zero. Initialization lowers to ordinary µIR stores at the
-declaration's control-flow position, and executes each time that declaration
+remaining two to zero. Multidimensional initialization supports nested or
+brace-elided positional lists:
+
+[source,c]
+----
+uint16_t rows[2][3] = {{1}, {2, 3}};
+uint16_t flat[2][3] = {1, 2, 3, 4};
+----
+
+The row-major contents are `{1, 0, 0, 2, 3, 0}` and
+`{1, 2, 3, 4, 0, 0}` respectively. Closing a subobject's initializer zero-fills
+its omitted elements before the next subobject begins. Initialization lowers
+to ordinary µIR stores at the declaration's control-flow position, and
+executes each time that declaration
 is reached. A declaration inside a loop therefore reinitializes the array on
 each execution; initialization is not moved to function entry or reset.
 
@@ -371,14 +464,22 @@ blanket undefined program behavior or permit discarding observable effects.
 Modular synthesis allocates one physical array per local declaration within its
 owning function instance, reused across capacity-one invocations. The implemented
 local-array profile limits the extent to `1..0xffffffff` elements because its
-addressing uses `u32`. It uses byte-sized integer elements, runtime indices, and whole-array borrowing
-through ordinary blocking calls, including supported imported helpers. Borrowing
+addressing uses `u32`; a multidimensional declaration uses the product of its
+dimensions as that extent. It uses byte-sized integer elements, runtime indices,
+and whole-array borrowing through ordinary blocking calls, including supported
+imported helpers. Borrowing
 preserves the original object; it does not allocate or copy an array per call.
 Concurrent array borrowing through `fork` is outside this synthesis profile.
 Exporting a callable that owns local arrays is also unsupported; see
 xref:uhls_modular_synth_spec.adoc[the modular synthesis specification].
 The current SPIN hierarchy extractor rejects procedures owning local arrays;
 this RTL/interpreter support does not extend the finite stream proof profile.
+
+Global arrays and static locals remain unsupported. Their future ownership,
+shared lifetime, and initialization/reset contract require a separate design.
+Future array references are intended to identify known local/global objects or
+their subarrays, not arbitrary external addresses or DMA targets. Such references
+and subviews are not implemented by the current whole-array calling convention.
 
 Recommended pedagogical restriction:
 

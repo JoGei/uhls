@@ -306,9 +306,8 @@ def _calls_body(model):
 
 
 class ModularBranchDiagnosticsTests(unittest.TestCase):
-    def test_local_memory_and_early_returns_remain_explicitly_unsupported(self):
+    def test_early_returns_remain_explicitly_unsupported(self):
         fixtures = (
-            ("int32_t top(int32_t x) { int32_t values[4]; return x; }", "local memory"),
             ("int32_t top(int32_t x) { if (x < 0) { return x; } return x + 1; }",
              "one final return|early return"),
         )

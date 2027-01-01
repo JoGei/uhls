@@ -222,7 +222,7 @@ def lower_structured_control_function(lowerer, function: Function):
     if function.name in lowerer.pure_functions:
         procedure.source.attributes["effects"] = "pure"
     if function.local_arrays:
-        procedure.source.attributes["local_arrays"] = tuple(sorted(function.local_arrays))
+        procedure.source.attributes["local_arrays"] = seq._local_arrays_metadata(function)
 
     def append(context: _Region, instruction):
         context.cursor, _ = lowerer._append_instructions(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from math import ceil, log2
 
-from ..memory import MEM_ADDRESS_TYPE, memory_byte_count, memory_element_type, memory_endpoint
+from ..memory import MEM_ADDRESS_TYPE, local_arrays, memory_types, memory_byte_count, memory_element_type, memory_endpoint
 from .model import UGLIRAssign, UGLIRPort, UGLIRResource, UGLIRSeqBlock, UGLIRSeqUpdate
 
 
@@ -28,24 +28,28 @@ def memory_channel_types(element_type):
 
 
 def _object_bindings(owned_regions, signatures, root_id):
-    """Propagate possible top-level objects through whole-array arguments.
+    """Propagate external and instance-owned objects through whole-array arguments.
 
     The selector itself is captured and forwarded at runtime; these sets only
     remove unreachable routing choices. Formal names never establish aliases.
     """
     objects = [
-        (name, type_name) for name, type_name in zip(
+        (root_id, name, type_name, False) for name, type_name in zip(
             signatures[root_id]["params"], signatures[root_id]["param_types"], strict=True
         ) if memory_element_type(type_name)
     ]
+    objects.extend(
+        (proc, name, f"memref<{spec['element_type']}, {spec['size']}>", True)
+        for proc, signature in signatures.items()
+        for name, spec in local_arrays(signature).items()
+    )
     bindings = {
         (proc, name): set()
         for proc, signature in signatures.items()
-        for name, type_name in zip(signature["params"], signature["param_types"], strict=True)
-        if memory_element_type(type_name)
+        for name in memory_types(signature)
     }
-    for index, (name, _) in enumerate(objects):
-        bindings[root_id, name].add(index)
+    for index, (proc, name, _, _) in enumerate(objects):
+        bindings[proc, name].add(index)
     changed = True
     while changed:
         changed = False
@@ -68,8 +72,8 @@ def compose_memory(design, owned_regions, signatures, root_id, signals):
     """Connect every operation to its captured memory object, without copying it."""
     objects, bindings = _object_bindings(owned_regions, signatures, root_id)
     endpoints = {index: [] for index in range(len(objects))}
-    for index, (name, _) in enumerate(objects):
-        design.assigns.append(UGLIRAssign(signals[root_id, name], str(index)))
+    for index, (proc, name, _, _) in enumerate(objects):
+        design.assigns.append(UGLIRAssign(signals[proc, name], str(index)))
 
     for proc, regions in owned_regions.items():
         for node in (node for region in regions for node in region.nodes if node.opcode in {"load", "store"}):
@@ -82,7 +86,7 @@ def compose_memory(design, owned_regions, signatures, root_id, signals):
             selector = signals[proc, f"{memory_endpoint(node)}_object"]
             responses = {field: [] for field, (direction, _) in channel.items() if direction == "input"}
             for index in candidates:
-                if memory_element_type(objects[index][1]) != element_type:
+                if memory_element_type(objects[index][2]) != element_type:
                     raise ValueError(f"memory operation '{node.id}' has an incompatible object binding")
                 selected = f"{selector} == {index}"
                 proxy = {}
@@ -101,9 +105,16 @@ def compose_memory(design, owned_regions, signatures, root_id, signals):
             for field, choices in responses.items():
                 design.assigns.append(UGLIRAssign(local[field], _choose(choices)))
 
-    for index, (name, type_name) in enumerate(objects):
+    for index, (proc, name, type_name, owned) in enumerate(objects):
         element_type = memory_element_type(type_name)
         channel = memory_channel_types(element_type)
+        if owned:
+            from .local_memory import attach_local_memory
+
+            spec = local_arrays(signatures[proc])[name]
+            external = attach_local_memory(design, index, proc, name, element_type, spec["size"])
+            route_memory(design, f"route_local_memory_{index}", endpoints[index], external)
+            continue
         prefix = f"mem_{name}"
         external = {field: f"{prefix}_{field}" for field in channel}
         occupied = {port.name for port in (*design.inputs, *design.outputs)}

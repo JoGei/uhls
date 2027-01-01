@@ -9,7 +9,7 @@ import re
 from uhls.backend.hls.impl import MemoryPolicy, select_memory_implementation
 from uhls.backend.hls.lib import format_component_spec, parse_component_spec
 from uhls.backend.hls.streams import endpoint_types, is_stream_operation, stream_type
-from uhls.backend.hls.memory import is_memory_operation, memory_byte_count, memory_element_type
+from uhls.backend.hls.memory import is_memory_operation, memory_byte_count, memory_element_type, memory_types
 from uhls.backend.hls.uhir.model import (
     UHIRConstant,
     UHIRDesign,
@@ -512,6 +512,7 @@ def _allocate_region(
             if isinstance(params, tuple) and isinstance(param_types, tuple):
                 local_value_types.update(zip(params, param_types))
                 local_value_types.update(endpoint_types(node))
+                local_value_types.update(memory_types(node))
     for node in region.nodes:
         if node.result_type is None:
             continue
@@ -546,7 +547,7 @@ def _allocate_region(
         elif modular and is_memory_operation(working_node):
             element = memory_element_type(local_value_types.get(working_node.operands[0])) if working_node.operands else None
             if element is None:
-                raise ValueError(f"modular memory '{working_node.id}' requires a whole-array memref parameter")
+                raise ValueError(f"modular memory '{working_node.id}' requires a whole-array memref parameter or local object")
             memory_byte_count(element)
             working_node.attributes.update({"class": _CONTROL_FU, "ii": 0, "delay": 0, "memory_type": element})
             allocated_node, adapters = working_node, ()
@@ -870,6 +871,7 @@ def _region_value_types(design: UHIRDesign, fallback: dict[str, str]) -> dict[st
             if node.attributes.get("role") == "source":
                 scope.update(zip(node.attributes.get("params", ()), node.attributes.get("param_types", ())))
                 scope.update(endpoint_types(node))
+                scope.update(memory_types(node))
         for member in members:
             nodes = {node.id: node for node in member.nodes}
             scope.update((node.id, node.result_type) for node in member.nodes if node.result_type is not None)

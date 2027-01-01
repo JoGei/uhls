@@ -55,6 +55,7 @@ jobs:
           missing=()
           command -v spin >/dev/null || missing+=(spin)
           command -v verilator >/dev/null || missing+=(verilator)
+          command -v "${YOSYS_EXE:-yosys}" >/dev/null || missing+=(yosys)
           if ! command -v cc >/dev/null || ! command -v c++ >/dev/null || ! command -v make >/dev/null; then
             missing+=(build-essential)
           fi

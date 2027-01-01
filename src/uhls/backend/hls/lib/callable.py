@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 from typing import Any, TYPE_CHECKING
 
-from uhls.backend.hls.memory import memory_byte_count, memory_element_type
+from uhls.backend.hls.memory import local_arrays, memory_byte_count, memory_element_type
 
 if TYPE_CHECKING:
     from uhls.backend.hls.uhir.model import UHIRDesign
@@ -405,6 +405,11 @@ def export_callable_library(
         source = next((node for node in regions[0].nodes if node.attributes.get("role") == "source"), None)
         if source is None or source.attributes.get("interface") != "req_resp":
             raise ValueError(f"procedure '{procedure}' lacks a callable signature")
+        if local_arrays(source):
+            raise ValueError(
+                f"callable export of '{source.attributes['symbol']}' with owned local arrays is unsupported; "
+                "local storage requires a relocatable ownership contract"
+            )
         signatures[procedure] = source.attributes
         keys[procedure] = source.attributes.get("import_component", f"callable_{source.attributes['symbol']}")
         frozen = imported_contract(regions[0])

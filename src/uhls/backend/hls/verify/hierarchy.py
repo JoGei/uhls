@@ -14,6 +14,7 @@ from collections import deque
 from dataclasses import asdict
 
 from uhls.backend.hls.lib import materialize_hdl_component_spec, resolve_component_definition, resolve_component_type
+from uhls.backend.hls.memory import local_arrays
 from uhls.backend.hls.sched.regions import procedure_regions
 from uhls.backend.hls.streams import bounded_stream_loop_contracts, resolve_stream_bindings, stream_endpoint, stream_type
 from uhls.backend.hls.uhir import format_uhir, parse_uhir
@@ -138,6 +139,13 @@ def export_hierarchical_stream_model(design, *, component_library, environment="
         raise ValueError("hierarchy proof requires modular fsm-stage input")
     source_text = format_uhir(design)
     design = parse_uhir(source_text)
+    # Internal RAM contents and its transaction accounting are outside the
+    # current external-memory environment. Do not silently include local loads
+    # in external budgets or claim a proof for an unmodeled storage lifetime.
+    for regions in procedure_regions(design).values():
+        source = next(n for n in regions[0].nodes if n.attributes.get("role") == "source")
+        if local_arrays(source):
+            raise ValueError("hierarchy proof does not yet support instance-owned local arrays")
     # Validate exactly the opaque saved input and actual physical composition
     # before opening any imported evidence. Expanded bodies are analytical
     # views only: they are never rescheduled or used to regenerate the caller.

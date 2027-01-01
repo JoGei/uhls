@@ -287,7 +287,7 @@ a runnable example and the supported scope.
 
 ## release verification
 
-With SPIN, Verilator, GNU Make and C/C++ tools available, run:
+With SPIN, Verilator, Yosys, GNU Make and C/C++ tools available, run:
 
 ```bash
 python3 scripts/release_check.py

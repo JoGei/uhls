@@ -368,7 +368,20 @@ def _parse_seq_block(lines: list[str], index: int) -> tuple[UGLIRSeqBlock, int]:
         raise UGLIRParseError(f"unterminated seq block '{seq_block.clock}'")
     line = lines[index]
     if_match = _IF_RE.fullmatch(line)
+    # A resetless block may start with a guarded update. Only a leading
+    # if/else pair denotes reset; a plain if remains an update enable.
+    has_else = False
     if if_match is not None:
+        depth = 1
+        for end in range(index + 1, len(lines)):
+            if depth == 1 and lines[end] == "} else {":
+                has_else = True
+                break
+            depth += lines[end].count("{") - lines[end].count("}")
+            if depth == 0:
+                has_else = end + 1 < len(lines) and lines[end + 1] == "else {"
+                break
+    if if_match is not None and has_else:
         seq_block.reset = _unwrap_parenthesized_expr(if_match.group(1).strip())
         index += 1
         seq_block.reset_updates, index = _parse_seq_updates_until(lines, index, "}")

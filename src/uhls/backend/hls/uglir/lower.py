@@ -810,7 +810,7 @@ def _rewrite_signal_expr(expr: str, rename_map: dict[str, str]) -> str:
         token = match.group(0)
         return rename_map.get(token, token)
 
-    return re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*\b", replace, expr)
+    return re.sub(r"(?<![\w$])[A-Za-z_][A-Za-z0-9_$]*(?![\w$])", replace, expr)
 
 
 def _state_type(controller) -> str:

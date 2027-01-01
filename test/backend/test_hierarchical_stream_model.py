@@ -90,6 +90,30 @@ class HierarchicalStreamModelTests(unittest.TestCase):
             with self.subTest(body=body), self.assertRaisesRegex(ValueError, "straight-line procedures"):
                 self.export(fsm)
 
+    def test_synthesizable_local_arrays_are_outside_the_proof_profile(self):
+        for external_memory in (False, True):
+            parameters = "A:u8[1]" if external_memory else ""
+            external_store = "    store A[0:u32], value\n" if external_memory else ""
+            source = f"""func top({parameters}) -> u8
+local scratch[1]:u8
+local q:stream<u8> depth=1
+block entry:
+    store scratch[0:u32], 7:u8
+    value:u8 = load scratch[0:u32]
+{external_store}    push q, value
+    result:u8 = pop q
+    ret result
+"""
+            with self.subTest(external_memory=external_memory):
+                fsm, hardware, library = _compile(source)
+                self.assertEqual(sum(resource.kind == "port" and resource.value.startswith("local_array<")
+                                     for resource in hardware.resources), 1)
+                self.assertEqual(any(port.name == "mem_A_req_valid" for port in hardware.outputs), external_memory)
+                for environment in ("fair", "eager"):
+                    with self.subTest(environment=environment), self.assertRaisesRegex(
+                            ValueError, "hierarchy proof does not yet support instance-owned local arrays"):
+                        export_hierarchical_stream_model(fsm, component_library=library, environment=environment)
+
     def test_reused_fifo_owner_counts_each_sequential_activation(self):
         source = """func top(value:u8) -> u8
 block entry:

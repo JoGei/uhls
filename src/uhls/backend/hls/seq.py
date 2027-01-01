@@ -47,6 +47,7 @@ from uhls.middleend.uir import (
 from uhls.middleend.uir.streams import resolve_stream_endpoint
 from uhls.utils.graph import breadth_first_walk
 from .streams import is_stream_operation, stream_type
+from .memory import local_arrays
 from .seq_loops import LoopSummary, detect_top_level_loops, loop_defined_names, lower_loop_body_unit, lower_loop_empty_unit
 from .seq_control import is_structured_control, lower_structured_control_function
 
@@ -234,6 +235,17 @@ def _parameter_type_name(parameter_type: object) -> str:
     if isinstance(parameter_type, ArrayType):
         return _memref_type_name(parameter_type)
     return type_name(parameter_type) or "i32"
+
+
+def _local_arrays_metadata(function: Function) -> str:
+    declarations = {}
+    for name, spec in function.local_arrays.items():
+        if not isinstance(spec, dict) or set(spec) != {"element_type", "size"}:
+            raise ValueError(f"local array '{name}' requires exactly element_type and size; initialize it with source stores")
+        declarations[name] = {"element_type": type_name(spec["element_type"]), "size": spec["size"]}
+    raw = json.dumps(declarations, sort_keys=True, separators=(",", ":"))
+    local_arrays({"local_arrays": raw, "params": tuple(parameter.name for parameter in function.params)})
+    return raw
 
 
 def _node_id_by_role(unit: SGUnit, role: str) -> str | None:
@@ -539,7 +551,7 @@ class _SeqLowerer:
         if function.name in self.pure_functions:
             source.attributes["effects"] = "pure"
         if function.local_arrays:
-            source.attributes["local_arrays"] = tuple(sorted(function.local_arrays))
+            source.attributes["local_arrays"] = _local_arrays_metadata(function)
         sink = self._nop_node("sink")
         proc_unit.nodes.extend([source, sink])
 

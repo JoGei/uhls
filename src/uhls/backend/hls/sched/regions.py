@@ -9,7 +9,7 @@ from __future__ import annotations
 from uhls.backend.hls.alloc import _looks_like_literal_operand
 from uhls.backend.hls.callable_imports import imported_contract, validate_imported_procedures
 from uhls.backend.hls.streams import endpoint_types, is_stream_operation
-from uhls.backend.hls.memory import is_memory_operation
+from uhls.backend.hls.memory import is_memory_operation, local_arrays, memory_types
 from uhls.backend.hls.uhir.model import UHIREdge, UHIRDesign, UHIRNode, UHIRRegion
 
 
@@ -249,7 +249,9 @@ def ensure_modular_value_dependencies(
         parameters = set(source.attributes.get("params", ()))
         if parameters & constants:
             raise ValueError(f"modular procedure '{procedure.id}' has a parameter/constant name collision")
-        inputs = parameters | constants | set(endpoint_types(source))
+        if set(local_arrays(source)) & constants:
+            raise ValueError(f"modular procedure '{procedure.id}' has a local array/constant name collision")
+        inputs = parameters | constants | set(endpoint_types(source)) | set(memory_types(source))
         nodes = {node.id: (region, node) for region in members for node in region.nodes}
         producers: dict[str, tuple[UHIRRegion, UHIRNode]] = {
             node_id: pair for node_id, pair in nodes.items() if pair[1].result_type is not None

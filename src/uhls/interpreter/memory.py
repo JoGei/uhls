@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
+from .eval import normalize_int
+
 
 def _is_sequence_like(value: Any) -> bool:
     """Return whether ``value`` should be treated as array contents.
@@ -28,7 +30,7 @@ class ArraySlot:
 
 @dataclass
 class ArrayMemory:
-    """Non-aliasing array memory model."""
+    """Activation-local names referencing possibly shared array storage."""
 
     arrays: dict[str, ArraySlot] = field(default_factory=dict)
 
@@ -65,6 +67,33 @@ class ArrayMemory:
     def alias(self, name: str, target: str) -> None:
         """Bind ``name`` to the same storage slot as ``target``."""
         self.arrays[name] = self._slot(target)
+
+    def borrow(self, bindings: Mapping[str, str]) -> "ArrayMemory":
+        """Create a fresh namespace whose bindings share this memory's slots.
+
+        Resolve all actual names before installing any formal names, so swapped
+        arguments and repeated aliases cannot overwrite a caller's bindings.
+        """
+        return ArrayMemory({name: self._slot(target) for name, target in bindings.items()})
+
+    def initialize_locals(self, arrays: Mapping[str, Any] | None) -> None:
+        """Allocate local objects with deterministic unspecified initial bits.
+
+        The pattern is a reference-runtime choice, not a language guarantee.
+        It gives each cell a concrete, stable value until written without
+        promising zero contents, a trap, or any particular cross-invocation
+        relationship. Source initialization is executed by ordinary stores.
+        Host-supplied ``initialize`` size/fill semantics remain separate.
+        """
+        for name, spec in (arrays or {}).items():
+            size = int(spec["size"])
+            if size < 0:
+                raise ValueError(f"array '{name}' size must be non-negative")
+            element_type = spec["element_type"]
+            self.arrays[name] = ArraySlot(
+                data=[normalize_int(0xA5A5A5A5 ^ index, element_type) for index in range(size)],
+                element_type=element_type,
+            )
 
     def initialize(self, arrays: Mapping[str, Any] | None) -> None:
         """Populate memory from a flexible mapping of array initializers.

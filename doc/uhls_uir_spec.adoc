@@ -230,6 +230,8 @@ indices widened to `u32` before the stride arithmetic. The source requires
 full-rank accesses and in-bounds indices for every dimension, with total extent
 at most `0xffffffff`; no runtime bounds checks are inserted. A flat offset that
 falls within the object does not validate an out-of-bounds source dimension.
+The frontend rejects statically known invalid source indices before lowering;
+µIR retains only the flat extent and cannot recover the original dimension bounds.
 Host memory contents use the same flat row-major order; nested host arrays are
 not part of this ABI.
 

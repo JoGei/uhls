@@ -225,8 +225,111 @@ def _check_array_indices(
         raise SemanticError(
             f"array '{name}' requires {rank} indices, got {len(indices)}; subarray views are unsupported"
         )
-    for index in indices:
+    for dimension, (index, extent) in enumerate(zip(indices, info.array_shapes[name], strict=True), 1):
         _check_scalar_expr(index, function_name, info)
+        if info.unevaluated:
+            continue
+        value = _known_index_value(index, info)
+        # A boolean index denotes its one bit, including signed i1 values.
+        if value is not None and info.expr_types[id(index)].width == 1:
+            value &= 1
+        if value is not None and not 0 <= value < extent:
+            raise SemanticError(
+                f"array '{name}' dimension {dimension}: constant index {value} "
+                f"is outside the valid range 0..{extent - 1}"
+            )
+
+
+def _known_index_value(expr: ast.Expr, info: FunctionInfo) -> int | None:
+    """Evaluate pure indices with the widths assigned by expression checking.
+
+    Unlike declaration bounds, ordinary integer operations wrap at their typed
+    result width. Variables, memory reads and calls remain unknown; this is not
+    constant propagation. Undefined shifts/division and uncertain computed-i1
+    combinations are left unknown rather than introducing a runtime restriction.
+    """
+    scalar = info.expr_types[id(expr)]
+
+    def normalized(value: int, target: ScalarType) -> int:
+        value %= 1 << target.width
+        if target.signed and value >= 1 << (target.width - 1):
+            value -= 1 << target.width
+        return value
+
+    def literal_form(value: ast.Expr) -> bool:
+        if isinstance(value, ast.CastExpr):
+            return literal_form(value.value)
+        return isinstance(value, (ast.IntegerLiteral, ast.BoolLiteral, ast.SizeofExpr))
+
+    def operand(value: ast.Expr, target: ScalarType | None = None) -> int | None:
+        known = _known_index_value(value, info)
+        source = info.expr_types[id(value)]
+        if known is None or target is None or source == target:
+            return known
+        # Predicate results are represented as 0/1 by the reference interpreter,
+        # while i1 is signed in width conversions. Do not infer a wider value
+        # for a computed predicate until that conversion has a uniform contract.
+        if source.width == 1 and not literal_form(value):
+            return None
+        return normalized(known, target)
+
+    if isinstance(expr, ast.IntegerLiteral):
+        return normalized(expr.value, scalar)
+    if isinstance(expr, ast.BoolLiteral):
+        return normalized(int(expr.value), scalar)
+    if isinstance(expr, ast.SizeofExpr):
+        return info.sizeof_values[id(expr)]
+    if isinstance(expr, ast.CastExpr):
+        return operand(expr.value, scalar)
+    if isinstance(expr, ast.UnaryExpr):
+        value = operand(expr.operand)
+        if value is None:
+            return None
+        if expr.op == "!":
+            return int(not value)
+        if expr.op == "-":
+            return normalized(-value, scalar)
+        if expr.op == "~":
+            return normalized(~value, scalar)
+    if isinstance(expr, ast.BinaryExpr):
+        # Combining a computed predicate with another i1 operand also depends
+        # on the reference model's 0/1 versus signed-i1 representation, even
+        # without widening. Direct predicates as indices remain unambiguous.
+        if any(info.expr_types[id(value)].width == 1 and not literal_form(value)
+               for value in (expr.lhs, expr.rhs)):
+            return None
+        if expr.op in _COMPARE_OPS:
+            left = operand(expr.lhs)
+            right = operand(expr.rhs, info.expr_types[id(expr.lhs)])
+        elif expr.op in {"<<", ">>"}:
+            left, right = operand(expr.lhs), operand(expr.rhs)
+        else:
+            left, right = operand(expr.lhs, scalar), operand(expr.rhs, scalar)
+        if left is None or right is None:
+            return None
+        if expr.op in _COMPARE_OPS:
+            predicates = {"<": left < right, "<=": left <= right, ">": left > right,
+                          ">=": left >= right, "==": left == right, "!=": left != right}
+            return int(predicates[expr.op])
+        if expr.op in {"<<", ">>"}:
+            if not 0 <= right < info.expr_types[id(expr.lhs)].width:
+                return None
+            if expr.op == ">>" and not scalar.signed:
+                left %= 1 << scalar.width
+            return normalized(left << right if expr.op == "<<" else left >> right, scalar)
+        if expr.op in {"/", "%"}:
+            if right == 0:
+                return None
+            quotient = abs(left) // abs(right)
+            if (left < 0) != (right < 0):
+                quotient = -quotient
+            return normalized(quotient if expr.op == "/" else left - quotient * right, scalar)
+        operations = {"+": lambda: left + right, "-": lambda: left - right,
+                      "*": lambda: left * right, "&": lambda: left & right,
+                      "|": lambda: left | right, "^": lambda: left ^ right}
+        if expr.op in operations:
+            return normalized(operations[expr.op](), scalar)
+    return None
 
 
 def _sizeof_value(expr: ast.SizeofExpr, function_name: str, info: FunctionInfo) -> int:

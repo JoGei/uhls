@@ -214,8 +214,12 @@ variable-length arrays are valid C99 but outside this synthesis profile. Multidi
 objects flatten row-major to a single extent, and each full-rank access becomes
 one element index. The extent product must be at most `0xffffffff`; indices
 are widened to `u32` before stride arithmetic. Each source index must be within
-its own dimension's bounds. No runtime dimension checks are inserted, and an
-in-range flat offset does not make an invalid source access supported.
+its own dimension's bounds. The frontend diagnoses statically known invalid
+indices before flattening, respecting the scalar widths and casts in the index
+expression. Unevaluated `sizeof` operands do not perform accesses and are exempt
+from these bounds diagnostics. No runtime dimension checks or loop-range proofs
+are inserted, and an in-range flat offset does not make an invalid source access
+supported.
 Source whole-array calls require exact element type, rank, and all extents.
 The µIR, backend and callable-package ABI retain only the flat extent: they add
 no shape metadata, transposition, pointer decay, subviews, runtime dimensions,

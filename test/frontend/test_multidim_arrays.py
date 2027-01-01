@@ -111,6 +111,117 @@ class MultidimensionalArrayFrontendTests(unittest.TestCase):
                 }}""")
                 self.assertEqual(run_uir(module.functions[0], module=module).return_value, expected)
 
+    def test_constant_bounds_check_each_source_dimension_for_loads_and_stores(self):
+        cases = (
+            ("[2]", "[-1]", 1, -1, 1),
+            ("[2]", "[2]", 1, 2, 1),
+            ("[2][3]", "[0][3]", 2, 3, 2),  # Flat address 3 is valid; its source column is not.
+            ("[2][3]", "[1][-1]", 2, -1, 2),
+            ("[2][3]", "[2][0]", 1, 2, 1),
+            ("[2][3][4]", "[0][1][4]", 3, 4, 3),
+            ("[2][3][4]", "[0][3][0]", 2, 3, 2),
+            ("[2][3][4]", "[-1][2][3]", 1, -1, 1),
+        )
+        for shape, indices, dimension, index, high in cases:
+            for local in (False, True):
+                for store in (False, True):
+                    with self.subTest(shape=shape, indices=indices, local=local, store=store):
+                        parameter = "" if local else f"uint32_t A{shape}"
+                        declaration = f"uint32_t A{shape};" if local else ""
+                        statement = f"A{indices} = 7; return 0;" if store else f"return A{indices};"
+                        message = (f"array 'A' dimension {dimension}: constant index {index} "
+                                   f"is outside the valid range 0..{high}")
+                        with self.assertRaises(SemanticError) as raised:
+                            lower_source_to_uir(f"uint32_t top({parameter}) {{ {declaration} {statement} }}")
+                        self.assertEqual(str(raised.exception), message)
+
+    def test_known_dimension_is_checked_alongside_dynamic_indices(self):
+        for indices, dimension in (("[row][3][0]", 2), ("[row][0][4]", 3),
+                                   ("[0][column][-1]", 3), ("[2][column][0]", 1)):
+            with self.subTest(indices=indices), self.assertRaisesRegex(
+                    SemanticError, f"array 'A' dimension {dimension}: constant index"):
+                lower_source_to_uir(f"""uint32_t top(uint32_t A[2][3][4], uint32_t row, uint32_t column) {{
+                    return A{indices};
+                }}""")
+
+    def test_constant_index_arithmetic_wraps_at_its_uc_type(self):
+        valid = (
+            ("(uint8_t)255 + (uint8_t)2", 1),
+            ("(uint8_t)255 + (uint8_t)1", 0),
+            ("(uint32_t)((uint8_t)255 + (uint8_t)2)", 1),
+            ("(uint8_t)128 * (uint8_t)2", 0),
+            ("(uint8_t)255 / (uint8_t)255", 1),
+            ("(uint8_t)255 % (uint8_t)2", 1),
+            ("((uint8_t)128 << 1)", 0),
+            ("((uint8_t)128 >> 7)", 1),
+            ("~(uint8_t)254", 1),
+            ("(uint8_t)255 & (uint8_t)1", 1),
+            ("((uint8_t)2 ^ (uint8_t)3) | (uint8_t)0", 1),
+            ("sizeof(uint16_t) - 1", 1),
+            ("(int8_t)255 + (int8_t)2", 1),
+            ("(int8_t)-1 < (uint8_t)255", 0),
+        )
+        for expression, index in valid:
+            with self.subTest(expression=expression):
+                module = self.lower(f"uint32_t top() {{ uint32_t A[2] = {{13, 29}}; return A[{expression}]; }}")
+                self.assertEqual(run_uir(module.functions[0], module=module).return_value, (13, 29)[index])
+        for expression, index in (("(uint8_t)255 + (uint8_t)3", 2),
+                                  ("(int8_t)127 + (int8_t)1", -128),
+                                  ("(int8_t)255", -1),
+                                  ("sizeof(uint16_t)", 2),
+                                  ("(uint32_t)-1", 4294967295)):
+            with self.subTest(expression=expression), self.assertRaisesRegex(
+                    SemanticError, f"constant index {index} is outside"):
+                lower_source_to_uir(f"uint32_t top(uint32_t A[2]) {{ return A[{expression}]; }}")
+
+    def test_constant_edge_indices_keep_valid_row_major_accesses(self):
+        module = self.lower("""uint32_t top() {
+            uint32_t A[2][3][4] = {0,1,2,3,4,5,6,7,8,9,10,11,
+                                    12,13,14,15,16,17,18,19,20,21,22,23};
+            A[0][0][0] = 100;
+            A[1][2][3] = 200;
+            return A[0][0][0] + A[1][2][3] + A[1][0][0];
+        }""")
+        self.assertEqual(run_uir(module.functions[0], module=module).return_value, 312)
+
+    def test_runtime_indices_are_not_constant_propagated_or_evaluated(self):
+        # A local initializer does not make the subsequently mutable scalar a
+        # compile-time index. Neither calls nor loads are executed by analysis.
+        module = self.lower("""uint32_t choose(uint32_t x) { return x; }
+            uint32_t top(uint32_t index, uint32_t A[2], uint32_t I[1]) {
+                uint32_t local = 99;
+                local = index;
+                A[local] = A[choose(index)];
+                return A[I[0]];
+            }""")
+        self.assertEqual(run_uir(module.get_function("top"), [1],
+                                 arrays={"A": [13, 29], "I": [1]}, module=module).return_value, 29)
+        self.lower("uint32_t top(uint32_t A[2]) { uint32_t index = 99; return A[index]; }")
+        for expression in ("1 / 0", "1 % 0", "1 << -1", "1 << 1000000000"):
+            with self.subTest(expression=expression):
+                self.lower(f"uint32_t top(uint32_t A[2]) {{ return A[{expression}]; }}")
+        # A computed i1 predicate's promotion/comparison currently differs
+        # between bit-level hardware and integer reference representation.
+        # Bounds checking must not turn that uncertainty into a false error.
+        for expression in ("(uint32_t)(1 < 2)", "true != (1 < 2)", "true == (1 < 2)"):
+            with self.subTest(expression=expression):
+                self.lower(f"uint32_t top(uint32_t A[1]) {{ return A[{expression}]; }}")
+
+    def test_sizeof_never_checks_bounds_of_unevaluated_nested_accesses(self):
+        module = self.lower("""uint32_t child(uint32_t x) { return x; }
+            uint32_t top(uint32_t P[2][3]) {
+                uint16_t A[2][3] = {};
+                uint8_t B[1] = {0};
+                return sizeof(A[99]) + sizeof(A[-1][3]) + sizeof(A[B[-1]][0])
+                     + sizeof(child(B[2])) + sizeof(P[99][-1]);
+            }""")
+        function = module.get_function("top")
+        self.assertEqual(run_uir(function, arrays={"P": [0] * 6}, module=module).return_value, 18)
+        self.assertFalse(any(isinstance(op, CallOp) for block in function.blocks for op in block.instructions))
+        # The sizeof itself is a known value when used by an evaluated access.
+        with self.assertRaisesRegex(SemanticError, "constant index 4 is outside"):
+            lower_source_to_uir("uint32_t top(uint32_t A[2]) { return A[sizeof(A[-1])]; }")
+
     def test_one_dimensional_boolean_indices_and_logical_not_use_zero_or_one(self):
         for expression, index in (("true", 1), ("false", 0), ("(bool)3", 1),
                                    ("!2", 0), ("!0", 1), ("!!2", 1), ("2 < 3", 1)):

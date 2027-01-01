@@ -396,6 +396,16 @@ types do not truncate valid offsets. The dimension product must not exceed
 `0xffffffff`. An out-of-bounds dimension is unsupported even if the resulting
 flat offset happens to be within the object.
 
+The frontend rejects a statically known index outside its own dimension before
+flattening: for `A[2][3]`, `A[0][3]` is rejected even though flat offset three
+would address the next row. Diagnostics identify the object, dimension, index,
+and valid range. Index evaluation follows the expression's scalar widths and
+casts, including narrow integer wrapping; it does not propagate values through
+ordinary variables or prove loop ranges. Unknown indices remain the program's
+responsibility, and this conservative analysis does not diagnose every invalid
+access. Unevaluated `sizeof` operands are type-checked without these
+access diagnostics because they do not read or write storage.
+
 Dimension expressions may use integer literals, unary `-`, `~`, and `!`,
 supported arithmetic, bitwise, shift, and comparison operators, scalar casts,
 and compile-time `sizeof`. Ordinary variable names and executed calls are not
